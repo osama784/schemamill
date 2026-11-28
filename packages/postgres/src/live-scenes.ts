@@ -653,19 +653,23 @@ const relOptionsOf = (relationName: string, schema = 'public'): string =>
 
 /**
  * One table's policies, in name order, each as
- * `name|polcmd|permissive|public-roles|has-using|has-with-check`. The clause booleans and the
- * PUBLIC-role check pin the catalog facts without depending on a server version's exact
- * `pg_get_expr` deparse spelling.
+ * `name|polcmd|permissive|public-roles|has-using|has-with-check`. `polcmd` is `"char"` and is
+ * cast explicitly; every boolean renders as a stable `t`/`f`, so the check is portable across
+ * server versions. The clause flags and the PUBLIC-role check pin the catalog facts without
+ * depending on a server version's exact `pg_get_expr` deparse spelling.
  */
 const policyFactsOf = (tableName: string, schema = 'public'): string =>
-  `select coalesce(string_agg(polname || '|' || polcmd || '|' || polpermissive || '|' ||` +
-  ` (polroles = '{0}'::oid[]) || '|' || (polqual is not null) || '|' ||` +
-  ` (polwithcheck is not null), ',' order by polname), '') from pg_catalog.pg_policy` +
-  ` where polrelid = '${schema}.${tableName}'::regclass`;
+  `select coalesce(string_agg(polname || '|' || polcmd::text || '|' ||` +
+  ` case when polpermissive then 't' else 'f' end || '|' ||` +
+  ` case when polroles = '{0}'::oid[] then 't' else 'f' end || '|' ||` +
+  ` case when polqual is not null then 't' else 'f' end || '|' ||` +
+  ` case when polwithcheck is not null then 't' else 'f' end, ',' order by polname), '')` +
+  ` from pg_catalog.pg_policy where polrelid = '${schema}.${tableName}'::regclass`;
 
-/** One table's `pg_class` row-security flags as `relrowsecurity|relforcerowsecurity`. */
+/** One table's `pg_class` row-security flags as `relrowsecurity|relforcerowsecurity`, each `t`/`f`. */
 const rowSecurityFlagsOf = (tableName: string, schema = 'public'): string =>
-  `select relrowsecurity::text || '|' || relforcerowsecurity::text from pg_class` +
+  `select case when relrowsecurity then 't' else 'f' end || '|' ||` +
+  ` case when relforcerowsecurity then 't' else 'f' end from pg_class` +
   ` where oid = '${schema}.${tableName}'::regclass`;
 
 /** Whether the relation named `name` exists, as `t` or `f`: no cast failure for an absent object. */
