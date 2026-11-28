@@ -6884,6 +6884,24 @@ test('imports CREATE POLICY with canonical fields in name order', async () => {
   assert.equal('rowLevelSecurity' in table, false);
 });
 
+test('imports a mixed role list containing PUBLIC as the default roles', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY public_first ON public.t TO PUBLIC, alice USING (true);`,
+      `CREATE POLICY public_last ON public.t TO alice, PUBLIC USING (true);`,
+    ].join('\n'),
+  );
+
+  // PUBLIC already means every role, so it collapses the whole list wherever it appears; the
+  // remaining role tokens are still consumed and validated by the TO scan.
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    { name: 'public_first', command: 'all', permissive: true, roles: [], using: 'true' },
+    { name: 'public_last', command: 'all', permissive: true, roles: [], using: 'true' },
+  ]);
+});
+
 test('finds WITH CHECK across whitespace and ignores a quoted WITH CHECK literal', async () => {
   const { table, diagnostics } = await importedTable(
     [

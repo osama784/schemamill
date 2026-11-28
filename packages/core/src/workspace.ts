@@ -431,10 +431,11 @@ function compareStrings(left: string, right: string): number {
 }
 
 /**
- * Canonicalizes policy roles: `PUBLIC` is the default empty list and is dropped wherever it
- * appears, and repeated opaque names keep only their first occurrence in source order.
+ * Canonicalizes policy roles: `PUBLIC` anywhere collapses the whole list to the default empty
+ * list, and repeated opaque names keep only their first occurrence in source order.
  */
 function canonicalPolicyRoles(roles: readonly string[]): string[] {
+  if (roles.includes('PUBLIC')) return [];
   const seen = new Set<string>();
   const canonical: string[] = [];
   for (const role of roles) {

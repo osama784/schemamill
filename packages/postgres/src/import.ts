@@ -3031,10 +3031,16 @@ function readPolicyDefinition(
 
   const roles: string[] = [];
   const seenRoles = new Set<string>();
+  let hasPublic = false;
   for (const roleNode of create.roles ?? []) {
     if (!('RoleSpec' in roleNode)) return { reason: 'unsupported role spec' };
     const spec = roleNode.RoleSpec;
-    if (spec.roletype === 'ROLESPEC_PUBLIC') continue;
+    // PUBLIC anywhere means every role, so it collapses the whole list to the default. The
+    // remaining tokens are still visited below, keeping the rest of the list validated.
+    if (spec.roletype === 'ROLESPEC_PUBLIC') {
+      hasPublic = true;
+      continue;
+    }
     if (
       spec.roletype !== 'ROLESPEC_CSTRING' ||
       typeof spec.rolename !== 'string' ||
@@ -3159,7 +3165,7 @@ function readPolicyDefinition(
       name,
       command: command as PolicyCommand,
       permissive,
-      roles,
+      roles: hasPublic ? [] : roles,
       ...(using === undefined ? {} : { using }),
       ...(withCheck === undefined ? {} : { withCheck }),
     },

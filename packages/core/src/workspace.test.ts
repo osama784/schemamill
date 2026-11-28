@@ -3236,7 +3236,7 @@ test('serializeModel sorts policies, canonicalizes PUBLIC roles, and omits both-
     table.policies.map((policy) => policy.name),
     ['a_first', 'z_last'],
   );
-  assert.deepEqual(table.policies[1]?.roles, ['reader']);
+  assert.deepEqual(table.policies[1]?.roles, []);
   assert.equal('rowLevelSecurity' in table, false);
 
   // A direct literal that bypasses the reader is normalized at serialize time too.
@@ -3259,5 +3259,34 @@ test('serializeModel sorts policies, canonicalizes PUBLIC roles, and omits both-
     writtenTable.policies.map((policy) => policy.name),
     ['a_first', 'z_last'],
   );
-  assert.deepEqual(writtenTable.policies[1]?.roles, ['reader']);
+  assert.deepEqual(writtenTable.policies[1]?.roles, []);
+});
+
+test('serializeModel collapses a PUBLIC-first mixed role list to the default roles', async (t) => {
+  const model = await resolvePayloadOk(t, {
+    tables: [
+      tablePayload({
+        policies: [
+          {
+            name: 'p',
+            command: 'all',
+            permissive: true,
+            roles: ['PUBLIC', 'reader', 'admin'],
+          },
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+
+  // A PUBLIC anywhere collapses the whole list, so neither the reader nor the serializer may
+  // carry the named roles forward.
+  assert.deepEqual(model.tables[0]?.policies[0]?.roles, []);
+  const bytes = serializeModel(model);
+  const written = JSON.parse(bytes) as {
+    tables: Array<{ policies: Array<{ roles: string[] }> }>;
+  };
+  assert.deepEqual(written.tables[0]?.policies[0]?.roles, []);
 });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { effectiveIdentity, plan, sequenceTypeBounds } from '@schemamill/core';
+import { canonicalPolicies, effectiveIdentity, plan, sequenceTypeBounds } from '@schemamill/core';
 import type {
   CheckConstraint,
   Column,
@@ -5468,4 +5468,12 @@ test('create-policy omits default clauses and quotes names, roles, and expressio
     }),
   );
   assert.equal(quoted, 'BEGIN;\nCREATE POLICY "we""ird" ON app.t USING (x = 1);\nCOMMIT;\n');
+
+  // A mixed list with PUBLIC collapses to the default roles, and the default emits no TO clause.
+  const collapsed = canonicalPolicies([policy('all_roles', { roles: ['PUBLIC', 'alice'] })])[0]!;
+  assert.deepEqual(collapsed.roles, []);
+  assert.equal(
+    renderSql(planOf({ kind: 'create-policy', table: identity('t'), policy: collapsed })),
+    'BEGIN;\nCREATE POLICY all_roles ON public.t;\nCOMMIT;\n',
+  );
 });
