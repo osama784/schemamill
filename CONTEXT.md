@@ -110,6 +110,14 @@ _Avoid_: description, annotation, docstring, metadata
 A table's persistence when it is not PostgreSQL's default: `unlogged`. Absent means `LOGGED`. Temporary persistence is not modeled and stays flagged.
 _Avoid_: logging, durability
 
+**Policy**:
+A named row-level-access rule owned by one [Table](#table), identified by its name within that table and carried in name-sorted `Table.policies`. It states the command it applies to, whether it is permissive or restrictive, its opaque role names (`PUBLIC` is the empty default list), and opaque, whitespace-normalized `USING`/`WITH CHECK` text; a stated clause is never synthesized from the other. A change is a drop plus a create, and schemamill never evaluates whether a policy admits a row.
+_Avoid_: rule, filter, access rule
+
+**Row-level security**:
+A table's enablement and forced state, carried as explicit-only `Table.rowLevelSecurity` with `enabled` and `forced` bits; absent means both are false, and forcing a table whose security is disabled is valid. It is not a [Policy](#policy) and never drops one: disabling it leaves the table's policies intact. [ADR 0046](docs/adr/0046-rls-policies-and-enablement-travel-the-model.md) records the model and plan ordering; catalog introspection of the state stays deferred.
+_Avoid_: RLS, row security
+
 **Snapshot**:
 A frozen copy of the model at a point in time. Capture it, name it, list it, compare it.
 _Avoid_: version, state, revision

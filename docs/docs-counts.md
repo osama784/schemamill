@@ -1,6 +1,6 @@
 # Docs counts
 
-**Status:** built 2026-10-24 · updated 2026-11-22 · living document
+**Status:** built 2026-10-24 · updated 2026-11-28 · living document
 
 Counts repeated across the plans drift every time the plan or the live suite grows. `pnpm docs:counts` derives the count figures from code, scans the docs that state them with a small set of literal patterns, and prints every mismatch as `file:line claimed vs actual`. The command itself stays in report mode for browsing; the gate is `pnpm docs:counts --check`, which runs just before the relative-link check at the end of the root `pnpm test` chain. A stale claim or a claim/derivation error fails that same gate, and both `verify` legs — Node 24 and Node 26 — reach it through the identical chain.
 
@@ -19,7 +19,7 @@ The scanner reads every Markdown file under `docs/` except `docs/adr/`, plus `RE
 | Postgres tests | line-anchored top-level `test(` calls across `packages/postgres/src/*.test.ts` |
 | Always-on live subtests | `t.test(` calls after the `for (const scene of scenes)` loop in `live-pg.test.ts` |
 
-The **live-suite tests** figure is a repo convention, not a runner fact: it is the postgres package total under a live URL, `postgres tests + scenes + always-on live subtests`. The report prints the three components beside the total so the convention stays visible. At this writing the corpus is 599 postgres tests + 64 scenes + 4 always-on live subtests = 667 tests across 64 scenes, and the five PostgreSQL 18 scenes are PG18-floored. No local `SCHEMAMILL_TEST_PG_URL` was configured for this slice, so live pass/skip counts come from CI only, where all 64 run on the PostgreSQL 18 leg (the first authoritative run was 382 + 50 + 3 = 435 with three PostgreSQL 18 scenes).
+The **live-suite tests** figure is a repo convention, not a runner fact: it is the postgres package total under a live URL, `postgres tests + scenes + always-on live subtests`. The report prints the three components beside the total so the convention stays visible. At this writing the corpus is 599 postgres tests + 64 scenes + 4 always-on live subtests = 667 tests across 64 scenes, and the five PostgreSQL 18 scenes are PG18-floored. No local `SCHEMAMILL_TEST_PG_URL` was configured for this slice, so live pass/skip counts come from CI only, where all 64 run on the PostgreSQL 18 leg (the first authoritative run was 382 + 50 + 3 = 435 with three PostgreSQL 18 scenes). The final 2026-11-28 derivation returned the same components — 43 step kinds, 41 transactional and 2 non-transactional, eighteen table phases, five PostgreSQL 18 scenes skipped on 16 — and `pnpm docs:counts --check` reported 59 claims checked with 0 stale. The phase-6 list keeps its original count; both policy insertion points are global and outside that numbered list.
 
 `live-scenes.ts` resolves `@schemamill/core` through the workspace link to `packages/core/dist`, so run `pnpm build` first. A failed import or parse is reported as `docs-counts: error …`; report mode still exits 0.
 
