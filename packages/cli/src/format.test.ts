@@ -293,6 +293,7 @@ test('added and removed columns and added tables surface an identity column', ()
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -428,6 +429,7 @@ test('added and removed columns print their attributes before the constraints', 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
         persistence: 'unlogged',
       },
     },
@@ -780,6 +782,7 @@ test('added and removed tables list their constraints and indexes', () => {
         uniqueConstraints: [{ name: 'added_code_key', columns: ['code'] }],
         checkConstraints: [{ name: 'added_code_check', expression: "code <> ''" }],
         indexes: [{ name: 'added_code_idx', unique: true, columns: ['code'] }],
+        policies: [],
       },
     },
     {
@@ -792,6 +795,7 @@ test('added and removed tables list their constraints and indexes', () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ name: 'gone_id_idx', unique: false, columns: ['id'] }],
+        policies: [],
       },
     },
   ];
@@ -1556,6 +1560,7 @@ const aTable = (overrides: Partial<Table> = {}): Table => ({
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
   ...overrides,
 });
 

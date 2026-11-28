@@ -8,6 +8,7 @@ import type {
 } from './diff.ts';
 import type { Identity } from './identity.ts';
 import { canonicalGrants, compareDefaultPrivileges, compareGrants } from './privileges.ts';
+import { canonicalPolicies, canonicalRowLevelSecurity } from './workspace.ts';
 import type {
   CheckConstraint,
   Column,
@@ -2568,11 +2569,14 @@ function copyTable(table: Table): Table {
  * of which attaches with its own step.
  */
 function copyTableForCreate(table: Table): Table {
+  const rowLevelSecurity = canonicalRowLevelSecurity(table.rowLevelSecurity);
   return {
     schema: table.schema,
     name: table.name,
     columns: table.columns.map(copyColumn),
     ...(table.primaryKey === undefined ? {} : { primaryKey: copyPrimaryKey(table.primaryKey) }),
+    policies: canonicalPolicies(table.policies),
+    ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: canonicalGrants(table.privileges) }),

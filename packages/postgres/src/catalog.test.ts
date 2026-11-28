@@ -391,6 +391,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ unique: false, columns: ['a'] }],
+        policies: [],
       },
       {
         schema: 'public',
@@ -404,6 +405,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ unique: true, columns: ['tenant'] }],
+        policies: [],
       },
       {
         schema: 'public',
@@ -421,6 +423,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
           { unique: false, columns: ['email'] },
           { name: 'users_custom_idx', unique: false, columns: ['note'] },
         ],
+        policies: [],
       },
     ],
     sequences: [],
@@ -1204,6 +1207,7 @@ test('reads table and column comments verbatim, absent when the catalog states n
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
     {
       schema: 'public',
@@ -1216,6 +1220,7 @@ test('reads table and column comments verbatim, absent when the catalog states n
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
       comment: "a table's comment\nwith ünïcode",
     },
   ]);

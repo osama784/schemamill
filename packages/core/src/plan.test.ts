@@ -38,6 +38,7 @@ import type {
   Index,
   IndexElement,
   Model,
+  Policy,
   PrimaryKey,
   Sequence,
   SequenceIdentity,
@@ -89,6 +90,7 @@ interface TableParts {
   checkConstraints?: readonly CheckConstraint[];
   exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
   persistence?: TablePersistence;
   comment?: string;
 }
@@ -106,6 +108,7 @@ const table = (name: string, parts: TableParts = {}): Table => ({
     ? {}
     : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
@@ -2566,6 +2569,7 @@ test('an added table becomes a create-table step and trailing foreign-key steps'
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -2579,6 +2583,7 @@ test('an added table becomes a create-table step and trailing foreign-key steps'
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     { kind: 'add-foreign-key', table: identity('orders'), foreignKey: ordersForeignKey },
@@ -3722,6 +3727,7 @@ test('a mixed migration pins the exact step sequence across the nine original ta
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     { kind: 'add-column', table: identity('users'), column: column('email') },
@@ -3774,6 +3780,7 @@ test('an added table attaches its constraints and indexes in phase order', () =>
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     { kind: 'add-unique-constraint', table: identity('users'), uniqueConstraint: unique },
@@ -4019,6 +4026,7 @@ test('an added concurrent index stands alone after the transactional steps', () 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -4227,6 +4235,7 @@ test('a mixed migration pins the exact step sequence across all eighteen table p
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     // Phase 9: add-column.
@@ -4600,6 +4609,7 @@ test('a removed identity drops in the first phase, before the rest of the plan',
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
   ]);
@@ -4925,6 +4935,7 @@ test('identity steps pin the exact phase order across a mixed migration', () => 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {

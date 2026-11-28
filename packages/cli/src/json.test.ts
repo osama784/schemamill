@@ -132,6 +132,7 @@ const TABLE: Table = {
   checkConstraints: [CHECK_CONSTRAINT],
   exclusionConstraints: [EXCLUSION_CONSTRAINT],
   indexes: [INDEX],
+  policies: [],
   persistence: 'unlogged',
   owner: 'postgres',
   privileges: [GRANT],

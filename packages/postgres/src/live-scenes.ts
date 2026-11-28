@@ -256,6 +256,7 @@ const table = (name: string, parts: TableParts = {}): Table => ({
     ? {}
     : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: [],
   ...(parts.owner === undefined ? {} : { owner: parts.owner }),
   ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
 });

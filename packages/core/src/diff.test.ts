@@ -13,6 +13,7 @@ import type {
   ForeignKey,
   Index,
   Model,
+  Policy,
   PrimaryKey,
   Sequence,
   SequenceIdentity,
@@ -51,6 +52,7 @@ interface TableParts {
   checkConstraints?: readonly CheckConstraint[];
   exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
   persistence?: TablePersistence;
   comment?: string;
 }
@@ -68,6 +70,7 @@ const table = (name: string, parts: TableParts = {}): Table => ({
     ? {}
     : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
