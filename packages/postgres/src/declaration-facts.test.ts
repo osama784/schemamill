@@ -52,6 +52,7 @@ const table = (
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
   ...parts,
 });
 

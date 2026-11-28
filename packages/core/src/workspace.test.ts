@@ -234,6 +234,7 @@ function minimalTable(schema: string, name: string): Table {
     uniqueConstraints: [],
     checkConstraints: [],
     indexes: [],
+    policies: [],
   };
 }
 
@@ -1255,6 +1256,7 @@ const POPULATED_MODEL: Model = {
       uniqueConstraints: [{ columns: ['email'] }],
       checkConstraints: [{ name: 'users_email_check', expression: "email <> ''" }],
       indexes: [{ name: 'users_email_idx', unique: true, columns: ['email'], concurrently: true }],
+      policies: [],
     },
   ],
   sequences: [
@@ -1379,6 +1381,7 @@ const ATTRIBUTE_MODEL: Model = {
         { name: 'users_email_check', expression: "email <> ''", enforcement: 'not-valid' },
       ],
       indexes: [],
+      policies: [],
     },
   ],
   sequences: [],
@@ -1426,6 +1429,7 @@ test('serializeModel emits the new attributes in declaration order', () => {
     'uniqueConstraints',
     'checkConstraints',
     'indexes',
+    'policies',
     'persistence',
   ]);
   assert.deepStrictEqual(Object.keys(table.primaryKey), [
@@ -1500,6 +1504,7 @@ const ROUND_TRIP_MODEL: Model = {
       uniqueConstraints: [{ columns: ['email'], deferrable: true, initiallyDeferred: true }],
       checkConstraints: [{ expression: 'age >= 0', enforcement: 'not-valid' }],
       indexes: [{ name: 'users_email_idx', unique: true, columns: ['email'], concurrently: true }],
+      policies: [],
     },
   ],
   sequences: [],
@@ -1535,6 +1540,7 @@ function statisticsTargetModel(target: number | undefined): Model {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -2320,6 +2326,7 @@ test('serializeModel pins declaration order and omits undefined optionals', () =
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -2342,7 +2349,8 @@ test('serializeModel pins declaration order and omits undefined optionals', () =
     '      "foreignKeys": [],',
     '      "uniqueConstraints": [],',
     '      "checkConstraints": [],',
-    '      "indexes": []',
+    '      "indexes": [],',
+    '      "policies": []',
     '    }',
     '  ],',
     '  "sequences": [],',
@@ -2426,6 +2434,7 @@ const COMMENTED_MODEL: Model = {
           comment: 'lookup by email',
         },
       ],
+      policies: [],
     },
   ],
   sequences: [
@@ -2506,6 +2515,7 @@ test('serializeModel round-trips comment text with escapes and unicode byte-exac
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -2638,6 +2648,7 @@ const OLDER_MODEL: Model = {
       uniqueConstraints: [{ columns: ['email'] }],
       checkConstraints: [{ expression: 'age >= 0' }],
       indexes: [{ name: 'users_email_idx', unique: true, columns: ['email'] }],
+      policies: [],
     },
   ],
   sequences: [
@@ -2778,6 +2789,7 @@ test('resolveWorkspace accepts and round-trips an empty foreign-key referencedCo
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -2872,6 +2884,7 @@ test('resolveWorkspace accepts and round-trips real non-identifier string values
         uniqueConstraints: [],
         checkConstraints: [{ expression: 'c > 0' }],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -2970,6 +2983,7 @@ test('serializeModel round-trips expression, partial, and covering index fields'
             where: 'a > 0',
           },
         ],
+        policies: [],
       },
     ],
     sequences: [],
@@ -3018,6 +3032,7 @@ test('serializeModel round-trips every exclusion-constraint field', async (t) =>
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
         exclusionConstraints: [
           {
             name: 't_excl',
@@ -3078,7 +3093,7 @@ test('resolveWorkspace fails closed on an unknown exclusion-constraint field', a
 test('resolveWorkspace reads an old-shaped exclusion-constraint model byte-identically', async (t) => {
   const bytes = `${JSON.stringify(
     {
-      tables: [tablePayload()],
+      tables: [tablePayload({ policies: [] })],
       sequences: [],
       views: [],
       extensions: [],
@@ -3100,6 +3115,7 @@ test('resolveWorkspace reads an old-shaped index model byte-identically', async 
       tables: [
         tablePayload({
           indexes: [{ name: 't_a_idx', unique: false, columns: ['a', 'b'] }],
+          policies: [],
         }),
       ],
       sequences: [],
@@ -3117,4 +3133,160 @@ test('resolveWorkspace reads an old-shaped index model byte-identically', async 
     { name: 't_a_idx', unique: false, columns: ['a', 'b'] },
   ]);
   assert.equal(serializeModel(resolved.model), bytes);
+});
+
+test('resolveWorkspace reads a pre-policy workspace with an empty policies array', async (t) => {
+  const model = await resolvePayloadOk(t, {
+    tables: [tablePayload()],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+
+  assert.deepEqual(model.tables[0]?.policies, []);
+  assert.equal('rowLevelSecurity' in model.tables[0], false);
+});
+
+test('serializeModel round-trips policies and row-level security in declaration order', async (t) => {
+  const payload = {
+    tables: [
+      tablePayload({
+        policies: [
+          {
+            name: 'select_only',
+            command: 'select',
+            permissive: true,
+            roles: ['app'],
+            using: 'id > 0',
+          },
+          {
+            name: 'all_rows',
+            command: 'all',
+            permissive: false,
+            roles: [],
+            withCheck: 'id < 10',
+          },
+        ],
+        rowLevelSecurity: { enabled: true, forced: true },
+      }),
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+  const model = await resolvePayloadOk(t, payload);
+  const bytes = serializeModel(model);
+  const writtenPolicies = payload.tables[0]!.policies as readonly unknown[];
+
+  assert.deepEqual(model.tables[0]?.policies, [writtenPolicies[1], writtenPolicies[0]]);
+  assert.deepEqual(model.tables[0]?.rowLevelSecurity, { enabled: true, forced: true });
+  assert.equal(
+    bytes,
+    `${JSON.stringify(
+      {
+        tables: [
+          tablePayload({
+            policies: [writtenPolicies[1], writtenPolicies[0]],
+            rowLevelSecurity: { enabled: true, forced: true },
+          }),
+        ],
+        sequences: [],
+        views: [],
+        extensions: [],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  assert.deepEqual((await resolvePayloadOk(t, JSON.parse(bytes))).tables[0], model.tables[0]);
+});
+
+test('serializeModel sorts policies, canonicalizes PUBLIC roles, and omits both-false row-level security', async (t) => {
+  const model = await resolvePayloadOk(t, {
+    tables: [
+      tablePayload({
+        policies: [
+          {
+            name: 'z_last',
+            command: 'delete',
+            permissive: true,
+            roles: ['reader', 'PUBLIC', 'reader'],
+          },
+          {
+            name: 'a_first',
+            command: 'insert',
+            permissive: true,
+            roles: [],
+            withCheck: 'true',
+          },
+        ],
+        rowLevelSecurity: { enabled: false, forced: false },
+      }),
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+  const table = model.tables[0];
+  assert.ok(table, 'the table is read');
+
+  // Reader-side normalization: PUBLIC collapses to the default empty roles, roles dedupe, and
+  // an explicitly both-false row-level-security object is absent.
+  assert.deepEqual(
+    table.policies.map((policy) => policy.name),
+    ['a_first', 'z_last'],
+  );
+  assert.deepEqual(table.policies[1]?.roles, []);
+  assert.equal('rowLevelSecurity' in table, false);
+
+  // A direct literal that bypasses the reader is normalized at serialize time too.
+  const direct = {
+    ...table,
+    rowLevelSecurity: { enabled: false, forced: false },
+    policies: [table.policies[1], table.policies[0]],
+  } as Table;
+  const bytes = serializeModel({ ...model, tables: [direct] });
+  const written = JSON.parse(bytes) as {
+    tables: Array<{
+      rowLevelSecurity?: unknown;
+      policies: Array<{ name: string; roles: string[] }>;
+    }>;
+  };
+  const writtenTable = written.tables[0];
+  assert.ok(writtenTable, 'the table is written');
+  assert.equal('rowLevelSecurity' in writtenTable, false);
+  assert.deepEqual(
+    writtenTable.policies.map((policy) => policy.name),
+    ['a_first', 'z_last'],
+  );
+  assert.deepEqual(writtenTable.policies[1]?.roles, []);
+});
+
+test('serializeModel collapses a PUBLIC-first mixed role list to the default roles', async (t) => {
+  const model = await resolvePayloadOk(t, {
+    tables: [
+      tablePayload({
+        policies: [
+          {
+            name: 'p',
+            command: 'all',
+            permissive: true,
+            roles: ['PUBLIC', 'reader', 'admin'],
+          },
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+
+  // A PUBLIC anywhere collapses the whole list, so neither the reader nor the serializer may
+  // carry the named roles forward.
+  assert.deepEqual(model.tables[0]?.policies[0]?.roles, []);
+  const bytes = serializeModel(model);
+  const written = JSON.parse(bytes) as {
+    tables: Array<{ policies: Array<{ roles: string[] }> }>;
+  };
+  assert.deepEqual(written.tables[0]?.policies[0]?.roles, []);
 });

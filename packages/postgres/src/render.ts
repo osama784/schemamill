@@ -22,6 +22,8 @@ import type {
   IndexOwner,
   Model,
   Plan,
+  Policy,
+  PolicyPhaseRefusal,
   PrimaryKey,
   Sequence,
   SequenceFieldChange,
@@ -432,6 +434,10 @@ export function renderSql(plan: Plan, options?: RenderOptions): string {
     );
   }
   assertGroupsTileSteps(plan);
+  // A policy with no safe insertion phase refuses before any statement is emitted: rendering
+  // one half would either reference a not-yet-created object or leave a default-deny window.
+  if (plan.policyRefusal !== undefined)
+    throw new RenderRefusalError(policyRefusalMessage(plan.policyRefusal));
   // Malformed-plan checks come first: an ambiguous enforcement flip is a plain Error, not a
   // name refusal, even when the hand-built pair also collides in the constraint namespace.
   const collapsed =
@@ -498,6 +504,16 @@ function assertGroupsTileSteps(plan: Plan): void {
   if (expected !== stepCount) {
     throw new Error(`plan.groups must tile [0, ${stepCount}), but the groups end at ${expected}`);
   }
+}
+
+/** The pinned refusal for a policy whose expression names both directions of the diff. */
+function policyRefusalMessage(refusal: PolicyPhaseRefusal): string {
+  return (
+    `refusing to render: policy ${JSON.stringify(refusal.policy)} on ${renderTable(refusal.table)} ` +
+    'references both an identity added by the plan ' +
+    `(${JSON.stringify(refusal.addedIdentity)}) and a removed or changed identity ` +
+    `(${JSON.stringify(refusal.removedIdentity)}); no safe phase exists`
+  );
 }
 
 /**
@@ -882,8 +898,8 @@ function stepGroupIndices(plan: Plan): number[] {
 /**
  * The table a step principally alters, or `undefined` for a step that only carries tables
  * inside its payload. Every table-level kind — create/drop-table, column, not-null,
- * persistence, identity, primary-key, foreign-key, unique-constraint, check-constraint, and
- * index — answers with its `table`; schema, sequence, extension, view, and comment steps answer
+ * persistence, identity, primary-key, foreign-key, unique-constraint, check-constraint, index,
+ * and policy/row-level-security — answers with its `table`; schema, sequence, extension, view, and comment steps answer
  * `undefined`, because a `referencedTable`, an `ownedBy`, or a view body is never a step's
  * principal table. A materialized-view-owned index also answers `undefined`: it alters a view,
  * not a table. The switch is exhaustive over `Step`, so a new kind cannot quietly acquire an
@@ -924,6 +940,10 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
       return step.object.kind === 'table' ? step.object.table : undefined;
     case 'alter-default-privileges':
       return undefined;
+    case 'create-policy':
+    case 'drop-policy':
+    case 'alter-row-level-security':
+      return step.table;
     case 'create-schema':
     case 'create-sequence':
     case 'drop-sequence':
@@ -946,6 +966,25 @@ export const sqlRenderer: SqlRenderer<Plan> = { render: renderSql };
 export function quoteIdentifier(identifier: string): string {
   if (BARE_IDENTIFIER.test(identifier) && !RESERVED_KEYWORDS.has(identifier)) return identifier;
   return `"${identifier.replaceAll('"', '""')}"`;
+}
+
+/**
+ * `CREATE POLICY` with only non-default clauses, in PostgreSQL grammar order: `AS
+ * RESTRICTIVE`, `FOR <command>`, `TO <roles>`, `USING`, `WITH CHECK`. `FOR ALL`, permissive,
+ * and `PUBLIC` are the canonical defaults and are omitted; expressions are emitted verbatim.
+ */
+function renderCreatePolicy(table: TableIdentity, policy: Policy): string {
+  const clauses: string[] = [];
+  if (!policy.permissive) clauses.push('AS RESTRICTIVE');
+  if (policy.command !== 'all') clauses.push(`FOR ${policy.command.toUpperCase()}`);
+  if (policy.roles.length > 0) clauses.push(`TO ${policy.roles.map(quoteIdentifier).join(', ')}`);
+  if (policy.using !== undefined) clauses.push(`USING (${policy.using})`);
+  if (policy.withCheck !== undefined) clauses.push(`WITH CHECK (${policy.withCheck})`);
+  return (
+    `CREATE POLICY ${quoteIdentifier(policy.name)} ON ${renderTable(table)}` +
+    (clauses.length === 0 ? '' : ` ${clauses.join(' ')}`) +
+    ';'
+  );
 }
 
 /** One plan step as one or more statements, without a trailing newline. */
@@ -1072,6 +1111,21 @@ function renderStep(step: Step, targetVersion: number): string {
       return renderDropIndex(step.owner, step.index, false);
     case 'drop-index-concurrently':
       return renderDropIndex(step.owner, step.index, true);
+    case 'create-policy':
+      return renderCreatePolicy(step.table, step.policy);
+    case 'drop-policy':
+      return `DROP POLICY ${quoteIdentifier(step.policy.name)} ON ${renderTable(step.table)};`;
+    case 'alter-row-level-security': {
+      const action =
+        step.field === 'enabled'
+          ? step.value
+            ? 'ENABLE'
+            : 'DISABLE'
+          : step.value
+            ? 'FORCE'
+            : 'NO FORCE';
+      return `ALTER TABLE ${renderTable(step.table)} ${action} ROW LEVEL SECURITY;`;
+    }
     case 'create-sequence':
       return renderCreateSequence(step.sequence);
     case 'drop-sequence':

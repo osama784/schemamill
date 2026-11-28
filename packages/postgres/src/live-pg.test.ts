@@ -204,6 +204,45 @@ test('the sequence retention guard allows state-only skips and rejects structura
   );
 });
 
+/**
+ * The RLS scene's plan and catalog claims are checkable without a server: the plan shape and the
+ * scene's own absence of introspection are facts about the scene, while the catalog facts need
+ * `SCHEMAMILL_TEST_PG_URL` and are asserted only by the gated harness loop. This guard keeps the
+ * non-live half of the scene honest on every `pnpm test` run.
+ */
+test('the row-level-security scene plans same-phase policies and omits catalog introspection', () => {
+  const scene = scenes.find((candidate) => candidate.name === 'row-level-security');
+  assert.ok(scene !== undefined, 'the row-level-security scene is part of the live corpus');
+  assert.equal(scene.introspection, undefined, 'catalog RLS introspection is deferred');
+
+  const planned = plan(scene.baseline, scene.target);
+  assert.deepEqual(
+    planned.steps.map((step) => step.kind),
+    [
+      'alter-row-level-security',
+      'drop-policy',
+      'drop-policy',
+      'create-policy',
+      'create-policy',
+      'alter-row-level-security',
+    ],
+    'negative bit, drops, creates, positive bit in one early phase',
+  );
+  assert.equal(planned.policyRefusal, undefined, 'the scene carries no unplaceable policy');
+  assert.equal(planned.groups.length, 1, 'all policy steps share the one transaction group');
+  assert.ok(planned.groups[0]?.transactional, 'policy steps are transactional');
+  assert.ok(
+    (scene.checks ?? []).some((check) => check.sql.includes('pg_policy')),
+    'the scene pins pg_policy rows',
+  );
+  assert.ok(
+    (scene.checks ?? []).some(
+      (check) => check.sql.includes('relrowsecurity') && check.sql.includes('relforcerowsecurity'),
+    ),
+    'the scene pins both pg_class row-security flags',
+  );
+});
+
 /** The base URI, checked to be a `postgresql:` URI that names a database. */
 function validateBaseUrl(raw: string): string {
   let parsed: URL;

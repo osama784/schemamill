@@ -1326,6 +1326,7 @@ export async function mapCatalog(payload: unknown): Promise<ReadResult<Model, Di
             ),
           }),
       indexes: canonicalizeIndexNames(identity, namedIndexes).sort(compareIndexes),
+      policies: [],
       ...(persistence === undefined ? {} : { persistence }),
       ...(row.comment === null ? {} : { comment: row.comment }),
     });

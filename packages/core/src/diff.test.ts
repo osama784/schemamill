@@ -13,7 +13,9 @@ import type {
   ForeignKey,
   Index,
   Model,
+  Policy,
   PrimaryKey,
+  RowLevelSecurity,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
@@ -42,6 +44,15 @@ const column = (name: string, fields: Partial<Omit<Column, 'name'>> = {}): Colum
   ...fields,
 });
 
+/** A canonical policy: `FOR ALL`, permissive, `PUBLIC`, and no expressions unless stated. */
+const policy = (name: string, fields: Partial<Omit<Policy, 'name'>> = {}): Policy => ({
+  name,
+  command: 'all',
+  permissive: true,
+  roles: [],
+  ...fields,
+});
+
 interface TableParts {
   schema?: string;
   columns?: readonly Column[];
@@ -51,6 +62,8 @@ interface TableParts {
   checkConstraints?: readonly CheckConstraint[];
   exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
+  rowLevelSecurity?: RowLevelSecurity;
   persistence?: TablePersistence;
   comment?: string;
 }
@@ -68,6 +81,8 @@ const table = (name: string, parts: TableParts = {}): Table => ({
     ? {}
     : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
+  ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
@@ -5595,4 +5610,98 @@ test('changed owner and privilege payloads are independent copies', () => {
   assert.notStrictEqual(privilegeChange.before, privileges);
   assert.notStrictEqual(privilegeChange.before![0], privileges[0]);
   assert.notStrictEqual(privilegeChange.before![0]!.privileges, privileges[0]!.privileges);
+});
+
+test('policy changes follow index changes in name order with row-level security last', () => {
+  const beforeAlpha = policy('alpha', { using: 'id > 1' });
+  const beforeZeta = policy('zeta', { using: 'id > 2' });
+  const afterAlpha = policy('alpha', { using: 'id > 10' });
+  const afterBeta = policy('beta', { command: 'select', roles: ['reader'] });
+  const baseline = table('t', {
+    columns: [column('id')],
+    indexes: [index(['id'], { name: 't_id_idx' })],
+    policies: [beforeZeta, beforeAlpha],
+    rowLevelSecurity: { enabled: false, forced: true },
+  });
+  const target = table('t', {
+    columns: [column('id')],
+    indexes: [index(['id'], { name: 't_id_idx', unique: true })],
+    policies: [afterBeta, afterAlpha],
+    rowLevelSecurity: { enabled: true, forced: true },
+    persistence: 'unlogged',
+  });
+
+  const changes = diff(model(baseline), model(target));
+  assert.equal(changes.length, 1);
+  const changed = changes[0]!;
+  if (changed.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.deepStrictEqual(
+    changed.changes.map((entry) => entry.kind),
+    [
+      'index-changed',
+      'policy-changed',
+      'policy-added',
+      'policy-removed',
+      'row-level-security-changed',
+      'persistence-changed',
+    ],
+  );
+  assert.deepStrictEqual(changed.changes.slice(1, 4), [
+    { kind: 'policy-changed', before: beforeAlpha, after: afterAlpha },
+    { kind: 'policy-added', policy: afterBeta },
+    { kind: 'policy-removed', policy: beforeZeta },
+  ]);
+  assert.deepStrictEqual(changed.changes[4], {
+    kind: 'row-level-security-changed',
+    before: { enabled: false, forced: true },
+    after: { enabled: true, forced: true },
+  });
+});
+
+test('a policy-only change never recreates the table or changes other member equality', () => {
+  const before = policy('p', { using: 'id > 0' });
+  const after = policy('p', { using: 'id > 1' });
+  const baseline = table('t', {
+    columns: [column('id', { type: 'integer', notNull: true })],
+    primaryKey: { name: 't_pkey', columns: ['id'] },
+    policies: [before],
+    rowLevelSecurity: { enabled: true, forced: false },
+  });
+  const target = table('t', {
+    columns: [column('id', { type: 'integer', notNull: true })],
+    primaryKey: { name: 't_pkey', columns: ['id'] },
+    policies: [after],
+    rowLevelSecurity: { enabled: true, forced: false },
+  });
+
+  assert.deepStrictEqual(diff(model(baseline), model(target)), [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'policy-changed', before, after }],
+    },
+  ]);
+
+  // A rename is a removal plus an addition, never a change to one policy.
+  const renamed = diff(
+    model(baseline),
+    model(
+      table('t', {
+        columns: [column('id', { type: 'integer', notNull: true })],
+        primaryKey: { name: 't_pkey', columns: ['id'] },
+        policies: [policy('q', { using: 'id > 0' })],
+        rowLevelSecurity: { enabled: true, forced: false },
+      }),
+    ),
+  );
+  assert.deepStrictEqual(renamed, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        { kind: 'policy-removed', policy: before },
+        { kind: 'policy-added', policy: policy('q', { using: 'id > 0' }) },
+      ],
+    },
+  ]);
 });

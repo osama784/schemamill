@@ -84,6 +84,7 @@ const REFUSAL_MODEL: Model = {
         { unique: false, columns: ['a'] },
         { unique: false, columns: ['a'] },
       ],
+      policies: [],
     },
   ],
   sequences: [],
@@ -699,7 +700,8 @@ const IMPORTABLE_MODEL = `{
             "email"
           ]
         }
-      ]
+      ],
+      "policies": []
     }
   ],
   "sequences": [],
@@ -904,6 +906,7 @@ async function declarationWorkspace(
         uniqueConstraints: [],
         checkConstraints: [...checkConstraints],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -3157,6 +3160,7 @@ const JSON_GADGETS_TABLE = {
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
 };
 const JSON_RETIRED_TABLE = {
   schema: 'public',
@@ -3166,6 +3170,7 @@ const JSON_RETIRED_TABLE = {
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
 };
 const JSON_WIDGET_SEQ = {
   schema: 'public',

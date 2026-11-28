@@ -300,6 +300,9 @@ function collectStepFacts(facts: DeclarationFact[], step: number, planStep: Step
     case 'create-index-concurrently':
     case 'drop-index':
     case 'drop-index-concurrently':
+    case 'create-policy':
+    case 'drop-policy':
+    case 'alter-row-level-security':
     case 'create-sequence':
     case 'drop-sequence':
     case 'alter-sequence':

@@ -38,6 +38,8 @@ import type { Identity } from './identity.ts';
  * - `exclusionConstraints` are sorted by their canonical element text, then constraint name
  *   (`name ?? ''`, so unnamed first).
  * - `indexes` are sorted by name (`name ?? ''`, so unnamed first).
+ * - `policies` are sorted by name (JavaScript string comparison): a policy is identified by its
+ *   name within its table, so a rename is a removal plus an addition.
  * - `sequences` are sorted by schema, then name (JavaScript string comparison).
  * - `views` are sorted by schema, then name (JavaScript string comparison).
  * - `extensions` are sorted by name (JavaScript string comparison); the schema is not part of
@@ -66,6 +68,12 @@ import type { Identity } from './identity.ts';
  * server default. `0` is a stated target meaning no statistics and is distinct from absence,
  * and `-1` is never stored. A table carries
  * `persistence` only when it is `UNLOGGED`; absent means `LOGGED`, PostgreSQL's default.
+ * A table's `rowLevelSecurity` is likewise explicit-only: absent means both flags are false,
+ * and an explicit object with `enabled: false` and `forced: false` is normalized to absent.
+ * A policy's `roles` are opaque role names as written; the source's `PUBLIC` is the default and
+ * canonicalizes to the empty array. `using` and `withCheck` are whitespace-normalized opaque
+ * text, never synthesized from each other. `command: 'all'`, `permissive: true`, and empty roles
+ * are the defaults and are still carried explicitly in the model.
  * `ColumnAttributes` is the target-side carrier a `column-changed` entry and its `alter-column`
  * step use to restate a column's render-relevant values.
  *
@@ -161,6 +169,13 @@ export interface Table extends TableIdentity {
   readonly exclusionConstraints?: readonly ExclusionConstraint[];
   /** Standalone indexes on the table, in the model's deterministic order. */
   readonly indexes: readonly Index[];
+  /** Row-level-access policies on the table, name-sorted; empty when the source declared none. */
+  readonly policies: readonly Policy[];
+  /**
+   * The table's row-level-security flags when either is true; absent means both are false. A
+   * forced table with security disabled is valid and is carried as `enabled: false`.
+   */
+  readonly rowLevelSecurity?: RowLevelSecurity;
   /**
    * The table's persistence when it is not `LOGGED`, PostgreSQL's default; absent means
    * `LOGGED`. Temporary persistence is not modeled and stays flagged by import and introspection.
@@ -175,6 +190,39 @@ export interface Table extends TableIdentity {
    * comment (`COMMENT … IS ''` removes it), text is never whitespace-normalized, and no NUL.
    */
   readonly comment?: string;
+}
+
+/**
+ * A table's row-level-security state. `enabled` is `ENABLE ROW LEVEL SECURITY`, `forced` is
+ * `FORCE ROW LEVEL SECURITY`. Both false is not modeled: it is the absent default.
+ */
+export interface RowLevelSecurity {
+  readonly enabled: boolean;
+  readonly forced: boolean;
+}
+
+/** The row-level-access commands a policy can be declared `FOR`. */
+export type PolicyCommand = 'all' | 'select' | 'insert' | 'update' | 'delete';
+
+/**
+ * One row-level-access policy, identified by its name within a table. `command`,
+ * `permissive`, and `roles` are always carried in canonical form: `FOR ALL` is `'all'`,
+ * permissive (the default) is `true`, and `PUBLIC` is the empty role list. The two expressions
+ * are opaque whitespace-normalized text as written, never derived from one another.
+ */
+export interface Policy {
+  /** The policy's name, as written without quoting. */
+  readonly name: string;
+  /** The command the policy applies to, with the omitted/default `FOR ALL` as `'all'`. */
+  readonly command: PolicyCommand;
+  /** `true` for `AS PERMISSIVE` (also the omitted default), `false` for `AS RESTRICTIVE`. */
+  readonly permissive: boolean;
+  /** Opaque, case-sensitive role names in source order; empty means `PUBLIC`. */
+  readonly roles: readonly string[];
+  /** The `USING` expression as written, whitespace-normalized; absent when not stated. */
+  readonly using?: string;
+  /** The `WITH CHECK` expression as written, whitespace-normalized; absent when not stated. */
+  readonly withCheck?: string;
 }
 
 /**

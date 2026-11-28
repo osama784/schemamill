@@ -44,6 +44,7 @@ function makeTable(name: string, overrides: Partial<Table> = {}): Table {
     uniqueConstraints: [],
     checkConstraints: [],
     indexes: [],
+    policies: [],
     ...overrides,
   };
 }
@@ -500,6 +501,7 @@ const RICH_MODEL: Model = {
           comment: 'idx comment',
         }),
       ],
+      policies: [],
       persistence: 'unlogged',
       comment: 'table comment',
     },

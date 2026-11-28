@@ -166,9 +166,12 @@ import type {
   Index,
   IndexElement,
   Model,
+  Policy,
+  PolicyCommand,
   PrimaryKey,
   ReadResult,
   ReferentialAction,
+  RowLevelSecurity,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -189,6 +192,8 @@ import {
   canonicalDefaultPrivileges,
   canonicalGrants,
   canonicalIntType,
+  canonicalPolicies,
+  canonicalRowLevelSecurity,
   compareGrants,
   defaultSequenceMax,
   defaultSequenceMin,
@@ -211,6 +216,7 @@ import type {
   CommentStmt,
   Constraint,
   CreateExtensionStmt,
+  CreatePolicyStmt,
   CreateSeqStmt,
   CreateStmt,
   CreateTableAsStmt,
@@ -253,6 +259,10 @@ interface TableDraft {
   readonly checkConstraints: CheckConstraint[];
   readonly exclusionConstraints: ExclusionConstraint[];
   readonly indexes: Index[];
+  /** Row-level-access policies in discovery order; the finalizer sorts them by name. */
+  readonly policies: Policy[];
+  /** Row-level-security flags, absent while both are false; the finalizer normalizes them. */
+  rowLevelSecurity?: RowLevelSecurity;
   /**
    * Names of exclusion constraints seen on this table. Draft-only bookkeeping: the exclusion's
    * backing index is never modeled, but `pg_dump` comments it by the constraint's `conname`, so
@@ -814,6 +824,10 @@ function translateStatement(
     );
     return;
   }
+  if ('CreatePolicyStmt' in node) {
+    translateCreatePolicy(statement, node.CreatePolicyStmt, tables, diagnostics);
+    return;
+  }
   if ('CommentStmt' in node && MODELED_COMMENT_OBJECTS.has(node.CommentStmt.objtype ?? '')) {
     translateCommentStatement(
       statement,
@@ -866,13 +880,16 @@ function translateCreateTable(
 
   const columns: Column[] = [];
   // A repeated CREATE TABLE replaces the table wholesale: columns, primary key, foreign keys,
-  // unique constraints, check constraints, indexes, persistence, and the comment.
+  // unique constraints, check constraints, indexes, policies, row-level security, persistence,
+  // and the comment.
   draft.primaryKey = undefined;
   draft.foreignKeys.length = 0;
   draft.uniqueConstraints.length = 0;
   draft.checkConstraints.length = 0;
   draft.exclusionConstraints.length = 0;
   draft.indexes.length = 0;
+  draft.policies.length = 0;
+  draft.rowLevelSecurity = undefined;
   draft.exclusionBackingNames.clear();
   draft.persistence = undefined;
   delete draft.comment;
@@ -2788,6 +2805,37 @@ function translateAlterTableCommand(
   diagnostics: PositionedDiagnostic[],
   context: AlterTableContext,
 ): void {
+  // The four row-security commands carry no `def`, so they must be handled before any
+  // definition-based branch and before the generic skip (which would name them as unsupported).
+  if (
+    command.subtype === 'AT_EnableRowSecurity' ||
+    command.subtype === 'AT_DisableRowSecurity' ||
+    command.subtype === 'AT_ForceRowSecurity' ||
+    command.subtype === 'AT_NoForceRowSecurity'
+  ) {
+    const state: RowLevelSecurity = draft.rowLevelSecurity ?? { enabled: false, forced: false };
+    const enabled =
+      command.subtype === 'AT_EnableRowSecurity'
+        ? true
+        : command.subtype === 'AT_DisableRowSecurity'
+          ? false
+          : state.enabled;
+    const forced =
+      command.subtype === 'AT_ForceRowSecurity'
+        ? true
+        : command.subtype === 'AT_NoForceRowSecurity'
+          ? false
+          : state.forced;
+    draft.rowLevelSecurity =
+      !enabled && !forced
+        ? undefined
+        : {
+            enabled,
+            forced,
+          };
+    return;
+  }
+
   if (
     command.subtype === 'AT_AddConstraint' &&
     command.def !== undefined &&
@@ -2907,6 +2955,257 @@ function translateAlterTableCommand(
   diagnostics.push(
     skipStatement(statement, alterTableActionDescription(command.subtype, identity), identity),
   );
+}
+
+/**
+ * A source-read policy definition, or the reason the whole statement cannot be imported. A
+ * policy is assembled locally and committed only when every field validates, so a rejected form
+ * never leaves a partial policy on the draft.
+ */
+type PolicyDefinitionResult = { readonly policy: Policy } | { readonly reason: string };
+
+/** The canonical `FOR` commands a policy may declare. */
+const POLICY_COMMANDS: readonly PolicyCommand[] = ['all', 'select', 'insert', 'update', 'delete'];
+
+/** The end index of a bare or double-quoted identifier at `from`, or `undefined`. */
+function policyRoleTokenEnd(sql: string, from: number): number | undefined {
+  const at = skipTrivia(sql, from);
+  if (sql[at] === '"') return quotedSpanEnd(sql, at);
+  return readBareIdentifier(sql, at)?.end;
+}
+
+/** The unquoted value of the role token in `[from, end)`. */
+function policyRoleTokenValue(sql: string, from: number, end: number): string {
+  const text = sql.slice(skipTrivia(sql, from), end);
+  return text.startsWith('"') ? text.slice(1, -1).replace(/""/g, '"') : text;
+}
+
+/**
+ * A parenthesized policy expression, whitespace-normalized, with the index just past its closing
+ * parenthesis. The AST has no statement location and an expression's location points inside the
+ * written text, so the source is the only reliable record of the clause and its spelling.
+ */
+function policyExpression(
+  sql: string,
+  from: number,
+  end: number,
+): { readonly value: string; readonly end: number } | undefined {
+  const open = skipTrivia(sql, from);
+  if (open >= end || sql[open] !== '(') return undefined;
+  const close = matchingParen(sql, open);
+  if (close === null || close > end) return undefined;
+  const value = normalizeSourceText(sql.slice(open + 1, close));
+  if (value === '') return undefined;
+  return { value, end: close + 1 };
+}
+
+/** The index just past a table's qualified name at `from`, or `undefined` when unreadable. */
+function policyTableEnd(sql: string, from: number): number | undefined {
+  const first = skipTrivia(sql, from);
+  const name = sql[first] === '"' ? quotedSpanEnd(sql, first) : readBareIdentifier(sql, first)?.end;
+  if (name === undefined) return undefined;
+  const dot = skipTrivia(sql, name);
+  if (sql[dot] !== '.') return name;
+  const second = skipTrivia(sql, dot + 1);
+  const qualified =
+    sql[second] === '"' ? quotedSpanEnd(sql, second) : readBareIdentifier(sql, second)?.end;
+  return qualified;
+}
+
+/**
+ * Reads a `CREATE POLICY` statement into a canonical `Policy`. Clause scanning starts after the
+ * table name and consumes each clause's value in grammar order, so a table, policy, or role named
+ * `using` cannot be mistaken for the `USING` keyword; quoted spans and comments are skipped by
+ * the lexical helpers. `WITH\nCHECK` is accepted because the two words are separated by trivia.
+ */
+function readPolicyDefinition(
+  statement: ParsedStatement,
+  create: CreatePolicyStmt,
+): PolicyDefinitionResult {
+  const name = create.policy_name;
+  const command = create.cmd_name;
+  if (name === undefined || name === '') return { reason: 'missing policy name' };
+  if (command === undefined || !POLICY_COMMANDS.includes(command as PolicyCommand)) {
+    return { reason: 'unsupported command' };
+  }
+
+  const roles: string[] = [];
+  const seenRoles = new Set<string>();
+  let hasPublic = false;
+  for (const roleNode of create.roles ?? []) {
+    if (!('RoleSpec' in roleNode)) return { reason: 'unsupported role spec' };
+    const spec = roleNode.RoleSpec;
+    // PUBLIC anywhere means every role, so it collapses the whole list to the default. The
+    // remaining tokens are still visited below, keeping the rest of the list validated.
+    if (spec.roletype === 'ROLESPEC_PUBLIC') {
+      hasPublic = true;
+      continue;
+    }
+    if (
+      spec.roletype !== 'ROLESPEC_CSTRING' ||
+      typeof spec.rolename !== 'string' ||
+      spec.rolename === ''
+    ) {
+      return { reason: 'unsupported role spec' };
+    }
+    if (seenRoles.has(spec.rolename)) continue;
+    seenRoles.add(spec.rolename);
+    roles.push(spec.rolename);
+  }
+
+  const sql = statement.sql;
+  const location = create.table?.location ?? -1;
+  let from: number | undefined;
+  if (location >= 0) {
+    from = policyTableEnd(sql, byteOffsetToUtf16(sql, location));
+  } else {
+    const on = findTopLevelKeyword(sql, 0, sql.length, 'ON');
+    from = on === null ? undefined : policyTableEnd(sql, skipTrivia(sql, on + 'ON'.length));
+  }
+  if (from === undefined) return { reason: 'unreadable table name' };
+  // The floor is the statement start, not the table name: a declaration with no clauses ends
+  // immediately after the table name, and the terminator trim must not make `end <= from`.
+  const end = statementTextEnd(sql, 0);
+  if (end < from) return { reason: 'unreadable statement text' };
+
+  // PostgreSQL's `permissive` is `true` for the default and for `AS PERMISSIVE`, and omitted for
+  // `AS RESTRICTIVE`; the explicit source clause is the authority for both spellings.
+  let permissive = create.permissive !== false;
+  let using: string | undefined;
+  let withCheck: string | undefined;
+  let cursor = from;
+  while (cursor < end) {
+    cursor = skipTrivia(sql, cursor);
+    if (cursor >= end) break;
+
+    if (isKeywordAt(sql, cursor, 'AS')) {
+      cursor = skipTrivia(sql, cursor + 'AS'.length);
+      if (isKeywordAt(sql, cursor, 'PERMISSIVE')) {
+        permissive = true;
+        cursor += 'PERMISSIVE'.length;
+      } else if (isKeywordAt(sql, cursor, 'RESTRICTIVE')) {
+        permissive = false;
+        cursor += 'RESTRICTIVE'.length;
+      } else {
+        return { reason: 'unsupported permissive clause' };
+      }
+      continue;
+    }
+
+    if (isKeywordAt(sql, cursor, 'FOR')) {
+      const word = readBareIdentifier(sql, skipTrivia(sql, cursor + 'FOR'.length));
+      if (word === undefined) return { reason: 'unreadable command' };
+      cursor = word.end;
+      continue;
+    }
+
+    if (isKeywordAt(sql, cursor, 'TO')) {
+      cursor = skipTrivia(sql, cursor + 'TO'.length);
+      const specs = create.roles ?? [];
+      for (let index = 0; index < specs.length; index += 1) {
+        if (index > 0) {
+          cursor = skipTrivia(sql, cursor);
+          if (sql[cursor] !== ',') return { reason: 'unreadable role list' };
+          cursor = skipTrivia(sql, cursor + 1);
+        }
+        const tokenStart = cursor;
+        const tokenEnd = policyRoleTokenEnd(sql, cursor);
+        if (tokenEnd === undefined) return { reason: 'unreadable role list' };
+        const spec = specs[index];
+        const value = policyRoleTokenValue(sql, tokenStart, tokenEnd);
+        const expected =
+          'RoleSpec' in spec! && spec.RoleSpec.roletype === 'ROLESPEC_PUBLIC'
+            ? 'PUBLIC'
+            : 'RoleSpec' in spec!
+              ? spec.RoleSpec.rolename
+              : undefined;
+        if (expected === undefined) return { reason: 'unsupported role spec' };
+        if (expected === 'PUBLIC' ? value.toUpperCase() !== 'PUBLIC' : value !== expected) {
+          return { reason: 'unreadable role list' };
+        }
+        cursor = tokenEnd;
+      }
+      continue;
+    }
+
+    if (isKeywordAt(sql, cursor, 'USING')) {
+      if (using !== undefined) return { reason: 'malformed USING clause' };
+      const expression = policyExpression(sql, cursor + 'USING'.length, end);
+      if (expression === undefined) return { reason: 'malformed USING clause' };
+      using = expression.value;
+      cursor = expression.end;
+      continue;
+    }
+
+    if (isKeywordAt(sql, cursor, 'WITH')) {
+      const check = skipTrivia(sql, cursor + 'WITH'.length);
+      if (!isKeywordAt(sql, check, 'CHECK')) return { reason: 'unsupported WITH clause' };
+      if (withCheck !== undefined) return { reason: 'malformed WITH CHECK clause' };
+      const expression = policyExpression(sql, check + 'CHECK'.length, end);
+      if (expression === undefined) return { reason: 'malformed WITH CHECK clause' };
+      withCheck = expression.value;
+      cursor = expression.end;
+      continue;
+    }
+
+    break;
+  }
+
+  // A stated expression with no locatable clause is never silently dropped into a policy that
+  // claims to have no expression: the whole statement fails closed.
+  if (create.qual !== undefined && using === undefined) {
+    return { reason: 'malformed USING clause' };
+  }
+  if (create.with_check !== undefined && withCheck === undefined) {
+    return { reason: 'malformed WITH CHECK clause' };
+  }
+
+  return {
+    policy: {
+      name,
+      command: command as PolicyCommand,
+      permissive,
+      roles: hasPublic ? [] : roles,
+      ...(using === undefined ? {} : { using }),
+      ...(withCheck === undefined ? {} : { withCheck }),
+    },
+  };
+}
+
+/** The canonical policy a statement carries, or `undefined` when any part cannot be imported. */
+export function policyFromStatement(
+  statement: ParsedStatement,
+  create: CreatePolicyStmt,
+): Policy | undefined {
+  const result = readPolicyDefinition(statement, create);
+  return 'policy' in result ? result.policy : undefined;
+}
+
+/**
+ * Imports a `CREATE POLICY` onto an already imported plain table. Any unsupported field — an
+ * unknown role spec, an uncuttable expression, or a missing table — skips the whole statement,
+ * never a partial policy.
+ */
+function translateCreatePolicy(
+  statement: ParsedStatement,
+  create: CreatePolicyStmt,
+  tables: Map<string, TableDraft>,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const schema = create.table?.schemaname ?? 'public';
+  const name = create.table?.relname ?? '';
+  const draft = tables.get(tableKey(schema, name));
+  const { description, object } = describeStatement({ CreatePolicyStmt: create });
+  if (draft === undefined) {
+    diagnostics.push(skipStatement(statement, `${description} (table not imported)`, object));
+    return;
+  }
+  const result = readPolicyDefinition(statement, create);
+  if (!('policy' in result)) {
+    diagnostics.push(skipStatement(statement, `${description} (${result.reason})`, object));
+    return;
+  }
+  draft.policies.push(result.policy);
 }
 
 /**
@@ -5134,6 +5433,7 @@ function getOrCreateTable(
     exclusionConstraints: [],
     indexes: [],
     exclusionBackingNames: new Set<string>(),
+    policies: [],
     privileges: [],
   };
   tables.set(key, draft);
@@ -5338,8 +5638,11 @@ function finalizeTable(draft: TableDraft): Table {
           exclusionConstraints: [...draft.exclusionConstraints].sort(compareExclusionConstraints),
         }),
     indexes: [...draft.indexes].sort(compareIndexes),
+    policies: canonicalPolicies(draft.policies),
   };
   if (draft.primaryKey !== undefined) table.primaryKey = draft.primaryKey;
+  const rowLevelSecurity = canonicalRowLevelSecurity(draft.rowLevelSecurity);
+  if (rowLevelSecurity !== undefined) table.rowLevelSecurity = rowLevelSecurity;
   if (draft.persistence !== undefined) table.persistence = draft.persistence;
   if (draft.owner !== undefined) table.owner = draft.owner;
   if (draft.privileges.length > 0) table.privileges = canonicalGrants(draft.privileges);

@@ -22,8 +22,10 @@ import type {
   IndexElement,
   Model,
   Plan,
+  Policy,
   PrimaryKey,
   ReadResult,
+  RowLevelSecurity,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -237,6 +239,8 @@ interface TableParts {
   checkConstraints?: readonly CheckConstraint[];
   exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
+  rowLevelSecurity?: RowLevelSecurity;
   owner?: string;
   privileges?: readonly Grant[];
 }
@@ -256,6 +260,8 @@ const table = (name: string, parts: TableParts = {}): Table => ({
     ? {}
     : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
+  ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.owner === undefined ? {} : { owner: parts.owner }),
   ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
 });
@@ -644,6 +650,27 @@ const relIsPopulated = (relationName: string, schema = 'public'): string =>
 const relOptionsOf = (relationName: string, schema = 'public'): string =>
   `select array_to_string(reloptions, ',') from pg_class` +
   ` where oid = '${schema}.${relationName}'::regclass`;
+
+/**
+ * One table's policies, in name order, each as
+ * `name|polcmd|permissive|public-roles|has-using|has-with-check`. `polcmd` is `"char"` and is
+ * cast explicitly; every boolean renders as a stable `t`/`f`, so the check is portable across
+ * server versions. The clause flags and the PUBLIC-role check pin the catalog facts without
+ * depending on a server version's exact `pg_get_expr` deparse spelling.
+ */
+const policyFactsOf = (tableName: string, schema = 'public'): string =>
+  `select coalesce(string_agg(polname || '|' || polcmd::text || '|' ||` +
+  ` case when polpermissive then 't' else 'f' end || '|' ||` +
+  ` case when polroles = '{0}'::oid[] then 't' else 'f' end || '|' ||` +
+  ` case when polqual is not null then 't' else 'f' end || '|' ||` +
+  ` case when polwithcheck is not null then 't' else 'f' end, ',' order by polname), '')` +
+  ` from pg_catalog.pg_policy where polrelid = '${schema}.${tableName}'::regclass`;
+
+/** One table's `pg_class` row-security flags as `relrowsecurity|relforcerowsecurity`, each `t`/`f`. */
+const rowSecurityFlagsOf = (tableName: string, schema = 'public'): string =>
+  `select case when relrowsecurity then 't' else 'f' end || '|' ||` +
+  ` case when relforcerowsecurity then 't' else 'f' end from pg_class` +
+  ` where oid = '${schema}.${tableName}'::regclass`;
 
 /** Whether the relation named `name` exists, as `t` or `f`: no cast failure for an absent object. */
 const relationExists = (name: string, schema = 'public'): string =>
@@ -8559,6 +8586,150 @@ const unnamedNotNullOccupancyScene = (): LiveScene => {
   };
 };
 
+/**
+ * Row-level-security round trip. The baseline has two policies and RLS enabled but not forced;
+ * the target changes one policy, removes the other, adds a third, and flips both state bits. All
+ * policies are `PUBLIC`, so the scene needs no database roles. Catalog introspection is deferred
+ * (see the plan's `Deferred`): the scene deliberately declares no `introspection`, and its parity
+ * evidence is the harness's unconditional cross-import full-model diff, backed by the raw-SQL
+ * `pg_policy`/`pg_class` checks and the import checks on both dumps.
+ */
+const rowLevelSecurityScene = (): LiveScene => {
+  const id = column('id', { type: 'integer' });
+  const keep: Policy = {
+    name: 'keep_policy',
+    command: 'select',
+    permissive: true,
+    roles: [],
+    using: 'id > 0',
+  };
+  const dropped: Policy = {
+    name: 'drop_policy',
+    command: 'all',
+    permissive: true,
+    roles: [],
+    using: 'id >= 0',
+  };
+  const baseline = model(
+    table('accounts', {
+      columns: [id],
+      policies: [dropped, keep],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  const target = model(
+    table('accounts', {
+      columns: [id],
+      policies: [
+        {
+          name: 'add_policy',
+          command: 'insert',
+          permissive: false,
+          roles: [],
+          withCheck: 'id < 100',
+        },
+        { ...keep, using: 'id > 1' },
+      ],
+      rowLevelSecurity: { enabled: false, forced: true },
+    }),
+  );
+  const beforeFacts = 'drop_policy|*|t|t|t|f,keep_policy|r|t|t|t|f';
+  const afterFacts = 'add_policy|a|f|t|f|t,keep_policy|r|t|t|t|f';
+
+  return {
+    name: 'row-level-security',
+    baseline,
+    target,
+    baselineChecks: [
+      {
+        description: 'the baseline carries its two PUBLIC policies',
+        sql: policyFactsOf('accounts'),
+        expected: beforeFacts,
+      },
+      {
+        description: 'the baseline enables RLS without forcing it',
+        sql: rowSecurityFlagsOf('accounts'),
+        expected: 't|f',
+      },
+    ],
+    targetChecks: [
+      {
+        description: 'the target build carries the added, changed, and removed policy rows',
+        sql: policyFactsOf('accounts'),
+        expected: afterFacts,
+      },
+      {
+        description: 'the target build disables RLS and forces it',
+        sql: rowSecurityFlagsOf('accounts'),
+        expected: 'f|t',
+      },
+    ],
+    planChecks: [
+      {
+        description:
+          'one transactional phase holds the negative bit, the drops, the creates, and the positive bit',
+        failure: (steps, planned) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          const expected =
+            'alter-row-level-security,drop-policy,drop-policy,' +
+            'create-policy,create-policy,alter-row-level-security';
+          if (kinds !== expected) return `unexpected steps: ${kinds}`;
+          const first = steps[0];
+          const last = steps[steps.length - 1];
+          if (
+            first?.kind !== 'alter-row-level-security' ||
+            first.field !== 'enabled' ||
+            first.value !== false
+          ) {
+            return 'the first step must disable RLS';
+          }
+          if (
+            last?.kind !== 'alter-row-level-security' ||
+            last.field !== 'forced' ||
+            last.value !== true
+          ) {
+            return 'the last step must force RLS';
+          }
+          if (planned.policyRefusal !== undefined) {
+            return 'the scene must not trigger a policy-phase refusal';
+          }
+          return planned.groups.length === 1 && planned.groups[0]?.transactional === true
+            ? undefined
+            : 'every policy step must stay in one transactional group';
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migration leaves exactly the target policies in pg_policy',
+        sql: policyFactsOf('accounts'),
+        expected: afterFacts,
+      },
+      {
+        description: 'the migration flips both pg_class row-security flags',
+        sql: rowSecurityFlagsOf('accounts'),
+        expected: 'f|t',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the same policies and the same RLS bits',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === 'accounts');
+          if (entry === undefined) return `${source}: accounts is not imported`;
+          const names = entry.policies.map((policy) => policy.name).join(',');
+          if (names !== 'add_policy,keep_policy') return `${source}: policies: ${names}`;
+          const bits = entry.rowLevelSecurity;
+          if (bits === undefined || bits.enabled !== false || bits.forced !== true) {
+            return `${source}: rowLevelSecurity: ${JSON.stringify(bits)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+  };
+};
+
 /** Every scene, in the order the harness runs them. */
 export const scenes: readonly LiveScene[] = [
   createTableScene(),
@@ -8621,4 +8792,5 @@ export const scenes: readonly LiveScene[] = [
   viewDependencyChainScene(),
   viewColumnRewriteScene(),
   objectPrivilegesScene(),
+  rowLevelSecurityScene(),
 ];

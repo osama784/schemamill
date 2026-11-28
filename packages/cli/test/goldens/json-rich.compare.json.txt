@@ -58,7 +58,8 @@
           "foreignKeys": [],
           "uniqueConstraints": [],
           "checkConstraints": [],
-          "indexes": []
+          "indexes": [],
+          "policies": []
         }
       },
       {
@@ -76,7 +77,8 @@
           "foreignKeys": [],
           "uniqueConstraints": [],
           "checkConstraints": [],
-          "indexes": []
+          "indexes": [],
+          "policies": []
         }
       },
       {

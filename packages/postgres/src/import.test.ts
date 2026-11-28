@@ -7,11 +7,12 @@ import type { Diagnostic, Model, Sequence } from '@schemamill/core';
 import {
   describeStatement,
   extractCollationText,
+  policyFromStatement,
   readCreateExtensionOptions,
   storeComment,
 } from './import.ts';
 import { ddlImporter, importDump } from './index.ts';
-import type { ParsedStatement } from './parse.ts';
+import { parseDump, type ParsedStatement } from './parse.ts';
 
 /** Kind, code, and object of a diagnostic, with `object` omitted for errors. */
 const summarize = (diagnostic: Diagnostic) =>
@@ -133,6 +134,7 @@ const EXPECTED_MODEL: Model = {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
     {
       schema: 'app',
@@ -163,6 +165,7 @@ const EXPECTED_MODEL: Model = {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
     {
       schema: 'public',
@@ -216,6 +219,7 @@ const EXPECTED_MODEL: Model = {
       uniqueConstraints: [{ columns: ['email'] }],
       checkConstraints: [{ expression: '(age >= 0)' }],
       indexes: [{ name: 'idx_users_email', unique: false, columns: ['email'] }],
+      policies: [],
       owner: 'app',
       privileges: [{ grantee: 'app', privileges: ['select'] }],
       comment: 'people',
@@ -351,37 +355,7 @@ const LONG_TAIL_DIAGNOSTICS = [
     kind: 'skip',
     code: 'unsupported-statement',
     object: 'pol',
-    message: 'skipped CREATE POLICY pol ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'pol',
     message: 'skipped ALTER POLICY pol ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls ENABLE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls DISABLE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls FORCE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls NO FORCE ROW LEVEL SECURITY',
   },
   {
     kind: 'skip',
@@ -540,6 +514,23 @@ test('names every long-tail family in dump order', async () => {
   // The materialized view's comment lands on the modeled view; the foreign table's stays skipped.
   const materializedView = model.views.find((view) => view.name === 'mv');
   assert.equal(materializedView?.comment, 'x');
+
+  // CREATE POLICY and the four RLS forms are imported, not skipped. The final ENABLE/DISABLE
+  // and FORCE/NO FORCE pairs leave both flags false, so the RLS object is absent.
+  const policyTable = model.tables.find((table) => table.name === 't');
+  assert.deepEqual(policyTable?.policies, [
+    {
+      name: 'pol',
+      command: 'select',
+      permissive: true,
+      roles: [],
+      using: '(id > 0)',
+    },
+  ]);
+  const rlsTable = model.tables.find((table) => table.name === 'rls');
+  assert.ok(rlsTable, 'the rls table is imported');
+  assert.equal('rowLevelSecurity' in rlsTable, false);
+  assert.deepEqual(rlsTable.policies, []);
 });
 
 test('imports LIKE and INHERITS tables partially, flagging the dropped clauses', async () => {
@@ -3245,6 +3236,7 @@ test('replaces a repeated CREATE TABLE wholesale', async () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -3448,6 +3440,7 @@ test('flags and drops IF NOT EXISTS on a table, importing it', async () => {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
   ]);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
@@ -3505,6 +3498,7 @@ test('flags IF NOT EXISTS on every repeated CREATE TABLE and keeps the last draf
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
   ]);
 });
@@ -3586,6 +3580,7 @@ test('binds the DdlImporter seam', async () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -4756,6 +4751,7 @@ test('reads the pg_dump attribute spellings captured live (PostgreSQL 16.15)', a
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
       persistence: 'unlogged',
     },
   ]);
@@ -6834,5 +6830,240 @@ test('keeps named skips for unmodeled grant families and grant-role statements',
       'skipped GrantRoleStmt statement',
       'skipped AlterDefaultPrivilegesStmt statement',
     ],
+  );
+});
+
+/** The imported table named `t`, failing loudly when the dump did not import one. */
+async function importedTable(dump: string): Promise<{
+  readonly table: Model['tables'][number];
+  readonly diagnostics: readonly Diagnostic[];
+}> {
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the t table is imported');
+  return { table, diagnostics };
+}
+
+test('imports CREATE POLICY with canonical fields in name order', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY z_last ON public.t FOR ALL TO PUBLIC USING (id > 0) WITH CHECK (id < 10);`,
+      `CREATE POLICY a_first ON public.t AS RESTRICTIVE FOR SELECT TO app, reader USING (id = 1);`,
+      `CREATE POLICY m_middle ON public.t FOR INSERT TO app WITH CHECK (id > 2);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    {
+      name: 'a_first',
+      command: 'select',
+      permissive: false,
+      roles: ['app', 'reader'],
+      using: 'id = 1',
+    },
+    {
+      name: 'm_middle',
+      command: 'insert',
+      permissive: true,
+      roles: ['app'],
+      withCheck: 'id > 2',
+    },
+    {
+      name: 'z_last',
+      command: 'all',
+      permissive: true,
+      roles: [],
+      using: 'id > 0',
+      withCheck: 'id < 10',
+    },
+  ]);
+  // No clause is synthesized: an INSERT policy keeps only its WITH CHECK.
+  assert.equal('using' in table.policies[1]!, false);
+  assert.equal('rowLevelSecurity' in table, false);
+});
+
+test('imports a mixed role list containing PUBLIC as the default roles', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY public_first ON public.t TO PUBLIC, alice USING (true);`,
+      `CREATE POLICY public_last ON public.t TO alice, PUBLIC USING (true);`,
+    ].join('\n'),
+  );
+
+  // PUBLIC already means every role, so it collapses the whole list wherever it appears; the
+  // remaining role tokens are still consumed and validated by the TO scan.
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    { name: 'public_first', command: 'all', permissive: true, roles: [], using: 'true' },
+    { name: 'public_last', command: 'all', permissive: true, roles: [], using: 'true' },
+  ]);
+});
+
+test('finds WITH CHECK across whitespace and ignores a quoted WITH CHECK literal', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY quoted ON public.t FOR UPDATE`,
+      `  USING ('WITH CHECK' = id)`,
+      `  WITH`,
+      `  CHECK (id > 1);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    {
+      name: 'quoted',
+      command: 'update',
+      permissive: true,
+      roles: [],
+      using: "'WITH CHECK' = id",
+      withCheck: 'id > 1',
+    },
+  ]);
+});
+
+test('finds clauses after a table, policy, or role named using', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE public.using (id integer);`,
+      `CREATE POLICY "using" ON public.using TO "using" USING (id > 0) WITH CHECK (id < 9);`,
+    ].join('\n'),
+  );
+  const target = model.tables.find((candidate) => candidate.name === 'using');
+  assert.ok(target, 'the using table is imported');
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(target.policies, [
+    {
+      name: 'using',
+      command: 'all',
+      permissive: true,
+      roles: ['using'],
+      using: 'id > 0',
+      withCheck: 'id < 9',
+    },
+  ]);
+});
+
+test('skips the whole policy on an unsupported role spec', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY skipped ON public.t TO CURRENT_USER USING (id > 0);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.policies, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'skipped',
+      message: 'skipped CREATE POLICY skipped ON public.t (unsupported role spec)',
+    },
+  ]);
+});
+
+test('skips the whole policy when its expression text cannot be cut', async () => {
+  const { table, diagnostics } = await importedTable(
+    [`CREATE TABLE public.t (id integer);`, `CREATE POLICY p ON public.t;`].join('\n'),
+  );
+
+  // A clause-free policy is legal and imports with its canonical defaults.
+  assert.deepEqual(table.policies, [{ name: 'p', command: 'all', permissive: true, roles: [] }]);
+  assert.deepEqual(diagnostics, []);
+
+  const { statements } = await parseDump(`CREATE POLICY p ON public.t;`);
+  const statement = statements[0];
+  assert.ok(statement, 'the policy statement parsed');
+  const node = statement.result.stmts?.[0]?.stmt;
+  assert.ok(node && 'CreatePolicyStmt' in node, 'the statement is a CreatePolicyStmt');
+  assert.equal(
+    policyFromStatement(statement, {
+      ...node.CreatePolicyStmt,
+      qual: { A_Const: { boolval: { boolval: true } } },
+    }),
+    undefined,
+    'a stated expression without a USING clause is rejected whole',
+  );
+});
+
+test('skips a policy whose table was not imported', async () => {
+  const { diagnostics } = await importDump(`CREATE POLICY p ON public.missing USING (true);`);
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'p',
+      message: 'skipped CREATE POLICY p ON public.missing (table not imported)',
+    },
+  ]);
+});
+
+test('applies row-level-security statements, including FORCE while disabled', async () => {
+  const forceOnly = await importedTable(
+    [`CREATE TABLE public.t (id integer);`, `ALTER TABLE public.t FORCE ROW LEVEL SECURITY;`].join(
+      '\n',
+    ),
+  );
+  assert.deepEqual(forceOnly.diagnostics, []);
+  assert.deepEqual(forceOnly.table.rowLevelSecurity, { enabled: false, forced: true });
+
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t NO FORCE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t FORCE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t DISABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t NO FORCE ROW LEVEL SECURITY;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.equal('rowLevelSecurity' in table, false, 'both-false state is absent');
+
+  const enabled = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `ALTER TABLE ONLY public.t ENABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE ONLY public.t FORCE ROW LEVEL SECURITY;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(enabled.table.rowLevelSecurity, { enabled: true, forced: true });
+});
+
+test('skips a row-level-security statement naming a missing table', async () => {
+  const { diagnostics } = await importDump(`ALTER TABLE public.missing ENABLE ROW LEVEL SECURITY;`);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.missing',
+      message: 'skipped ALTER TABLE public.missing (table not imported)',
+    },
+  ]);
+});
+
+test('a repeated CREATE TABLE clears policies and row-level security state', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t FORCE ROW LEVEL SECURITY;`,
+      `CREATE TABLE public.t (id integer, name text);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, []);
+  assert.equal('rowLevelSecurity' in table, false);
+  assert.deepEqual(
+    table.columns.map((column) => column.name),
+    ['id', 'name'],
   );
 });

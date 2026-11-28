@@ -53,6 +53,7 @@ const table = (name: string, columns: readonly Column[] = [], schema = 'public')
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
 });
 
 /** A model of the given tables. */

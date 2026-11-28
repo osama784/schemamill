@@ -22,6 +22,8 @@ export {
   sequenceTypeChange,
 } from './sequence.ts';
 export {
+  canonicalPolicies,
+  canonicalRowLevelSecurity,
   initWorkspace,
   resolveWorkspace,
   serializeModel,

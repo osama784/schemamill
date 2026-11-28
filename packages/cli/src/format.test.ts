@@ -12,9 +12,11 @@ import type {
   IdentityChange,
   Index,
   Plan,
+  Policy,
   PrimaryKey,
   Step,
   Table,
+  TableChange,
   UniqueConstraint,
 } from '@schemamill/core';
 
@@ -293,6 +295,7 @@ test('added and removed columns and added tables surface an identity column', ()
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -428,6 +431,7 @@ test('added and removed columns print their attributes before the constraints', 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
         persistence: 'unlogged',
       },
     },
@@ -780,6 +784,7 @@ test('added and removed tables list their constraints and indexes', () => {
         uniqueConstraints: [{ name: 'added_code_key', columns: ['code'] }],
         checkConstraints: [{ name: 'added_code_check', expression: "code <> ''" }],
         indexes: [{ name: 'added_code_idx', unique: true, columns: ['code'] }],
+        policies: [],
       },
     },
     {
@@ -792,6 +797,7 @@ test('added and removed tables list their constraints and indexes', () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ name: 'gone_id_idx', unique: false, columns: ['id'] }],
+        policies: [],
       },
     },
   ];
@@ -1556,6 +1562,7 @@ const aTable = (overrides: Partial<Table> = {}): Table => ({
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
   ...overrides,
 });
 
@@ -1891,5 +1898,198 @@ test('index lines carry expression elements, INCLUDE, and the partial WHERE', ()
     ['~ table public.t', '    ~ index t_idx: include (d) → (c), where b > 0 → a > 0', ''].join(
       '\n',
     ),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// RLS policies and row-level-security state (workstream 3)
+// ---------------------------------------------------------------------------
+
+const READ_POLICY: Policy = {
+  name: 'read_accounts',
+  command: 'select',
+  permissive: true,
+  roles: ['reader', 'auditor'],
+  using: 'id > 0',
+};
+const WRITE_POLICY: Policy = {
+  name: 'write_accounts',
+  command: 'insert',
+  permissive: false,
+  roles: [],
+  withCheck: 'id < 100',
+};
+const POLICY_line = (policy: Policy): string =>
+  `policy ${policy.name}: ${policy.command}, ${policy.permissive ? 'permissive' : 'restrictive'}, ` +
+  `roles [${policy.roles.length === 0 ? 'PUBLIC' : policy.roles.join(', ')}], ` +
+  `using ${policy.using ?? '(none)'}, with check ${policy.withCheck ?? '(none)'}`;
+
+test('added and removed tables list every policy and the row-level-security state', () => {
+  assert.equal(
+    formatChanges([
+      {
+        kind: 'table-added',
+        table: {
+          schema: 'public',
+          name: 'accounts',
+          columns: [{ name: 'id', type: 'integer', notNull: false }],
+          foreignKeys: [],
+          uniqueConstraints: [],
+          checkConstraints: [],
+          indexes: [],
+          policies: [READ_POLICY, WRITE_POLICY],
+          rowLevelSecurity: { enabled: true, forced: false },
+        },
+      },
+      {
+        kind: 'table-removed',
+        table: aTable({ name: 'gone', policies: [READ_POLICY] }),
+      },
+    ]),
+    [
+      '+ table public.accounts',
+      '    id integer',
+      `    ${POLICY_line(READ_POLICY)}`,
+      `    ${POLICY_line(WRITE_POLICY)}`,
+      '    row-level security enabled true, forced false',
+      '',
+      '- table public.gone',
+      `    ${POLICY_line(READ_POLICY)}`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('policy and row-level-security table changes print every field on both sides', () => {
+  const changes: readonly TableChange[] = [
+    { kind: 'policy-added', policy: WRITE_POLICY },
+    { kind: 'policy-removed', policy: READ_POLICY },
+    {
+      kind: 'policy-changed',
+      before: READ_POLICY,
+      after: { ...READ_POLICY, using: 'id > 1', withCheck: 'id < 100' },
+    },
+    {
+      kind: 'row-level-security-changed',
+      before: { enabled: true, forced: false },
+      after: { enabled: false, forced: true },
+    },
+    { kind: 'row-level-security-changed', after: { enabled: true, forced: false } },
+  ];
+
+  assert.equal(
+    formatChanges([
+      { kind: 'table-changed', table: { schema: 'public', name: 'accounts' }, changes },
+    ]),
+    [
+      '~ table public.accounts',
+      `    + ${POLICY_line(WRITE_POLICY)}`,
+      `    - ${POLICY_line(READ_POLICY)}`,
+      `    ~ policy read_accounts: select, permissive, roles [reader, auditor], using id > 0, with check (none) → select, permissive, roles [reader, auditor], using id > 1, with check id < 100`,
+      '    ~ row-level security enabled true → false, forced false → true',
+      '    ~ row-level security enabled (none) → true, forced (none) → false',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('policy and row-level-security steps print their full payloads', () => {
+  const steps: readonly Step[] = [
+    { kind: 'create-policy', table: { schema: 'public', name: 'accounts' }, policy: WRITE_POLICY },
+    { kind: 'drop-policy', table: { schema: 'public', name: 'accounts' }, policy: READ_POLICY },
+    {
+      kind: 'alter-row-level-security',
+      table: { schema: 'public', name: 'accounts' },
+      field: 'enabled',
+      value: false,
+    },
+  ];
+  const details = [
+    `public.accounts: ${POLICY_line(WRITE_POLICY)}`,
+    `public.accounts: ${POLICY_line(READ_POLICY)}`,
+    'public.accounts: row-level security enabled false',
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+
+  assert.equal(
+    formatPlan({
+      steps,
+      groups: [{ start: 0, end: steps.length, transactional: true }],
+    }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ...steps.map((step, index) => ` ${index + 1}. ${step.kind.padEnd(width)}  ${details[index]}`),
+      '',
+    ].join('\n'),
+  );
+});
+
+/**
+ * `formatTable` has no exhaustive union guard, so the fixture below names every `Table` key.
+ * Adding a field to `Table` fails the `Record<keyof Table, true>` assignment until this fixture
+ * decides how the human diff should display it; `comment` is intentionally not a table member
+ * line because it is its own `Change` kind.
+ */
+const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
+  schema: true,
+  name: true,
+  columns: true,
+  primaryKey: true,
+  foreignKeys: true,
+  uniqueConstraints: true,
+  checkConstraints: true,
+  exclusionConstraints: true,
+  indexes: true,
+  policies: true,
+  rowLevelSecurity: true,
+  persistence: true,
+  owner: true,
+  privileges: true,
+  comment: true,
+};
+
+test('formatTable has an explicit fixture covering every Table field', () => {
+  const table: Table = {
+    schema: 'app',
+    name: 'widgets',
+    columns: [{ name: 'id', type: 'integer', notNull: true }],
+    primaryKey: { name: 'widgets_pkey', columns: ['id'] },
+    foreignKeys: [
+      {
+        columns: ['id'],
+        referencedColumns: [],
+        referencedTable: { schema: 'app', name: 'parents' },
+      },
+    ],
+    uniqueConstraints: [{ name: 'widgets_code_key', columns: ['code'] }],
+    checkConstraints: [{ name: 'widgets_id_check', expression: 'id > 0' }],
+    exclusionConstraints: [{ elements: 'id WITH =', accessMethod: 'btree' }],
+    indexes: [{ name: 'widgets_id_idx', unique: false, columns: ['id'] }],
+    policies: [READ_POLICY],
+    rowLevelSecurity: { enabled: false, forced: true },
+    persistence: 'unlogged',
+    owner: 'app_owner',
+    privileges: [{ grantee: 'reader', privileges: ['SELECT'] }],
+    comment: 'not a table member line',
+  };
+  assert.deepEqual(Object.keys(TABLE_FIELD_FIXTURE).sort(), Object.keys(table).sort());
+
+  assert.equal(
+    formatChanges([{ kind: 'table-added', table }]),
+    [
+      '+ table app.widgets',
+      '    id integer NOT NULL',
+      '    primary key widgets_pkey (id)',
+      '    foreign key (id) → app.parents',
+      '    unique constraint widgets_code_key (code)',
+      '    check constraint widgets_id_check CHECK (id > 0)',
+      '    exclusion constraint EXCLUDE USING btree (id WITH =)',
+      '    index widgets_id_idx (id)',
+      `    ${POLICY_line(READ_POLICY)}`,
+      '    row-level security enabled false, forced true',
+      '    owner app_owner',
+      '    grant reader: SELECT',
+      '',
+    ].join('\n'),
   );
 });

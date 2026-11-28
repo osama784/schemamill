@@ -19,8 +19,11 @@ import type {
   Index,
   IndexElement,
   Model,
+  Policy,
+  PolicyCommand,
   PrimaryKey,
   ReferentialAction,
+  RowLevelSecurity,
   Sequence,
   SequenceDataType,
   SequenceOwner,
@@ -427,6 +430,40 @@ function compareStrings(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/**
+ * Canonicalizes policy roles: `PUBLIC` anywhere collapses the whole list to the default empty
+ * list, and repeated opaque names keep only their first occurrence in source order.
+ */
+function canonicalPolicyRoles(roles: readonly string[]): string[] {
+  if (roles.includes('PUBLIC')) return [];
+  const seen = new Set<string>();
+  const canonical: string[] = [];
+  for (const role of roles) {
+    if (role === 'PUBLIC' || seen.has(role)) continue;
+    seen.add(role);
+    canonical.push(role);
+  }
+  return canonical;
+}
+
+/** Policies in canonical name order with canonical roles; callers own the returned array. */
+export function canonicalPolicies(policies: readonly Policy[] | undefined): Policy[] {
+  return (policies ?? [])
+    .map((policy) => ({ ...policy, roles: canonicalPolicyRoles(policy.roles) }))
+    .sort((left, right) => compareStrings(left.name, right.name));
+}
+
+/**
+ * The row-level-security object to carry, or `undefined` for the both-false default. Direct
+ * literals and copies bypass the reader, so writers and copiers share this normalization.
+ */
+export function canonicalRowLevelSecurity(
+  value: RowLevelSecurity | undefined,
+): RowLevelSecurity | undefined {
+  if (value === undefined || (!value.enabled && !value.forced)) return undefined;
+  return { enabled: value.enabled, forced: value.forced };
+}
+
 /** A copy of `name` with its fields in declaration order. */
 function serializeName(name: QualifiedName): {
   readonly schema: string;
@@ -436,6 +473,7 @@ function serializeName(name: QualifiedName): {
 }
 
 function serializeTable(table: Table): object {
+  const rowLevelSecurity = canonicalRowLevelSecurity(table.rowLevelSecurity);
   return {
     schema: table.schema,
     name: table.name,
@@ -448,12 +486,25 @@ function serializeTable(table: Table): object {
       ? {}
       : { exclusionConstraints: table.exclusionConstraints.map(serializeExclusionConstraint) }),
     indexes: table.indexes.map(serializeIndex),
+    policies: canonicalPolicies(table.policies).map(serializePolicy),
+    ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined
       ? {}
       : { privileges: canonicalGrants(table.privileges).map(serializeGrant) }),
     ...(table.comment === undefined ? {} : { comment: table.comment }),
+  };
+}
+
+function serializePolicy(policy: Policy): object {
+  return {
+    name: policy.name,
+    command: policy.command,
+    permissive: policy.permissive,
+    roles: [...policy.roles],
+    ...(policy.using === undefined ? {} : { using: policy.using }),
+    ...(policy.withCheck === undefined ? {} : { withCheck: policy.withCheck }),
   };
 }
 
@@ -674,11 +725,15 @@ const TABLE_KEYS = [
   'checkConstraints',
   'exclusionConstraints',
   'indexes',
+  'policies',
+  'rowLevelSecurity',
   'persistence',
   'owner',
   'privileges',
   'comment',
 ] as const;
+const POLICY_KEYS = ['name', 'command', 'permissive', 'roles', 'using', 'withCheck'] as const;
+const ROW_LEVEL_SECURITY_KEYS = ['enabled', 'forced'] as const;
 const GRANT_KEYS = ['grantee', 'privileges', 'columns', 'grantOption'] as const;
 const DEFAULT_PRIVILEGE_KEYS = ['roles', 'schemas', 'objectType', 'kind', 'grants'] as const;
 const COLUMN_KEYS = [
@@ -979,6 +1034,55 @@ function parseOptional<T>(
   return parse(value, path);
 }
 
+const POLICY_COMMANDS: readonly PolicyCommand[] = ['all', 'select', 'insert', 'update', 'delete'];
+
+/** One row-level-access policy. Missing `policies` on a table is synthesized as empty. */
+function parsePolicy(value: unknown, path: string): Parsed<Policy> {
+  return parseObject(value, path, POLICY_KEYS, (object) => {
+    const name = parseNonEmptyString(object.name, fieldPath(path, 'name'));
+    if (!name.ok) return name;
+    const command = parseEnum(
+      object.command,
+      fieldPath(path, 'command'),
+      POLICY_COMMANDS,
+      'policy command',
+    );
+    if (!command.ok) return command;
+    const permissive = parseBoolean(object.permissive, fieldPath(path, 'permissive'));
+    if (!permissive.ok) return permissive;
+    const roles = parseStringArray(object.roles, fieldPath(path, 'roles'), parseNonEmptyString);
+    if (!roles.ok) return roles;
+    const using = parseOptional(object.using, fieldPath(path, 'using'), parseNonEmptyString);
+    if (!using.ok) return using;
+    const withCheck = parseOptional(
+      object.withCheck,
+      fieldPath(path, 'withCheck'),
+      parseNonEmptyString,
+    );
+    if (!withCheck.ok) return withCheck;
+    return parsed({
+      name: name.value,
+      command: command.value,
+      permissive: permissive.value,
+      roles: canonicalPolicyRoles(roles.value),
+      ...(using.value === undefined ? {} : { using: using.value }),
+      ...(withCheck.value === undefined ? {} : { withCheck: withCheck.value }),
+    });
+  });
+}
+
+/** The explicit-only row-level-security flags, with both false normalized to absent. */
+function parseRowLevelSecurity(value: unknown, path: string): Parsed<RowLevelSecurity | undefined> {
+  const result = parseObject(value, path, ROW_LEVEL_SECURITY_KEYS, (object) => {
+    const enabled = parseBoolean(object.enabled, fieldPath(path, 'enabled'));
+    if (!enabled.ok) return enabled;
+    const forced = parseBoolean(object.forced, fieldPath(path, 'forced'));
+    if (!forced.ok) return forced;
+    return parsed({ enabled: enabled.value, forced: forced.value });
+  });
+  return result.ok ? parsed(canonicalRowLevelSecurity(result.value)) : result;
+}
+
 function parseTable(value: unknown, path: string): Parsed<Table> {
   return parseObject(value, path, TABLE_KEYS, (object) => {
     const schema = parseNonEmptyString(object.schema, fieldPath(path, 'schema'));
@@ -1015,6 +1119,17 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
     if (!exclusionConstraints.ok) return exclusionConstraints;
     const indexes = parseArrayOf(object.indexes, fieldPath(path, 'indexes'), parseIndex);
     if (!indexes.ok) return indexes;
+    const policies =
+      object.policies === undefined
+        ? parsed<Policy[]>([])
+        : parseArrayOf(object.policies, fieldPath(path, 'policies'), parsePolicy);
+    if (!policies.ok) return policies;
+    const rowLevelSecurity = parseOptional(
+      object.rowLevelSecurity,
+      fieldPath(path, 'rowLevelSecurity'),
+      parseRowLevelSecurity,
+    );
+    if (!rowLevelSecurity.ok) return rowLevelSecurity;
     const persistence = parseOptional(
       object.persistence,
       fieldPath(path, 'persistence'),
@@ -1043,6 +1158,8 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
         ? {}
         : { exclusionConstraints: exclusionConstraints.value }),
       indexes: indexes.value,
+      policies: canonicalPolicies(policies.value),
+      ...(rowLevelSecurity.value === undefined ? {} : { rowLevelSecurity: rowLevelSecurity.value }),
       ...(persistence.value === undefined ? {} : { persistence: persistence.value }),
       ...(owner.value === undefined ? {} : { owner: owner.value }),
       ...(privileges.value === undefined ? {} : { privileges: canonicalGrants(privileges.value) }),

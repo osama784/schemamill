@@ -20,6 +20,7 @@ import type {
   Index,
   IndexElement,
   Plan,
+  Policy,
   PrimaryKey,
   Sequence,
   SequenceFieldChange,
@@ -65,7 +66,11 @@ import { assertNever, serializeIndexElement } from '@schemamill/core';
  * schema-qualified, and a changed extension lists its `schema` change after `: `), and a
  * comment change closes the diff as
  * `comment on <target>: <text> → <text>` — signed `+` when the target gains a comment and `-`
- * when it loses one, both sides `JSON.stringify`-quoted with `(none)` for an absent side. A plan
+ * when it loses one, both sides `JSON.stringify`-quoted with `(none)` for an absent side. A table
+ * lists its policies after its indexes and its row-level-security state after them, each policy
+ * spelling out command, permissive flag, roles (`PUBLIC` for the empty list), and both opaque
+ * expressions with `(none)` for a missing one; a policy change keeps its name and shows the whole
+ * before/after payload, and a row-level-security change shows both bits. A plan
  * renders as a numbered header
  * and one line per step: a plan that is a single transactional group covering every step
  * reads `N steps in one transaction:` (singular `1 step in one transaction:`); a plan whose
@@ -331,6 +336,11 @@ function formatTable(sign: string, table: Table): string {
     lines.push(`    ${formatExclusionConstraint(exclusionConstraint)}`);
   }
   for (const index of table.indexes) lines.push(`    ${formatIndex(index)}`);
+  for (const policy of table.policies) lines.push(`    ${formatPolicy(policy)}`);
+  if (table.rowLevelSecurity !== undefined) {
+    const { enabled, forced } = table.rowLevelSecurity;
+    lines.push(`    row-level security enabled ${enabled}, forced ${forced}`);
+  }
   if (table.owner !== undefined) lines.push(`    owner ${formatPresent(table.owner)}`);
   for (const grant of table.privileges ?? []) lines.push(`    grant ${formatGrant(grant)}`);
   return lines.join('\n');
@@ -488,6 +498,22 @@ function formatTableChange(change: TableChange): string {
         change.before,
         change.after,
       )}`;
+    case 'policy-added':
+      return `+ ${formatPolicy(change.policy)}`;
+    case 'policy-removed':
+      return `- ${formatPolicy(change.policy)}`;
+    case 'policy-changed':
+      return `~ policy ${formatPresent(change.before.name)}: ${formatPolicyFields(
+        change.before,
+      )} → ${formatPolicyFields(change.after)}`;
+    case 'row-level-security-changed':
+      return (
+        `~ row-level security enabled ${formatBooleanOptional(change.before?.enabled)} → ` +
+        `${formatBooleanOptional(change.after?.enabled)}, forced ` +
+        `${formatBooleanOptional(change.before?.forced)} → ${formatBooleanOptional(
+          change.after?.forced,
+        )}`
+      );
     case 'persistence-changed':
       return `persistence ${formatPersistence(change.before)} → ${formatPersistence(change.after)}`;
     case 'owner-changed':
@@ -553,6 +579,14 @@ function formatStep(step: Step): string {
       const owner = step.owner.kind === 'table' ? step.owner.table : step.owner.view;
       return `${formatIdentity(owner)}: ${formatIndex(step.index)}`;
     }
+    case 'create-policy':
+      return `${formatIdentity(step.table)}: ${formatPolicy(step.policy)}`;
+    case 'drop-policy':
+      return `${formatIdentity(step.table)}: ${formatPolicy(step.policy)}`;
+    case 'alter-row-level-security':
+      return `${formatIdentity(step.table)}: row-level security ${step.field} ${formatBooleanOptional(
+        step.value,
+      )}`;
     case 'create-sequence':
     case 'drop-sequence':
       return formatIdentity(step.sequence);
@@ -702,6 +736,20 @@ function formatIndex(index: Index): string {
   const include = index.include === undefined ? '' : ` INCLUDE (${index.include.join(', ')})`;
   const where = index.where === undefined ? '' : ` WHERE ${index.where}`;
   return `${unique}index ${name}(${formatIndexElements(index.columns)})${include}${where}`;
+}
+
+/** A policy's canonical fields after its name, in declaration order; `PUBLIC` means empty roles. */
+function formatPolicyFields(policy: Policy): string {
+  const roles = policy.roles.length === 0 ? 'PUBLIC' : policy.roles.join(', ');
+  return (
+    `${policy.command}, ${policy.permissive ? 'permissive' : 'restrictive'}, roles [${roles}], ` +
+    `using ${formatOptional(policy.using)}, with check ${formatOptional(policy.withCheck)}`
+  );
+}
+
+/** One policy line: its name and every canonical field, with `(none)` for an absent expression. */
+function formatPolicy(policy: Policy): string {
+  return `policy ${formatPresent(policy.name)}: ${formatPolicyFields(policy)}`;
 }
 
 /** The display text of an ordered element list: plain column names and raw expression text. */

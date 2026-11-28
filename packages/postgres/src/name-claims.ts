@@ -350,6 +350,9 @@ export function collectNameClaims(plan: Plan, options?: NameClaimOptions): reado
       case 'add-identity':
       case 'drop-identity':
       case 'alter-identity':
+      case 'create-policy':
+      case 'drop-policy':
+      case 'alter-row-level-security':
       case 'create-sequence':
       case 'drop-sequence':
       case 'alter-sequence':

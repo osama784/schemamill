@@ -24,6 +24,8 @@ const oldTableKeys = [
   'checkConstraints',
   'exclusionConstraints',
   'indexes',
+  'policies',
+  'rowLevelSecurity',
   'persistence',
   'comment',
 ];
@@ -81,6 +83,7 @@ const populated = {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
       owner: 'Priv App User',
       privileges: [
         { grantee: 'PUBLIC', privileges: 'ALL' },
@@ -167,6 +170,7 @@ test('resolveWorkspace reads a pre-privilege model byte-identically', async (t) 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [

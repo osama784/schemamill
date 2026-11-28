@@ -24,7 +24,8 @@
       "foreignKeys": [],
       "uniqueConstraints": [],
       "checkConstraints": [],
-      "indexes": []
+      "indexes": [],
+      "policies": []
     },
     {
       "schema": "app",
@@ -70,7 +71,8 @@
       ],
       "uniqueConstraints": [],
       "checkConstraints": [],
-      "indexes": []
+      "indexes": [],
+      "policies": []
     },
     {
       "schema": "app",
@@ -110,6 +112,7 @@
           ]
         }
       ],
+      "policies": [],
       "comment": "one row per account"
     }
   ],

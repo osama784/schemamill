@@ -527,6 +527,9 @@ function findIdentityStep(
       case 'drop-index':
       case 'create-index-concurrently':
       case 'drop-index-concurrently':
+      case 'create-policy':
+      case 'drop-policy':
+      case 'alter-row-level-security':
       case 'create-sequence':
       case 'drop-sequence':
       case 'alter-sequence':

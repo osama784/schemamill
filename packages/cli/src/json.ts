@@ -23,7 +23,10 @@ import type {
   Index,
   IndexOwner,
   Model,
+  Policy,
+  PolicyPhaseRefusal,
   PrimaryKey,
+  RowLevelSecurity,
   Sequence,
   SequenceFieldChange,
   SequenceIdentity,
@@ -75,6 +78,8 @@ export type JsonDocumentInput =
       readonly steps: readonly Step[];
       readonly groups: readonly TransactionGroup[];
       readonly hazards: readonly Hazard[];
+      /** A plan the renderer will refuse, when one of its policies has no safe phase. */
+      readonly policyRefusal?: PolicyPhaseRefusal;
     };
 
 /** The four family counts, in the order `serializeModel` writes them. */
@@ -139,7 +144,16 @@ export interface PlanJsonDocument extends JsonEnvelope {
     readonly steps: readonly object[];
     readonly groups: readonly JsonGroupDto[];
     readonly hazards: readonly object[];
+    readonly policyRefusal?: JsonPolicyRefusalDto;
   };
+}
+
+/** The first policy with no safe phase, projected as the identity and the two conflicting names. */
+export interface JsonPolicyRefusalDto {
+  readonly table: { readonly schema: string; readonly name: string };
+  readonly policy: string;
+  readonly addedIdentity: string;
+  readonly removedIdentity: string;
 }
 
 export type JsonDocument = CompareJsonDocument | PlanJsonDocument;
@@ -174,6 +188,9 @@ export function buildJsonDocument(input: JsonDocumentInput): JsonDocument {
           steps: input.steps.map(mapStep),
           groups: input.groups.map(mapGroup),
           hazards: input.hazards.map(mapHazard),
+          ...(input.policyRefusal === undefined
+            ? {}
+            : { policyRefusal: mapPolicyPhaseRefusal(input.policyRefusal) }),
         },
       };
 }
@@ -232,6 +249,15 @@ function mapDiagnostic(diagnostic: Diagnostic): JsonDiagnosticDto {
 
 function mapGroup(group: TransactionGroup): JsonGroupDto {
   return { start: group.start, end: group.end, transactional: group.transactional };
+}
+
+function mapPolicyPhaseRefusal(refusal: PolicyPhaseRefusal): JsonPolicyRefusalDto {
+  return {
+    table: { schema: refusal.table.schema, name: refusal.table.name },
+    policy: refusal.policy,
+    addedIdentity: refusal.addedIdentity,
+    removedIdentity: refusal.removedIdentity,
+  };
 }
 
 // --- Model payloads, using serializeModel's field names and optional omission -----------------
@@ -447,6 +473,10 @@ function mapTable(table: Table): object {
       ? {}
       : { exclusionConstraints: table.exclusionConstraints.map(mapExclusionConstraint) }),
     indexes: table.indexes.map(mapIndex),
+    policies: table.policies.map(mapPolicy),
+    ...(table.rowLevelSecurity === undefined
+      ? {}
+      : { rowLevelSecurity: mapRowLevelSecurity(table.rowLevelSecurity) }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: table.privileges.map(mapGrant) }),
@@ -738,6 +768,22 @@ function mapChange(change: Change): object {
   }
 }
 
+/** A policy's canonical fields, in declaration order. */
+function mapPolicy(policy: Policy): object {
+  return {
+    name: policy.name,
+    command: policy.command,
+    permissive: policy.permissive,
+    roles: [...policy.roles],
+    ...(policy.using === undefined ? {} : { using: policy.using }),
+    ...(policy.withCheck === undefined ? {} : { withCheck: policy.withCheck }),
+  };
+}
+
+function mapRowLevelSecurity(value: RowLevelSecurity): object {
+  return { enabled: value.enabled, forced: value.forced };
+}
+
 function mapTableChange(change: TableChange): object {
   switch (change.kind) {
     case 'column-added':
@@ -831,6 +877,22 @@ function mapTableChange(change: TableChange): object {
         kind: 'index-changed',
         before: mapIndex(change.before),
         after: mapIndex(change.after),
+      };
+    case 'policy-added':
+      return { kind: 'policy-added', policy: mapPolicy(change.policy) };
+    case 'policy-removed':
+      return { kind: 'policy-removed', policy: mapPolicy(change.policy) };
+    case 'policy-changed':
+      return {
+        kind: 'policy-changed',
+        before: mapPolicy(change.before),
+        after: mapPolicy(change.after),
+      };
+    case 'row-level-security-changed':
+      return {
+        kind: 'row-level-security-changed',
+        ...(change.before === undefined ? {} : { before: mapRowLevelSecurity(change.before) }),
+        ...(change.after === undefined ? {} : { after: mapRowLevelSecurity(change.after) }),
       };
     case 'persistence-changed':
       return {
@@ -1022,6 +1084,25 @@ function mapStep(step: Step): object {
         kind: 'drop-index-concurrently',
         owner: mapIndexOwner(step.owner),
         index: mapIndex(step.index),
+      };
+    case 'create-policy':
+      return {
+        kind: 'create-policy',
+        table: mapTableIdentity(step.table),
+        policy: mapPolicy(step.policy),
+      };
+    case 'drop-policy':
+      return {
+        kind: 'drop-policy',
+        table: mapTableIdentity(step.table),
+        policy: mapPolicy(step.policy),
+      };
+    case 'alter-row-level-security':
+      return {
+        kind: 'alter-row-level-security',
+        table: mapTableIdentity(step.table),
+        field: step.field,
+        value: step.value,
       };
     case 'create-sequence':
       return { kind: 'create-sequence', sequence: mapSequence(step.sequence) };
