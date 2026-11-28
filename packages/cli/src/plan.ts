@@ -102,6 +102,7 @@ export function registerPlan(program: Command): void {
             steps: planned.steps,
             groups: planned.groups,
             hazards,
+            policyRefusal: planned.policyRefusal,
           });
           process.stdout.write(stringifyJsonDocument(document));
           if (refusal !== undefined) {

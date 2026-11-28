@@ -56,13 +56,15 @@ A `plan` result carries the semantic plan in this order; rendered migration SQL 
 | Command | `result` fields |
 | --- | --- |
 | `compare` | `changes` — Change objects in diff order. Nothing else; hazards belong to plan's result alone. |
-| `plan` | `targetVersion` (integer), `steps` (Step objects), `groups` (Group objects), `hazards` (Hazard objects), in that order. |
+| `plan` | `targetVersion` (integer), `steps` (Step objects), `groups` (Group objects), `hazards` (Hazard objects), then optional `policyRefusal`, in that order. |
+
+A plan's `policyRefusal`, when present, is `{ "table": { "schema", "name" }, "policy", "addedIdentity", "removedIdentity" }`: the first policy whose opaque expression names both an identity the plan adds and one it removes or changes, so no phase can hold it and the renderer refuses the plan. The key is omitted entirely when the plan has no such policy; it is never `null`.
 
 A group is `{ "start": number, "end": number, "transactional": boolean }`: a half-open range of indices into `result.steps`, in plan order, marking one unit that applies together.
 
 ## DTOs
 
-Each DTO is built explicitly by `packages/cli/src/json.ts`; no internal class crosses the boundary. A `?` in a field list marks an optional key that is omitted when absent, never emitted as `null`. Embedded model values — a table, column, sequence, view, extension, index, constraint (including an exclusion constraint's optional `elements`, `accessMethod`, `where`, `deferrable`, `initiallyDeferred`, and `comment`), or identity — reuse the field names and optional-field omission of `serializeModel`; step payloads are flattened exactly as the core union reads. The recursive key set of each kind is pinned by the mapper's contract checks, and the dispatch is exhaustive: a new core kind fails the build until it is mapped here too. A `render-refusal` entity may be either a `name-collision` or an additive `unsupported-declaration` (`schema`, `table?`, `declaration`, `targetVersion`, `floor`); both go through the same `mapHazardEntity` dispatch, so the new form adds no envelope key.
+Each DTO is built explicitly by `packages/cli/src/json.ts`; no internal class crosses the boundary. A `?` in a field list marks an optional key that is omitted when absent, never emitted as `null`. Embedded model values — a table, column, sequence, view, extension, index, constraint (including an exclusion constraint's optional `elements`, `accessMethod`, `where`, `deferrable`, `initiallyDeferred`, and `comment`), identity, policy, or row-level-security state — reuse the field names and optional-field omission of `serializeModel`; step payloads are flattened exactly as the core union reads. An embedded table always carries `policies` (in model order, which is name order on imported models) and carries `rowLevelSecurity` only when either bit is set. A `policy` is `{ "name", "command", "permissive", "roles", "using?", "withCheck?" }`, with `command` one of `all`, `select`, `insert`, `update`, `delete`, `roles` empty for `PUBLIC`, and both expressions omitted when the source stated none. A `rowLevelSecurity` is `{ "enabled", "forced" }`. The recursive key set of each kind is pinned by the mapper's contract checks, and the dispatch is exhaustive: a new core kind fails the build until it is mapped here too. A `render-refusal` entity may be either a `name-collision` or an additive `unsupported-declaration` (`schema`, `table?`, `declaration`, `targetVersion`, `floor`); both go through the same `mapHazardEntity` dispatch, so the new form adds no envelope key.
 
 ### Change
 
@@ -102,6 +104,9 @@ TableChange objects, nested under `table-changed`:
 | `exclusion-constraint-changed` | `before`, `after` |
 | `index-added`, `index-removed` | `index` |
 | `index-changed` | `before`, `after` |
+| `policy-added`, `policy-removed` | `policy` |
+| `policy-changed` | `before`, `after` |
+| `row-level-security-changed` | `before?`, `after?` |
 | `persistence-changed` | `before?`, `after?` |
 
 An `identity` on `column-changed` is an IdentityChange: `added`, `removed`, and `recreated` carry an `identity`; `changed` carries `fields`. A `target` on `comment-changed` (and on the `comment` step) is a CommentTarget:
@@ -147,6 +152,8 @@ A view-index change or index step names its owner with `kind: "table"` (`table`)
 | `add-check-constraint`, `drop-check-constraint` | `table`, `checkConstraint` |
 | `add-exclusion-constraint`, `drop-exclusion-constraint` | `table`, `exclusionConstraint` |
 | `create-index`, `drop-index`, `create-index-concurrently`, `drop-index-concurrently` | `owner`, `index` |
+| `create-policy`, `drop-policy` | `table`, `policy` |
+| `alter-row-level-security` | `table`, `field`, `value` |
 | `create-sequence` | `sequence` |
 | `drop-sequence` | `sequence` |
 | `alter-sequence` | `sequence`, `fields` |
@@ -157,6 +164,7 @@ A view-index change or index step names its owner with `kind: "table"` (`table`)
 | `drop-view` | `view`, `materialized` |
 | `comment` | `target`, `text?` |
 
+On an `alter-row-level-security` step, `field` is `enabled` or `forced` and `value` is the target boolean for that one bit; a `create-policy` or `drop-policy` step's `table` is an identity and its `policy` is the full policy payload.
 A `table`, `sequence`, `view`, or `extension` field on a create step carries the full model payload; on the matching drop or alter step it carries the identity. A `fields` array holds field pairs as described under Change. `alter-sequence` and `alter-extension` carry field pairs in their `fields` arrays, and `alter-identity` carries identity field pairs (which may include `converted`).
 
 ### Hazard
@@ -203,7 +211,7 @@ Three values are machine-specific and therefore normalized only when a golden is
 
 ## Versioning
 
-`schemaVersion` is the integer `1`. It bumps when a field is removed or renamed, a field's type or meaning changes, an enumerated value's meaning changes, or the envelope's required shape changes. It does not bump for an additive optional field or an additive new `command` value. Adding the `render-refusal` hazard kind did not bump: no existing value changed meaning and no required shape changed ([ADR 0043](./adr/0043-render-refusals-are-reported-hazards.md)). Consumers must ignore unknown keys: additive changes are compatible, and a breaking change is a new integer, never a silent reshape of version 1. Consumers should branch on `command` before reading `result`, since the result shape is command-specific.
+`schemaVersion` is the integer `1`. It bumps when a field is removed or renamed, a field's type or meaning changes, an enumerated value's meaning changes, or the envelope's required shape changes. It does not bump for an additive optional field or an additive new `command` value. Adding the `render-refusal` hazard kind did not bump: no existing value changed meaning and no required shape changed ([ADR 0043](./adr/0043-render-refusals-are-reported-hazards.md)). The policy workstream likewise does not bump: four new `TableChange` kinds, three new `Step` kinds, the optional `table.rowLevelSecurity` and `result.policyRefusal` fields, and the canonical `table` payload's new `policies` key (the same projection `export --format json` and the workspace already write under [ADR 0023](./adr/0023-export-projects-the-model.md)) are new enumerated values and additive fields; no existing field's meaning or shape changes, so the rule under [ADR 0033](./adr/0033-json-output-envelope.md) keeps `schemaVersion` at `1`. Consumers must ignore unknown keys: additive changes are compatible, and a breaking change is a new integer, never a silent reshape of version 1. Consumers should branch on `command` before reading `result`, since the result shape is command-specific.
 
 This rule applies to the `compare` and `plan` documents only. The `export --format json` projection stays bare canonical model bytes with no envelope or version ([ADR 0023](./adr/0023-export-projects-the-model.md)); [ADR 0033](./adr/0033-json-output-envelope.md) records the decision.
 

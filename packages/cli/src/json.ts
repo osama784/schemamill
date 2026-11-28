@@ -24,6 +24,7 @@ import type {
   IndexOwner,
   Model,
   Policy,
+  PolicyPhaseRefusal,
   PrimaryKey,
   RowLevelSecurity,
   Sequence,
@@ -77,6 +78,8 @@ export type JsonDocumentInput =
       readonly steps: readonly Step[];
       readonly groups: readonly TransactionGroup[];
       readonly hazards: readonly Hazard[];
+      /** A plan the renderer will refuse, when one of its policies has no safe phase. */
+      readonly policyRefusal?: PolicyPhaseRefusal;
     };
 
 /** The four family counts, in the order `serializeModel` writes them. */
@@ -141,7 +144,16 @@ export interface PlanJsonDocument extends JsonEnvelope {
     readonly steps: readonly object[];
     readonly groups: readonly JsonGroupDto[];
     readonly hazards: readonly object[];
+    readonly policyRefusal?: JsonPolicyRefusalDto;
   };
+}
+
+/** The first policy with no safe phase, projected as the identity and the two conflicting names. */
+export interface JsonPolicyRefusalDto {
+  readonly table: { readonly schema: string; readonly name: string };
+  readonly policy: string;
+  readonly addedIdentity: string;
+  readonly removedIdentity: string;
 }
 
 export type JsonDocument = CompareJsonDocument | PlanJsonDocument;
@@ -176,6 +188,9 @@ export function buildJsonDocument(input: JsonDocumentInput): JsonDocument {
           steps: input.steps.map(mapStep),
           groups: input.groups.map(mapGroup),
           hazards: input.hazards.map(mapHazard),
+          ...(input.policyRefusal === undefined
+            ? {}
+            : { policyRefusal: mapPolicyPhaseRefusal(input.policyRefusal) }),
         },
       };
 }
@@ -234,6 +249,15 @@ function mapDiagnostic(diagnostic: Diagnostic): JsonDiagnosticDto {
 
 function mapGroup(group: TransactionGroup): JsonGroupDto {
   return { start: group.start, end: group.end, transactional: group.transactional };
+}
+
+function mapPolicyPhaseRefusal(refusal: PolicyPhaseRefusal): JsonPolicyRefusalDto {
+  return {
+    table: { schema: refusal.table.schema, name: refusal.table.name },
+    policy: refusal.policy,
+    addedIdentity: refusal.addedIdentity,
+    removedIdentity: refusal.removedIdentity,
+  };
 }
 
 // --- Model payloads, using serializeModel's field names and optional omission -----------------
@@ -449,6 +473,10 @@ function mapTable(table: Table): object {
       ? {}
       : { exclusionConstraints: table.exclusionConstraints.map(mapExclusionConstraint) }),
     indexes: table.indexes.map(mapIndex),
+    policies: table.policies.map(mapPolicy),
+    ...(table.rowLevelSecurity === undefined
+      ? {}
+      : { rowLevelSecurity: mapRowLevelSecurity(table.rowLevelSecurity) }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: table.privileges.map(mapGrant) }),

@@ -3160,6 +3160,7 @@ const JSON_GADGETS_TABLE = {
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
 };
 const JSON_RETIRED_TABLE = {
   schema: 'public',
@@ -3169,6 +3170,7 @@ const JSON_RETIRED_TABLE = {
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
 };
 const JSON_WIDGET_SEQ = {
   schema: 'public',

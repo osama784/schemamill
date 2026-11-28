@@ -23,6 +23,7 @@ import type {
   IndexOwner,
   Model,
   Policy,
+  PolicyPhaseRefusal,
   PrimaryKey,
   Sequence,
   SequenceIdentity,
@@ -85,9 +86,10 @@ const INDEX: Index = { unique: false, columns: ['id'] };
 const POLICY: Policy = {
   name: 'read_widgets',
   command: 'select',
-  permissive: true,
-  roles: ['reader'],
+  permissive: false,
+  roles: ['reader', 'auditor'],
   using: 'id > 0',
+  withCheck: 'id < 100',
 };
 const GRANT: Grant = {
   grantee: 'app_user',
@@ -140,10 +142,12 @@ const TABLE: Table = {
   checkConstraints: [CHECK_CONSTRAINT],
   exclusionConstraints: [EXCLUSION_CONSTRAINT],
   indexes: [INDEX],
-  policies: [],
+  policies: [POLICY],
+  rowLevelSecurity: { enabled: true, forced: false },
   persistence: 'unlogged',
   owner: 'postgres',
   privileges: [GRANT],
+  comment: 'a widget',
 };
 const TABLE_OWNER: IndexOwner = { kind: 'table', table: TABLE_ID };
 const MATVIEW_OWNER: IndexOwner = { kind: 'materialized-view', view: VIEW_ID };
@@ -471,6 +475,7 @@ function planInput(
   steps: readonly Step[] = [],
   hazards: readonly Hazard[] = [],
   groups: readonly TransactionGroup[] = GROUPS,
+  policyRefusal?: PolicyPhaseRefusal,
 ): JsonDocumentInput {
   return {
     command: 'plan',
@@ -480,6 +485,7 @@ function planInput(
     steps,
     groups,
     hazards,
+    ...(policyRefusal === undefined ? {} : { policyRefusal }),
   };
 }
 
@@ -600,6 +606,40 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   'alter-default-privileges': ['kind', 'privilege'],
   comment: ['kind', 'target', 'text?'],
 };
+
+/** `mapTable` has no exhaustive guard, so every `Table` field is named by this fixture. */
+const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
+  schema: true,
+  name: true,
+  columns: true,
+  primaryKey: true,
+  foreignKeys: true,
+  uniqueConstraints: true,
+  checkConstraints: true,
+  exclusionConstraints: true,
+  indexes: true,
+  policies: true,
+  rowLevelSecurity: true,
+  persistence: true,
+  owner: true,
+  privileges: true,
+  comment: true,
+};
+const POLICY_KEYS: readonly string[] = [
+  'name',
+  'command',
+  'permissive',
+  'roles',
+  'using',
+  'withCheck',
+];
+const ROW_LEVEL_SECURITY_KEYS: readonly string[] = ['enabled', 'forced'];
+const POLICY_REFUSAL_KEYS: readonly string[] = [
+  'table',
+  'policy',
+  'addedIdentity',
+  'removedIdentity',
+];
 
 const HAZARD_KEYS: Record<Hazard['kind'], readonly string[]> = {
   'increment-zero': ['kind', 'step', 'entity', 'increment'],
@@ -798,6 +838,9 @@ const ALLOWED_KEYS = new Set<string>([
   'withCheck',
   'enabled',
   'forced',
+  'policyRefusal',
+  'addedIdentity',
+  'removedIdentity',
   // Field changes and change/step/hazard payloads
   'field',
   'fields',
@@ -961,6 +1004,87 @@ test('every documented kind maps with exact recursive keys and the fixtures cove
     [...assertNoInternalKeys(compare), ...assertNoInternalKeys(plan)],
     [],
     'every key in both documents must be a documented field',
+  );
+});
+
+test('policies and row-level security map with exact recursive keys on a table payload', () => {
+  assert.deepEqual(Object.keys(TABLE_FIELD_FIXTURE).sort(), Object.keys(TABLE).sort());
+  const compare = buildJsonDocument(compareInput(CHANGES)) as Extract<
+    JsonDocument,
+    { command: 'compare' }
+  >;
+  const changes = compare.result.changes;
+  const table = (changes[0] as { table: object }).table as Record<string, unknown>;
+  assert.deepEqual(Object.keys(table), [
+    'schema',
+    'name',
+    'columns',
+    'primaryKey',
+    'foreignKeys',
+    'uniqueConstraints',
+    'checkConstraints',
+    'exclusionConstraints',
+    'indexes',
+    'policies',
+    'rowLevelSecurity',
+    'persistence',
+    'owner',
+    'privileges',
+    'comment',
+  ]);
+  const policies = table.policies as readonly object[];
+  assert.equal(policies.length, 1);
+  assert.deepEqual(Object.keys(policies[0]!), POLICY_KEYS);
+  assert.deepEqual(policies[0], {
+    name: 'read_widgets',
+    command: 'select',
+    permissive: false,
+    roles: ['reader', 'auditor'],
+    using: 'id > 0',
+    withCheck: 'id < 100',
+  });
+  assert.deepEqual(Object.keys(table.rowLevelSecurity as object), ROW_LEVEL_SECURITY_KEYS);
+  assert.deepEqual(table.rowLevelSecurity, { enabled: true, forced: false });
+});
+
+test('a plan refusal maps under result.policyRefusal with exact keys', () => {
+  const refusal: PolicyPhaseRefusal = {
+    table: TABLE_ID,
+    policy: 'read_widgets',
+    addedIdentity: 'fresh_column',
+    removedIdentity: 'old_column',
+  };
+  const document = buildJsonDocument(planInput(STEPS, HAZARDS, GROUPS, refusal)) as Extract<
+    JsonDocument,
+    { command: 'plan' }
+  >;
+  assert.equal(document.command, 'plan');
+  const result = document.result;
+  assert.deepEqual(Object.keys(result), [
+    'targetVersion',
+    'steps',
+    'groups',
+    'hazards',
+    'policyRefusal',
+  ]);
+  assert.deepEqual(Object.keys(result.policyRefusal as object), POLICY_REFUSAL_KEYS);
+  assert.deepEqual(result.policyRefusal, {
+    table: { schema: 'public', name: 'widgets' },
+    policy: 'read_widgets',
+    addedIdentity: 'fresh_column',
+    removedIdentity: 'old_column',
+  });
+
+  const clean = buildJsonDocument(planInput());
+  assert.equal(
+    'policyRefusal' in (clean as Extract<JsonDocument, { command: 'plan' }>).result,
+    false,
+    'an accepted plan omits policyRefusal rather than writing null',
+  );
+  assert.deepEqual(
+    assertNoInternalKeys(document),
+    [],
+    'the refusal payload must not leak internal field names',
   );
 });
 
