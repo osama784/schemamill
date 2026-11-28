@@ -17,7 +17,9 @@ import type {
   Index,
   Model,
   Plan,
+  Policy,
   PrimaryKey,
+  RowLevelSecurity,
   Sequence,
   SequenceOwner,
   Step,
@@ -48,6 +50,15 @@ const column = (name: string, fields: Partial<Omit<Column, 'name'>> = {}): Colum
   ...fields,
 });
 
+/** A canonical policy: `FOR ALL`, permissive, `PUBLIC`, and no expressions unless stated. */
+const policy = (name: string, fields: Partial<Omit<Policy, 'name'>> = {}): Policy => ({
+  name,
+  command: 'all',
+  permissive: true,
+  roles: [],
+  ...fields,
+});
+
 interface TableParts {
   schema?: string;
   persistence?: TablePersistence;
@@ -57,6 +68,8 @@ interface TableParts {
   uniqueConstraints?: readonly UniqueConstraint[];
   checkConstraints?: readonly CheckConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
+  rowLevelSecurity?: RowLevelSecurity;
   owner?: string;
   privileges?: readonly Grant[];
   comment?: string;
@@ -73,7 +86,8 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   uniqueConstraints: parts.uniqueConstraints ?? [],
   checkConstraints: parts.checkConstraints ?? [],
   indexes: parts.indexes ?? [],
-  policies: [],
+  policies: parts.policies ?? [],
+  ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.owner === undefined ? {} : { owner: parts.owner }),
   ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
@@ -1013,6 +1027,19 @@ test('work on either table keeps a pure enforcement flip as drop and add', () =>
     [
       'an add-column on the referenced table',
       { kind: 'add-column', table: identity('parent'), column: column('extra') },
+    ],
+    [
+      'a create-policy on the referencing table',
+      { kind: 'create-policy', table: identity('child'), policy: policy('p') },
+    ],
+    [
+      'an alter-row-level-security on the referenced table',
+      {
+        kind: 'alter-row-level-security',
+        table: identity('parent'),
+        field: 'enabled',
+        value: true,
+      },
     ],
   ];
 
@@ -5326,4 +5353,119 @@ test('golden: renders ownership, grants, and default privileges in phase order',
     ],
   };
   assertGolden('privileges', baseline, target);
+});
+
+test('a policy referencing a dropped column renders its drop before the column drop', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id'), column('legacy')],
+      policies: [policy('p', { using: 'legacy > 0' })],
+    }),
+  );
+  const target = model(table('t', { columns: [column('id')] }));
+
+  const sql = renderSql(plan(baseline, target));
+  assert.ok(sql.includes('DROP POLICY p ON public.t;'), sql);
+  assert.ok(
+    sql.indexOf('DROP POLICY p ON public.t;') < sql.indexOf('DROP COLUMN legacy;'),
+    'the policy must be gone before its column is dropped',
+  );
+});
+
+test('a policy referencing an added column renders after the concurrent index and before comments', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [policy('p', { using: 'id > 0' })],
+      indexes: [tableIndex(['id'], { name: 't_old_idx' })],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { using: 'fresh > 0' })],
+      indexes: [tableIndex(['id'], { name: 't_new_idx', concurrently: true })],
+      comment: 'last',
+    }),
+  );
+
+  const sql = renderSql(plan(baseline, target));
+  const concurrent = sql.indexOf('CREATE INDEX CONCURRENTLY t_new_idx');
+  const drop = sql.indexOf('DROP POLICY p ON public.t;');
+  const create = sql.indexOf('CREATE POLICY p ON public.t USING (fresh > 0);');
+  const comment = sql.indexOf('COMMENT ON TABLE public.t IS');
+  assert.ok(concurrent !== -1 && drop !== -1 && create !== -1 && comment !== -1, sql);
+  assert.ok(concurrent < drop && create < comment, sql);
+  assert.ok(drop < create, sql);
+});
+
+test('a policy referencing both directions refuses with a pinned message', () => {
+  const conflict = (name: string): Table =>
+    table(name, {
+      columns: [column('id'), column('legacy')],
+      policies: [policy('p', { using: 'id > 0 OR legacy > 0' })],
+    });
+  const baseline = model(conflict('a'), conflict('b'));
+  const target = model(
+    table('a', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { using: 'fresh > 0 OR legacy > 0' })],
+    }),
+    table('b', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { using: 'fresh > 0 OR legacy > 0' })],
+    }),
+  );
+
+  assert.throws(() => renderSql(plan(baseline, target)), {
+    name: 'RenderRefusalError',
+    message:
+      'refusing to render: policy "p" on public.a references both an identity added by the plan ("fresh") and a removed or changed identity ("legacy"); no safe phase exists',
+  });
+});
+
+test('create-policy omits default clauses and quotes names, roles, and expressions', () => {
+  const odd = policy('odd name', {
+    command: 'update',
+    permissive: false,
+    roles: ['read only', 'admin'],
+    using: 'a > 0',
+    withCheck: 'b > 0',
+  });
+  const plain = policy('plain');
+  const sql = renderSql(
+    planOf(
+      { kind: 'create-policy', table: identity('t'), policy: odd },
+      { kind: 'create-policy', table: identity('t'), policy: plain },
+      { kind: 'drop-policy', table: identity('t'), policy: odd },
+      { kind: 'alter-row-level-security', table: identity('t'), field: 'enabled', value: false },
+      { kind: 'alter-row-level-security', table: identity('t'), field: 'forced', value: false },
+      { kind: 'alter-row-level-security', table: identity('t'), field: 'enabled', value: true },
+      { kind: 'alter-row-level-security', table: identity('t'), field: 'forced', value: true },
+    ),
+  );
+  assert.equal(
+    sql,
+    [
+      'BEGIN;',
+      'CREATE POLICY "odd name" ON public.t AS RESTRICTIVE FOR UPDATE TO "read only", admin USING (a > 0) WITH CHECK (b > 0);',
+      'CREATE POLICY plain ON public.t;',
+      'DROP POLICY "odd name" ON public.t;',
+      'ALTER TABLE public.t DISABLE ROW LEVEL SECURITY;',
+      'ALTER TABLE public.t NO FORCE ROW LEVEL SECURITY;',
+      'ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;',
+      'ALTER TABLE public.t FORCE ROW LEVEL SECURITY;',
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+
+  const quoted = renderSql(
+    planOf({
+      kind: 'create-policy',
+      table: identity('t', 'app'),
+      policy: policy('we"ird', { using: 'x = 1' }),
+    }),
+  );
+  assert.equal(quoted, 'BEGIN;\nCREATE POLICY "we""ird" ON app.t USING (x = 1);\nCOMMIT;\n');
 });

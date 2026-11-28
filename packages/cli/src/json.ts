@@ -23,7 +23,9 @@ import type {
   Index,
   IndexOwner,
   Model,
+  Policy,
   PrimaryKey,
+  RowLevelSecurity,
   Sequence,
   SequenceFieldChange,
   SequenceIdentity,
@@ -738,6 +740,22 @@ function mapChange(change: Change): object {
   }
 }
 
+/** A policy's canonical fields, in declaration order. */
+function mapPolicy(policy: Policy): object {
+  return {
+    name: policy.name,
+    command: policy.command,
+    permissive: policy.permissive,
+    roles: [...policy.roles],
+    ...(policy.using === undefined ? {} : { using: policy.using }),
+    ...(policy.withCheck === undefined ? {} : { withCheck: policy.withCheck }),
+  };
+}
+
+function mapRowLevelSecurity(value: RowLevelSecurity): object {
+  return { enabled: value.enabled, forced: value.forced };
+}
+
 function mapTableChange(change: TableChange): object {
   switch (change.kind) {
     case 'column-added':
@@ -831,6 +849,22 @@ function mapTableChange(change: TableChange): object {
         kind: 'index-changed',
         before: mapIndex(change.before),
         after: mapIndex(change.after),
+      };
+    case 'policy-added':
+      return { kind: 'policy-added', policy: mapPolicy(change.policy) };
+    case 'policy-removed':
+      return { kind: 'policy-removed', policy: mapPolicy(change.policy) };
+    case 'policy-changed':
+      return {
+        kind: 'policy-changed',
+        before: mapPolicy(change.before),
+        after: mapPolicy(change.after),
+      };
+    case 'row-level-security-changed':
+      return {
+        kind: 'row-level-security-changed',
+        ...(change.before === undefined ? {} : { before: mapRowLevelSecurity(change.before) }),
+        ...(change.after === undefined ? {} : { after: mapRowLevelSecurity(change.after) }),
       };
     case 'persistence-changed':
       return {
@@ -1022,6 +1056,25 @@ function mapStep(step: Step): object {
         kind: 'drop-index-concurrently',
         owner: mapIndexOwner(step.owner),
         index: mapIndex(step.index),
+      };
+    case 'create-policy':
+      return {
+        kind: 'create-policy',
+        table: mapTableIdentity(step.table),
+        policy: mapPolicy(step.policy),
+      };
+    case 'drop-policy':
+      return {
+        kind: 'drop-policy',
+        table: mapTableIdentity(step.table),
+        policy: mapPolicy(step.policy),
+      };
+    case 'alter-row-level-security':
+      return {
+        kind: 'alter-row-level-security',
+        table: mapTableIdentity(step.table),
+        field: step.field,
+        value: step.value,
       };
     case 'create-sequence':
       return { kind: 'create-sequence', sequence: mapSequence(step.sequence) };

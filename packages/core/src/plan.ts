@@ -22,6 +22,7 @@ import type {
   Index,
   IndexOwner,
   Model,
+  Policy,
   PrimaryKey,
   Sequence,
   SequenceIdentity,
@@ -49,7 +50,7 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * partitions its steps into transaction groups, telling a renderer what applies as one unit;
  * hazards are a separate analysis.
  *
- * A step is one of forty kinds. A schema the target's objects use but the baseline's do
+ * A step is one of forty-three kinds. A schema the target's objects use but the baseline's do
  * not becomes a create-schema step. A table addition becomes a create-table step carrying
  * the table's columns and primary key as they are, plus one add-foreign-key step per foreign
  * key, one add-unique-constraint step per unique constraint, one add-check-constraint step per
@@ -168,6 +169,10 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  *    a dependency between views is not modeled, so a dependent view may still fail the drop at
  *    apply. Extension removal carries the same class: `DROP EXTENSION` defaults to RESTRICT,
  *    so a kept object that depends on a removed extension fails at apply (phase 13);
+ * 5a. the early policy phase — row-level-security bits and policies for tables in the baseline,
+ *    in D6 order: negative bits, policy drops, policy creates, positive bits. It runs before
+ *    every table phase so a policy can no longer block a `DROP COLUMN` or `DROP TABLE` its
+ *    expression references. A changed policy's drop and create stay in this one phase;
  * 6. table operations — the eighteen table phases listed below, in their exact order;
  * 7. create-view, then replace-view, then view-owned index creates — every added view and the
  *    create half of every rewritten one, then the changed plain views, then one create step per
@@ -199,6 +204,12 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  *    ordinary steps: serial→identity is a phase-6 `DROP DEFAULT`, a phase-10 sequence drop, and
  *    a phase-11 add-identity; identity→serial is a phase-2 drop-identity, a phase-3
  *    create-sequence, and a phase-6 `SET DEFAULT`;
+ * 11a. the late policy phase — policies for tables added by the plan and creates whose opaque
+ *    expressions name an identity the plan adds, with their matching drops in the same phase,
+ *    in D6 order. It runs after phase 11 so the referenced objects exist; a policy that also
+ *    names a removed or changed identity has no safe phase and is recorded as a `policyRefusal`
+ *    for the renderer to refuse. Neither policy phase holds a non-transactional step, so a
+ *    concurrent index elsewhere cannot split a drop from its create;
  * 12. comment — every comment addition, change, and removal, in target identity order, before
  *    the extension teardown. Every commented object exists by then (tables, columns,
  *    constraints, and indexes from phase 6, views from phase 7, sequences from phases 3 and 9,
@@ -325,6 +336,26 @@ export interface Plan {
    * applies outside a transaction. Empty when the plan has no steps.
    */
   readonly groups: readonly TransactionGroup[];
+
+  /**
+   * The first policy with no safe insertion phase, when one exists. Its opaque expression
+   * conservatively names an identity the plan adds and an identity the plan removes or changes:
+   * the early phase would run before the added object exists, the late phase would run before
+   * the removed or changed object is gone, and splitting the drop from its create would leave
+   * a default-deny window. The renderer refuses such a plan before emitting any SQL.
+   */
+  readonly policyRefusal?: PolicyPhaseRefusal;
+}
+
+/** The identities that make one policy's expression unplaceable in either policy phase. */
+export interface PolicyPhaseRefusal {
+  readonly table: TableIdentity;
+  /** The policy's name, as written. */
+  readonly policy: string;
+  /** The first identity the plan adds that the expression conservatively mentions. */
+  readonly addedIdentity: string;
+  /** The first identity the plan removes or changes that the expression mentions. */
+  readonly removedIdentity: string;
 }
 
 /** A run of consecutive plan steps that applies as one unit: `[start, end)` indices into `Plan.steps`. */
@@ -480,6 +511,20 @@ export type Step =
   | { kind: 'create-index-concurrently'; owner: IndexOwner; index: Index }
   /** Like `drop-index`, applied `CONCURRENTLY`, outside a transaction. */
   | { kind: 'drop-index-concurrently'; owner: IndexOwner; index: Index }
+  /** The target carries a policy the baseline does not, created with its target payload. */
+  | { kind: 'create-policy'; table: TableIdentity; policy: Policy }
+  /** The baseline carries a policy the target does not; a rename reads as drop plus create. */
+  | { kind: 'drop-policy'; table: TableIdentity; policy: Policy }
+  /**
+   * One differing row-level-security bit. `enabled` renders `ENABLE`/`DISABLE`, `forced`
+   * renders `FORCE`/`NO FORCE`; each step carries the target value for that one bit.
+   */
+  | {
+      kind: 'alter-row-level-security';
+      table: TableIdentity;
+      field: 'enabled' | 'forced';
+      value: boolean;
+    }
   /** The target has a sequence the baseline does not; a copy without its ownership. */
   | { kind: 'create-sequence'; sequence: Sequence }
   /** The baseline has a sequence the target does not. */
@@ -576,6 +621,9 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
   'drop-index': true,
   'create-index-concurrently': false,
   'drop-index-concurrently': false,
+  'create-policy': true,
+  'drop-policy': true,
+  'alter-row-level-security': true,
   'create-sequence': true,
   'drop-sequence': true,
   'alter-sequence': true,
@@ -996,6 +1044,210 @@ function orderViewPhases(
   };
 }
 
+/** The four ordered parts of one table's policy phase, in D6 order. */
+interface PolicyPhaseParts {
+  readonly negative: Step[];
+  readonly drops: Step[];
+  readonly creates: Step[];
+  readonly positive: Step[];
+}
+
+/** A table's contributions to the early and late policy phases. */
+interface PolicyPhaseWork {
+  readonly early: PolicyPhaseParts;
+  readonly late: PolicyPhaseParts;
+}
+
+/** The four row-level-security bits of one table, held until its policy phase is known. */
+interface SecurityBits {
+  readonly table: TableIdentity;
+  forcedOff?: Step;
+  enabledOff?: Step;
+  enabledOn?: Step;
+  forcedOn?: Step;
+}
+
+const emptyPolicyPhaseParts = (): PolicyPhaseParts => ({
+  negative: [],
+  drops: [],
+  creates: [],
+  positive: [],
+});
+
+/** Adds a policy-dependency identity once, keeping discovery order for the pinned refusal. */
+function collectPolicyIdentity(target: Set<string>, identity: string): void {
+  if (identity.length > 0) target.add(identity);
+}
+
+/**
+ * Whether an opaque policy expression conservatively names `identity` as a whole identifier.
+ * Unquoted and quoted spellings both match, matching is case-insensitive, and only ASCII
+ * identifier characters bound a word; over-matching is the safe direction because a missed
+ * dependency could place a policy on the wrong side of a DDL phase.
+ */
+function expressionMentions(expression: string, identity: string): boolean {
+  if (identity.length === 0) return false;
+  const escaped = identity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, 'i').test(expression);
+}
+
+/**
+ * Places every policy and row-level-security step in one of two global insertion points:
+ * early, immediately before the table phases, or late, immediately before the comment phase.
+ * Each policy's drop and create travel together into the same phase, so no concurrent index —
+ * the plan's only non-transactional kind — can split them. Within a phase, negative security
+ * bits (`NO FORCE` before `DISABLE`) precede the policy drops, then the creates, then positive
+ * bits (`ENABLE` before `FORCE`). Removed tables contribute nothing.
+ *
+ * A create whose expression names an identity the plan adds must be late, because that object
+ * does not exist yet at the early point. If the same expression also names an identity the plan
+ * removes or changes, neither point is safe; the first such policy in plan order is recorded on
+ * the plan and the renderer refuses before emitting SQL.
+ */
+function orderPolicyPhases(
+  changes: readonly Change[],
+  application: ChangeApplication,
+): { readonly early: Step[]; readonly late: Step[]; readonly refusal?: PolicyPhaseRefusal } {
+  const addedIdentities = new Set<string>();
+  const removedIdentities = new Set<string>();
+  for (const change of changes) {
+    if (change.kind === 'table-added') {
+      collectPolicyIdentity(addedIdentities, change.table.name);
+      for (const column of change.table.columns) {
+        collectPolicyIdentity(addedIdentities, column.name);
+      }
+    } else if (change.kind === 'table-removed') {
+      collectPolicyIdentity(removedIdentities, change.table.name);
+    } else if (change.kind === 'table-changed') {
+      for (const member of change.changes) {
+        if (member.kind === 'column-added') {
+          collectPolicyIdentity(addedIdentities, member.column.name);
+        } else if (member.kind === 'column-removed') {
+          collectPolicyIdentity(removedIdentities, member.column.name);
+        } else if (member.kind === 'column-changed') {
+          collectPolicyIdentity(removedIdentities, member.name);
+        }
+      }
+    }
+  }
+
+  const addedTableKeys = new Set(
+    application.tableCreates
+      .filter(
+        (step): step is Extract<Step, { kind: 'create-table' }> => step.kind === 'create-table',
+      )
+      .map((step) => keyOf(step.table)),
+  );
+  const works = new Map<string, PolicyPhaseWork>();
+  const workFor = (table: TableIdentity): PolicyPhaseWork => {
+    const key = keyOf(table);
+    let work = works.get(key);
+    if (work === undefined) {
+      work = { early: emptyPolicyPhaseParts(), late: emptyPolicyPhaseParts() };
+      works.set(key, work);
+    }
+    return work;
+  };
+
+  let refusal: PolicyPhaseRefusal | undefined;
+  for (const record of application.policyChanges) {
+    const key = keyOf(record.table);
+    if (application.removedTableKeys.has(key)) continue;
+    const created = record.after;
+    const expression =
+      created === undefined ? '' : `${created.using ?? ''}\n${created.withCheck ?? ''}`;
+    const addedIdentity = [...addedIdentities].find((identity) =>
+      expressionMentions(expression, identity),
+    );
+    const removedIdentity = [...removedIdentities].find((identity) =>
+      expressionMentions(expression, identity),
+    );
+    const work = workFor(record.table);
+    const phase = addedTableKeys.has(key) || addedIdentity !== undefined ? work.late : work.early;
+    if (
+      created !== undefined &&
+      addedIdentity !== undefined &&
+      removedIdentity !== undefined &&
+      refusal === undefined
+    ) {
+      refusal = {
+        table: copyIdentity(record.table),
+        policy: created.name,
+        addedIdentity,
+        removedIdentity,
+      };
+    }
+    if (record.before !== undefined) {
+      phase.drops.push({
+        kind: 'drop-policy',
+        table: copyIdentity(record.table),
+        policy: copyPolicy(record.before),
+      });
+    }
+    if (record.after !== undefined) {
+      phase.creates.push({
+        kind: 'create-policy',
+        table: copyIdentity(record.table),
+        policy: copyPolicy(record.after),
+      });
+    }
+  }
+
+  const securityBits = new Map<string, SecurityBits>();
+  for (const change of application.rowLevelSecurityChanges) {
+    if (application.removedTableKeys.has(keyOf(change.table))) continue;
+    let bits = securityBits.get(keyOf(change.table));
+    if (bits === undefined) {
+      bits = { table: copyIdentity(change.table) };
+      securityBits.set(keyOf(change.table), bits);
+    }
+    const step: Step = {
+      kind: 'alter-row-level-security',
+      table: copyIdentity(change.table),
+      field: change.field,
+      value: change.value,
+    };
+    if (change.field === 'forced') {
+      if (change.value) bits.forcedOn = step;
+      else bits.forcedOff = step;
+    } else if (change.value) {
+      bits.enabledOn = step;
+    } else {
+      bits.enabledOff = step;
+    }
+  }
+  for (const bits of securityBits.values()) {
+    const work = workFor(bits.table);
+    const key = keyOf(bits.table);
+    const phase =
+      addedTableKeys.has(key) || work.late.drops.length > 0 || work.late.creates.length > 0
+        ? work.late
+        : work.early;
+    if (bits.forcedOff !== undefined) phase.negative.push(bits.forcedOff);
+    if (bits.enabledOff !== undefined) phase.negative.push(bits.enabledOff);
+    if (bits.enabledOn !== undefined) phase.positive.push(bits.enabledOn);
+    if (bits.forcedOn !== undefined) phase.positive.push(bits.forcedOn);
+  }
+
+  const early: Step[] = [];
+  const late: Step[] = [];
+  for (const work of works.values()) {
+    early.push(
+      ...work.early.negative,
+      ...work.early.drops,
+      ...work.early.creates,
+      ...work.early.positive,
+    );
+    late.push(
+      ...work.late.negative,
+      ...work.late.drops,
+      ...work.late.creates,
+      ...work.late.positive,
+    );
+  }
+  return refusal === undefined ? { early, late } : { early, late, refusal };
+}
+
 /**
  * The steps from `baseline` to `target`, in dependency-correct order. Returned payloads are
  * independent copies: mutating them never affects the caller's models, and neither input is
@@ -1038,6 +1290,7 @@ export function plan(baseline: Model, target: Model): Plan {
 
   const application = emptyChangeApplication();
   for (const change of changesToApply) applyChange(application, change);
+  const policyPhases = orderPolicyPhases(changesToApply, application);
 
   const { drops: tableDrops, breaks } = orderTableDrops(application.removedTables);
   const { drops: dependentKeyDrops, adds: dependentKeyAdds } = dependentForeignKeySteps(
@@ -1133,6 +1386,7 @@ export function plan(baseline: Model, target: Model): Plan {
     ...ownershipDetaches,
     ...application.viewIndexDrops,
     ...viewPhases.drops,
+    ...policyPhases.early,
     ...application.foreignKeyDrops,
     ...dependentKeyDrops,
     ...breaks,
@@ -1168,12 +1422,35 @@ export function plan(baseline: Model, target: Model): Plan {
     ...sequenceDrops,
     ...application.identityAdds,
     ...application.identityAlters,
+    ...policyPhases.late,
     ...commentPhase(application.comments),
     ...application.extensionAlters,
     ...application.extensionDrops,
   ];
 
-  return { steps, groups: groupSteps(steps) };
+  return {
+    steps,
+    groups: groupSteps(steps),
+    ...(policyPhases.refusal === undefined ? {} : { policyRefusal: policyPhases.refusal }),
+  };
+}
+
+/**
+ * One policy's contribution to the two policy phases. A changed policy carries both halves so
+ * its drop and create can never be placed in different groups.
+ */
+export interface PolicyChangeApplication {
+  readonly table: TableIdentity;
+  readonly kind: 'added' | 'removed' | 'changed';
+  readonly before?: Policy;
+  readonly after?: Policy;
+}
+
+/** One row-level-security bit the target states differently from the baseline. */
+export interface RowLevelSecurityChange {
+  readonly table: TableIdentity;
+  readonly field: 'enabled' | 'forced';
+  readonly value: boolean;
 }
 
 /**
@@ -1210,6 +1487,10 @@ export interface ChangeApplication {
   readonly exclusionConstraintAdds: Step[];
   readonly indexDrops: Step[];
   readonly indexCreates: Step[];
+  /** Policy additions, removals, and changes, held until their phase is known. */
+  readonly policyChanges: PolicyChangeApplication[];
+  /** Row-level-security bit flips, held until their phase is known. */
+  readonly rowLevelSecurityChanges: RowLevelSecurityChange[];
   readonly identityDrops: Step[];
   readonly identityAdds: Step[];
   readonly identityAlters: Step[];
@@ -1281,6 +1562,8 @@ export function emptyChangeApplication(): ChangeApplication {
     exclusionConstraintAdds: [],
     indexDrops: [],
     indexCreates: [],
+    policyChanges: [],
+    rowLevelSecurityChanges: [],
     identityDrops: [],
     identityAdds: [],
     identityAlters: [],
@@ -1511,6 +1794,31 @@ export function applyChange(application: ChangeApplication, change: Change): voi
           table: copyIdentity(change.table),
           name: column.name,
           identity: copyColumnIdentity(column.identity),
+        });
+      }
+      // A created table has no baseline policies or flags, so every carried declaration needs
+      // its own step. The phases are assigned later, once the plan knows the whole diff.
+      for (const policy of canonicalPolicies(change.table.policies)) {
+        application.policyChanges.push({
+          table: copyIdentity(change.table),
+          kind: 'added',
+          after: copyPolicy(policy),
+        });
+      }
+      const security = canonicalRowLevelSecurity(change.table.rowLevelSecurity);
+      // A new table already has both bits false, so only a true bit needs an alter step.
+      if (security?.enabled === true) {
+        application.rowLevelSecurityChanges.push({
+          table: copyIdentity(change.table),
+          field: 'enabled',
+          value: true,
+        });
+      }
+      if (security?.forced === true) {
+        application.rowLevelSecurityChanges.push({
+          table: copyIdentity(change.table),
+          field: 'forced',
+          value: true,
         });
       }
       break;
@@ -1850,6 +2158,45 @@ export function applyChange(application: ChangeApplication, change: Change): voi
               { kind: 'index', table: change.table, index: tableChange.after },
               tableChange.after.comment,
             );
+            break;
+          }
+          case 'policy-added': {
+            application.policyChanges.push({
+              table: copyIdentity(change.table),
+              kind: 'added',
+              after: copyPolicy(tableChange.policy),
+            });
+            break;
+          }
+          case 'policy-removed': {
+            application.policyChanges.push({
+              table: copyIdentity(change.table),
+              kind: 'removed',
+              before: copyPolicy(tableChange.policy),
+            });
+            break;
+          }
+          case 'policy-changed': {
+            // One record for both halves: the phase pass keeps the drop beside its create.
+            application.policyChanges.push({
+              table: copyIdentity(change.table),
+              kind: 'changed',
+              before: copyPolicy(tableChange.before),
+              after: copyPolicy(tableChange.after),
+            });
+            break;
+          }
+          case 'row-level-security-changed': {
+            for (const field of ['enabled', 'forced'] as const) {
+              const before = tableChange.before?.[field] ?? false;
+              const after = tableChange.after?.[field] ?? false;
+              if (before === after) continue;
+              application.rowLevelSecurityChanges.push({
+                table: copyIdentity(change.table),
+                field,
+                value: after,
+              });
+            }
             break;
           }
           case 'persistence-changed': {
@@ -2547,6 +2894,11 @@ function copySequenceWithoutOwner(sequence: Sequence): Sequence {
       : { privileges: canonicalGrants(sequence.privileges) }),
     ...(sequence.comment === undefined ? {} : { comment: sequence.comment }),
   };
+}
+
+/** An independent copy of a policy payload. */
+function copyPolicy(policy: Policy): Policy {
+  return { ...policy, roles: [...policy.roles] };
 }
 
 /** A copy of `table`, independent of the caller's model. */

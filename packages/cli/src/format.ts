@@ -488,6 +488,22 @@ function formatTableChange(change: TableChange): string {
         change.before,
         change.after,
       )}`;
+    case 'policy-added':
+      return `+ policy ${change.policy.name}`;
+    case 'policy-removed':
+      return `- policy ${change.policy.name}`;
+    case 'policy-changed':
+      return `~ policy ${change.before.name}: ${formatOptional(change.before.using)} → ${formatOptional(
+        change.after.using,
+      )}`;
+    case 'row-level-security-changed':
+      return (
+        `row-level security enabled ${formatBooleanOptional(change.before?.enabled)} → ` +
+        `${formatBooleanOptional(change.after?.enabled)}, forced ` +
+        `${formatBooleanOptional(change.before?.forced)} → ${formatBooleanOptional(
+          change.after?.forced,
+        )}`
+      );
     case 'persistence-changed':
       return `persistence ${formatPersistence(change.before)} → ${formatPersistence(change.after)}`;
     case 'owner-changed':
@@ -553,6 +569,11 @@ function formatStep(step: Step): string {
       const owner = step.owner.kind === 'table' ? step.owner.table : step.owner.view;
       return `${formatIdentity(owner)}: ${formatIndex(step.index)}`;
     }
+    case 'create-policy':
+    case 'drop-policy':
+      return `${formatIdentity(step.table)}: policy ${step.policy.name}`;
+    case 'alter-row-level-security':
+      return `${formatIdentity(step.table)}: row-level security ${step.field} ${step.value}`;
     case 'create-sequence':
     case 'drop-sequence':
       return formatIdentity(step.sequence);

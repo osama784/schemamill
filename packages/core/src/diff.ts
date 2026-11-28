@@ -17,6 +17,8 @@ import type {
   IndexOwner,
   Model,
   PrimaryKey,
+  Policy,
+  RowLevelSecurity,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -38,6 +40,7 @@ import {
   sameGrants,
 } from './privileges.ts';
 import { effectiveSequence, sequenceTypeChange } from './sequence.ts';
+import { canonicalPolicies, canonicalRowLevelSecurity } from './workspace.ts';
 import { sameViewColumns, viewColumnIncompatibility } from './view-columns.ts';
 
 /**
@@ -333,6 +336,17 @@ export type TableChange =
   | { kind: 'index-removed'; index: Index }
   /** A matched index pair with any structural difference. */
   | { kind: 'index-changed'; before: Index; after: Index }
+  /** A policy only the target has, identified by its name within the table. */
+  | { kind: 'policy-added'; policy: Policy }
+  /** A policy only the baseline has; a rename reads as a removal and an addition. */
+  | { kind: 'policy-removed'; policy: Policy }
+  /** A matched policy pair whose command, permissive flag, roles, or expressions differ. */
+  | { kind: 'policy-changed'; before: Policy; after: Policy }
+  /**
+   * A table's row-level-security bits differ; a side that states none has both bits false.
+   * Both sides are carried when both are stated, so a single-bit flip keeps its other bit.
+   */
+  | { kind: 'row-level-security-changed'; before?: RowLevelSecurity; after?: RowLevelSecurity }
   /**
    * A table both sides have whose persistence differs; a side that states none is `LOGGED`,
    * the default, and is omitted.
@@ -1252,10 +1266,13 @@ function copyExtension(extension: Extension): Extension {
  * this way, so the caller's array order cannot leak into the result.
  */
 function copyTable(table: Table): Table {
+  const rowLevelSecurity = canonicalRowLevelSecurity(table.rowLevelSecurity);
   return {
     ...table,
     columns: table.columns.map(copyColumn),
     ...(table.primaryKey === undefined ? {} : { primaryKey: copyPrimaryKey(table.primaryKey) }),
+    policies: canonicalPolicies(table.policies),
+    ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
     foreignKeys: [...table.foreignKeys].sort(compareForeignKeysCanonically).map(copyForeignKey),
     uniqueConstraints: [...table.uniqueConstraints]
       .sort(compareUniqueConstraintsCanonically)
@@ -1307,6 +1324,19 @@ function diffTable(
     ),
   );
   changes.push(...diffIndexes(baseline.indexes, target.indexes));
+  changes.push(...diffPolicies(baseline.policies, target.policies));
+  const beforeSecurity = canonicalRowLevelSecurity(baseline.rowLevelSecurity);
+  const afterSecurity = canonicalRowLevelSecurity(target.rowLevelSecurity);
+  if (
+    beforeSecurity?.enabled !== afterSecurity?.enabled ||
+    beforeSecurity?.forced !== afterSecurity?.forced
+  ) {
+    changes.push({
+      kind: 'row-level-security-changed',
+      ...(beforeSecurity === undefined ? {} : { before: { ...beforeSecurity } }),
+      ...(afterSecurity === undefined ? {} : { after: { ...afterSecurity } }),
+    });
+  }
   if (baseline.persistence !== target.persistence) {
     changes.push({
       kind: 'persistence-changed',
@@ -1910,6 +1940,52 @@ function diffIndexes(baseline: readonly Index[], target: readonly Index[]): Tabl
       after: copyIndex(pair.after),
     })),
   ];
+}
+
+/** An independent copy of a policy, with its own role array. */
+function copyPolicy(policy: Policy): Policy {
+  return { ...policy, roles: [...policy.roles] };
+}
+
+/** Whether two canonical policies carry the same declarations. */
+function samePolicy(left: Policy, right: Policy): boolean {
+  return (
+    left.name === right.name &&
+    left.command === right.command &&
+    left.permissive === right.permissive &&
+    left.using === right.using &&
+    left.withCheck === right.withCheck &&
+    left.roles.length === right.roles.length &&
+    left.roles.every((role, index) => role === right.roles[index])
+  );
+}
+
+/**
+ * Policy changes for two tables, in name order across both sides. Identity is the name within
+ * the table: a rename reads as a removal beside an addition, and a matched pair whose opaque
+ * text or declarations differ reads as a change with both halves.
+ */
+function diffPolicies(baseline: readonly Policy[], target: readonly Policy[]): TableChange[] {
+  const before = new Map(canonicalPolicies(baseline).map((policy) => [policy.name, policy]));
+  const after = new Map(canonicalPolicies(target).map((policy) => [policy.name, policy]));
+  const names = [...new Set([...before.keys(), ...after.keys()])].sort();
+  const changes: TableChange[] = [];
+  for (const name of names) {
+    const earlier = before.get(name);
+    const later = after.get(name);
+    if (earlier === undefined && later !== undefined) {
+      changes.push({ kind: 'policy-added', policy: copyPolicy(later) });
+    } else if (earlier !== undefined && later === undefined) {
+      changes.push({ kind: 'policy-removed', policy: copyPolicy(earlier) });
+    } else if (earlier !== undefined && later !== undefined && !samePolicy(earlier, later)) {
+      changes.push({
+        kind: 'policy-changed',
+        before: copyPolicy(earlier),
+        after: copyPolicy(later),
+      });
+    }
+  }
+  return changes;
 }
 
 /** A fresh owner payload for every index change, so no two changes share a mutable object. */
