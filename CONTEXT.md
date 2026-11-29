@@ -286,9 +286,25 @@ _Avoid_: check, assertion
 A loud rejection of an input no sound artifact can represent: the surface emits no artifact, names the offender in one line, and exits 1 from the CLI. `RenderRefusalError` is the renderer's refusal and `SequenceOwnershipError` is `plan()`'s; both keep their one-line CLI diagnostic. A refusal is also reported as a hazard fact so `compare` can show it without rendering, but the hazard annotates while the refusal stops production. See Guard, Hazard, Diagnostic.
 _Avoid_: warning, soft failure
 
+**Refusal taxonomy**:
+The umbrella for the two canonical kinds of refusal: constitutional — never, by identity — and v1-scoped — deliberately deferred, revisited only on purpose. Constitutional refusals hold regardless of sequence; "not before the core loop stands" is investment timing, not a third kind. See Refusal.
+
+**No ORM coupling**:
+A v1-scoped refusal: schemas are modeled as themselves, no ORM schemas, runtime libraries, or framework integration. See Refusal taxonomy.
+_Avoid_: ORM schema, runtime library, framework integration
+
 **Hazard**:
-A risk annotation on a migration plan, produced before rendering and attached to a step. A definite hazard is a self-inconsistent target PostgreSQL rejects at apply, regardless of stored state; a state-dependent hazard — a bound the plan tightens — may fail depending on the sequence's stored value, which is not modeled. A certain-cost hazard — a persistence flip — rewrites the table under an ACCESS EXCLUSIVE lock at apply. A pre-render name-collision fact — two claims sharing a guard namespace, or a create against occupied baseline state — is a `render-refusal` hazard: the same fact the render guard refuses, reported so `plan` and human `compare` can show it without rendering. A hazard annotates; it never changes a step. See Guard, Refusal, Migration plan.
+A risk annotation on a migration plan, produced before rendering and attached to a step. A definite hazard is a self-inconsistent target PostgreSQL rejects at apply, regardless of stored state; a state-dependent hazard — a bound the plan tightens — may fail depending on the sequence's stored value, which is not modeled. A certain-cost hazard — a persistence flip — rewrites the table under an ACCESS EXCLUSIVE lock at apply. A pre-render name-collision fact — two claims sharing a guard namespace, or a create against occupied baseline state — is a `render-refusal` hazard: the same fact the render guard refuses, reported so `plan` and human `compare` can show it without rendering. A hazard annotates; it never changes a step. The `render-refusal` kind is a render-guard refusal surfaced as a hazard kind, not a fourth family. See Guard, Refusal, Migration plan. See Definite hazard, State-dependent hazard, Certain-cost hazard.
 _Avoid_: warning, danger
+
+**Definite hazard**:
+A self-inconsistent target PostgreSQL rejects at apply, regardless of stored state. See Hazard.
+
+**State-dependent hazard**:
+A bound the plan tightens that may fail depending on the sequence's stored value, which is not modeled. See Hazard.
+
+**Certain-cost hazard**:
+A persistence flip that rewrites the table under an ACCESS EXCLUSIVE lock at apply. See Hazard.
 
 **Expand/contract**:
 The sequencing pattern for safe change: expand (add the new alongside the old), migrate, contract (remove the old).
@@ -300,12 +316,23 @@ _Avoid_: accuracy, completeness
 ### The product's shape
 
 **Safe-change loop**:
-The core workflow: design or import, compare, plan, review — schema change made boring.
+The core loop: design or import, compare, plan, review, ship — schema change made boring. Ship exports reviewable, hazard-annotated SQL for the user to apply. See Export, Apply.
 _Avoid_: pipeline, workflow
+
+**Local-first**:
+The tool runs on the user's machine; nothing leaves it — no hosted service, no accounts, no uploads, no telemetry. Core functions work with no internet connection.
+_Avoid_: cloud, SaaS
+
+**Docs-as-code**:
+Decisions, language, and design live as versioned documents — these pages, the glossary, the ADRs — not in heads or chat logs.
+_Avoid_: head, chat log
 
 **Studio**:
 The local application — server plus canvas — for working visually.
 _Avoid_: frontend, web app, UI
+
+**CLI**:
+The second first-class face alongside Studio: the same loop for automation and scripted workflows. See Studio, Safe-change loop.
 
 **Canvas**:
 The studio's editing surface where the model is seen and shaped.
@@ -328,6 +355,10 @@ _Avoid_: context, boundary context, domain
 **Anti-Corruption Layer (ACL)**:
 The translation boundary between two bounded contexts. Inbound, Import and Introspection translate PostgreSQL's vocabulary into the canonical model, so no catalog or dialect words leak in. Outbound, a migration plan's Migration SQL renders into PostgreSQL's SQL. Schemamill never writes the database; the user carries every change across by Apply. See [context-map.md](./docs/domain/context-map.md), § Relationships (lines 19-20).
 _Avoid_: access-control list
+
+**Dialect seam**:
+The architectural package seam: core declares it, postgres implements it. Dialect vocabulary is translated here so nothing dialect-specific leaks into the canonical model. The Anti-Corruption Layer (ACL), not this seam, is the language boundary. See Anti-Corruption Layer (ACL). See Target version, Declaration floor.
+_Avoid_: language boundary
 
 **Subdomain**:
 A part of a bounded context's problem space, one of three kinds: core — schema-change intelligence, where investment and craft go (the canonical model, import fidelity, semantic diff, and the hazard-annotated migration plan); supporting — presentation and projection (migration SQL rendering, export projections, import diagnostics); or generic — plumbing (CLI/server mechanics, packaging, parsing and catalog tooling). The source names the first kind "Core domain" (context-map.md:13), and the others "Supporting subdomain" and "Generic subdomain" (:14-15). See [context-map.md](./docs/domain/context-map.md), § Subdomains (lines 13-15).
