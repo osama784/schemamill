@@ -145,6 +145,8 @@ const TABLE: Table = {
   policies: [POLICY],
   rowLevelSecurity: { enabled: true, forced: false },
   persistence: 'unlogged',
+  // Declared only to satisfy the exhaustive key fixture; JSON display lands with the CLI slice.
+  storageParameters: undefined,
   owner: 'postgres',
   privileges: [GRANT],
   comment: 'a widget',
@@ -621,6 +623,7 @@ const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
   policies: true,
   rowLevelSecurity: true,
   persistence: true,
+  storageParameters: true,
   owner: true,
   privileges: true,
   comment: true,
