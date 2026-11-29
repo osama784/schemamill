@@ -3,6 +3,7 @@ import { accessSync, constants } from 'node:fs';
 import {
   chmod,
   link,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -10,6 +11,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -25,7 +27,7 @@ import {
   WORKSPACE_MODEL_FILE_NAME,
 } from './index.ts';
 import type { Model, Table, WorkspaceDiagnostic } from './index.ts';
-import { serializeModel } from './workspace.ts';
+import { serializeModel, writerFs, type WriterFileHandle } from './workspace.ts';
 
 /**
  * Tests for the workspace container: the `.schemamill/model.json` layout, resolution's walk
@@ -135,6 +137,48 @@ async function writeFail(startPath: string, model: Model): Promise<WorkspaceDiag
 /** The `.tmp` entries a directory holds, to pin that no temp file is left behind. */
 async function tempEntries(dir: string): Promise<string[]> {
   return (await readdir(dir)).filter((name) => name.endsWith('.tmp'));
+}
+
+/** Backdates a path on both timestamps, to put a temp on either side of the reaping cutoff. */
+async function backdate(path: string, hoursAgo: number): Promise<void> {
+  const when = new Date(Date.now() - hoursAgo * 60 * 60 * 1000);
+  await utimes(path, when, when);
+}
+
+/** Temporarily replaces writerFs methods, restoring the originals when the test ends. */
+function patchWriterFs(t: TestContext, patch: Partial<typeof writerFs>): void {
+  const original = { ...writerFs };
+  Object.assign(writerFs, patch);
+  t.after(() => {
+    Object.assign(writerFs, original);
+  });
+}
+
+/** A real handle wrapped to record labelled calls before delegating each operation. */
+function observedHandle(handle: WriterFileHandle, tag: string, calls: string[]): WriterFileHandle {
+  return {
+    async write(data: string): Promise<void> {
+      calls.push(`write:${tag}`);
+      await handle.write(data);
+    },
+    async chmod(mode: number): Promise<void> {
+      calls.push(`chmod:${tag}:${mode.toString(8)}`);
+      await handle.chmod(mode);
+    },
+    async sync(): Promise<void> {
+      calls.push(`sync:${tag}`);
+      await handle.sync();
+    },
+    async close(): Promise<void> {
+      calls.push(`close:${tag}`);
+      await handle.close();
+    },
+  };
+}
+
+/** An error carrying an errno code, for fault injection through the seam. */
+function codedError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
 }
 
 /** The minimal valid table payload; `overrides` replace its fields. */
@@ -3437,4 +3481,356 @@ test('resolveWorkspace fails closed on malformed generated and storage-parameter
   const arrayValue = await resolvePayload(t, persistencePayload({}, { storageParameters: [] }));
   assert.equal(arrayValue.code, 'workspace-model-invalid');
   assert.match(arrayValue.message, /tables\[0\]\.storageParameters is not an object/);
+});
+
+test('writeWorkspaceModel chmods the temp before syncing and syncs before renaming (call observation)', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const preservedMode = (await stat(modelPath(dir))).mode & 0o777;
+  const calls: string[] = [];
+  const originalOpen = writerFs.open;
+  const originalRename = writerFs.rename;
+  patchWriterFs(t, {
+    open: async (path, flags) => {
+      calls.push(flags === 'wx' ? 'open:wx' : 'open:r');
+      const handle = await originalOpen(path, flags);
+      return observedHandle(handle, flags === 'wx' ? 'temp' : 'dir', calls);
+    },
+    rename: async (from, to) => {
+      calls.push('rename');
+      await originalRename(from, to);
+    },
+  });
+
+  const root = await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(root, dir);
+  const commitCalls = [
+    'open:wx',
+    'write:temp',
+    `chmod:temp:${preservedMode.toString(8)}`,
+    'sync:temp',
+    'close:temp',
+    'rename',
+  ];
+  const expected =
+    process.platform === 'win32'
+      ? commitCalls
+      : [...commitCalls, 'open:r', 'sync:dir', 'close:dir'];
+  assert.deepStrictEqual(calls, expected);
+});
+
+test('writeWorkspaceModel still returns success when the POSIX directory sync fails after commit (fault injection)', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const marker = join(dir, WORKSPACE_DIR_NAME);
+  const calls: string[] = [];
+  const originalOpen = writerFs.open;
+  const originalRename = writerFs.rename;
+  patchWriterFs(t, {
+    // Exercise the POSIX path even on Windows: only the injected sync call is observed.
+    posix: true,
+    open: async (path, flags) => {
+      const handle = await originalOpen(path, flags);
+      if (flags === 'r' && path === marker) {
+        return {
+          async write(data: string): Promise<void> {
+            await handle.write(data);
+          },
+          async chmod(mode: number): Promise<void> {
+            await handle.chmod(mode);
+          },
+          sync: (): Promise<void> => {
+            calls.push('dir-sync-failed');
+            return Promise.reject(new Error('simulated directory sync failure'));
+          },
+          async close(): Promise<void> {
+            await handle.close();
+          },
+        };
+      }
+      return handle;
+    },
+    rename: async (from, to) => {
+      calls.push('rename');
+      await originalRename(from, to);
+    },
+  });
+
+  const result = await writeWorkspaceModel(dir, ROUND_TRIP_MODEL);
+
+  assert.deepStrictEqual(result, { ok: true, root: dir });
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
+  assert.deepStrictEqual(calls, ['rename', 'dir-sync-failed']);
+});
+
+test('writeWorkspaceModel reaps a temp older than 24 hours after a successful write', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const marker = join(dir, WORKSPACE_DIR_NAME);
+  const stale = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.stale.tmp`);
+  await writeFile(stale, 'stale', 'utf8');
+  await backdate(stale, 25);
+
+  const root = await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(root, dir);
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
+  await assert.rejects(lstat(stale), { code: 'ENOENT' });
+});
+
+test('writeWorkspaceModel keeps a temp newer than 24 hours after a successful write', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const marker = join(dir, WORKSPACE_DIR_NAME);
+  const fresh = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.fresh.tmp`);
+  await writeFile(fresh, 'fresh', 'utf8');
+  await backdate(fresh, 23);
+
+  await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(await readFile(fresh, 'utf8'), 'fresh');
+});
+
+test('resolveWorkspace reads a model without reaping a stale temp', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const stale = join(dir, WORKSPACE_DIR_NAME, `${WORKSPACE_MODEL_FILE_NAME}.stale.tmp`);
+  await writeFile(stale, 'stale', 'utf8');
+  await backdate(stale, 25);
+
+  const resolved = await resolveOk(dir);
+
+  assert.deepStrictEqual(resolved.model, POPULATED_MODEL);
+  assert.equal(await readFile(stale, 'utf8'), 'stale');
+});
+
+test('writeWorkspaceModel reaping skips symlinks and non-regular entries', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const marker = join(dir, WORKSPACE_DIR_NAME);
+  const directory = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.directory.tmp`);
+  await mkdir(directory);
+  let symlinkPath: string | undefined;
+  try {
+    symlinkPath = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.link.tmp`);
+    await symlink('no-such-target', symlinkPath);
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'EPERM' || code === 'EACCES' || code === 'ENOSYS') {
+      symlinkPath = undefined;
+    } else {
+      throw error;
+    }
+  }
+
+  await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.ok((await lstat(directory)).isDirectory());
+  if (symlinkPath !== undefined) assert.ok((await lstat(symlinkPath)).isSymbolicLink());
+});
+
+test('writeWorkspaceModel removes its own temp but reaps nothing when the temp sync fails', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const marker = join(dir, WORKSPACE_DIR_NAME);
+  const stale = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.stale.tmp`);
+  await writeFile(stale, 'stale', 'utf8');
+  await backdate(stale, 25);
+  const originalOpen = writerFs.open;
+  patchWriterFs(t, {
+    open: async (path, flags) => {
+      const handle = await originalOpen(path, flags);
+      if (flags === 'wx') {
+        return {
+          async write(data: string): Promise<void> {
+            await handle.write(data);
+          },
+          async chmod(mode: number): Promise<void> {
+            await handle.chmod(mode);
+          },
+          sync: (): Promise<void> => Promise.reject(new Error('simulated temp sync failure')),
+          async close(): Promise<void> {
+            await handle.close();
+          },
+        };
+      }
+      return handle;
+    },
+  });
+
+  const diagnostic = await writeFail(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(diagnostic.code, 'workspace-io');
+  assert.match(diagnostic.message, /simulated temp sync failure/);
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(POPULATED_MODEL));
+  assert.deepStrictEqual(await tempEntries(marker), [`${WORKSPACE_MODEL_FILE_NAME}.stale.tmp`]);
+});
+
+test('writeWorkspaceModel removes its own temp but reaps nothing when the rename fails', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const marker = join(dir, WORKSPACE_DIR_NAME);
+  const stale = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.stale.tmp`);
+  await writeFile(stale, 'stale', 'utf8');
+  await backdate(stale, 25);
+  patchWriterFs(t, {
+    rename: (): Promise<void> => Promise.reject(new Error('simulated rename failure')),
+  });
+
+  const diagnostic = await writeFail(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(diagnostic.code, 'workspace-io');
+  assert.match(diagnostic.message, /simulated rename failure/);
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(POPULATED_MODEL));
+  assert.deepStrictEqual(await tempEntries(marker), [`${WORKSPACE_MODEL_FILE_NAME}.stale.tmp`]);
+});
+
+test('writeWorkspaceModel restores a restrictive mode from the existing model before syncing', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  await chmod(modelPath(dir), 0o640);
+  const calls: string[] = [];
+  const originalOpen = writerFs.open;
+  patchWriterFs(t, {
+    open: async (path, flags) => {
+      const handle = await originalOpen(path, flags);
+      return observedHandle(handle, flags === 'wx' ? 'temp' : 'dir', calls);
+    },
+  });
+
+  await writeOk(dir, ROUND_TRIP_MODEL);
+
+  // Windows honors only the write bit, so the preserved mode reads back as 0666 there.
+  const preserved = process.platform === 'win32' ? '666' : '640';
+  assert.deepStrictEqual(
+    calls.filter((call) => call.startsWith('chmod:temp:')),
+    [`chmod:temp:${preserved}`],
+  );
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(modelPath(dir))).mode & 0o777, 0o640);
+  }
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
+});
+
+test('writeWorkspaceModel uses the default mode and does not chmod when the model is absent', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  await rm(modelPath(dir));
+  const control = join(dir, 'control.json');
+  await writeFile(control, 'control', 'utf8');
+  const defaultMode = (await stat(control)).mode & 0o777;
+  const calls: string[] = [];
+  const originalOpen = writerFs.open;
+  patchWriterFs(t, {
+    open: async (path, flags) => {
+      const handle = await originalOpen(path, flags);
+      return observedHandle(handle, flags === 'wx' ? 'temp' : 'dir', calls);
+    },
+  });
+
+  await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.deepStrictEqual(
+    calls.filter((call) => call.startsWith('chmod:')),
+    [],
+  );
+  assert.equal((await stat(modelPath(dir))).mode & 0o777, defaultMode);
+});
+
+test('writeWorkspaceModel does not restore a mode when the model target is a directory', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  await rm(modelPath(dir));
+  await mkdir(modelPath(dir));
+  await writeFile(join(modelPath(dir), 'keep'), 'x', 'utf8');
+  const calls: string[] = [];
+  const originalOpen = writerFs.open;
+  patchWriterFs(t, {
+    open: async (path, flags) => {
+      const handle = await originalOpen(path, flags);
+      return observedHandle(handle, flags === 'wx' ? 'temp' : 'dir', calls);
+    },
+  });
+
+  const diagnostic = await writeFail(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(diagnostic.code, 'workspace-io');
+  assert.deepStrictEqual(
+    calls.filter((call) => call.startsWith('chmod:')),
+    [],
+  );
+  assert.equal(await readFile(join(modelPath(dir), 'keep'), 'utf8'), 'x');
+});
+
+test('writeWorkspaceModel does not restore a mode through a symlink target', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  await rm(modelPath(dir));
+  const symlinkTarget = join(dir, 'target.json');
+  await writeFile(symlinkTarget, 'target', 'utf8');
+  await chmod(symlinkTarget, 0o600);
+  try {
+    await symlink(symlinkTarget, modelPath(dir));
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'EPERM' || code === 'EACCES' || code === 'ENOSYS') {
+      t.skip('symlinks are unavailable here');
+      return;
+    }
+    throw error;
+  }
+  const calls: string[] = [];
+  const originalOpen = writerFs.open;
+  patchWriterFs(t, {
+    open: async (path, flags) => {
+      const handle = await originalOpen(path, flags);
+      return observedHandle(handle, flags === 'wx' ? 'temp' : 'dir', calls);
+    },
+  });
+
+  await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.deepStrictEqual(
+    calls.filter((call) => call.startsWith('chmod:')),
+    [],
+  );
+  assert.ok(!(await lstat(modelPath(dir))).isSymbolicLink());
+  assert.equal(await readFile(symlinkTarget, 'utf8'), 'target');
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
+});
+
+test('writeWorkspaceModel reports workspace-io when the target cannot be inspected', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+  const originalLstat = writerFs.lstat;
+  patchWriterFs(t, {
+    lstat: async (path) => {
+      if (path === modelPath(dir)) throw codedError('EACCES', 'simulated lstat failure');
+      return await originalLstat(path);
+    },
+  });
+
+  const diagnostic = await writeFail(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(diagnostic.code, 'workspace-io');
+  assert.ok(diagnostic.message.startsWith(`cannot write ${modelPath(dir)}: `));
+  assert.match(diagnostic.message, /simulated lstat failure/);
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(POPULATED_MODEL));
+});
+
+test('writeWorkspaceModel replaces an existing model on Windows (rename over existing)', async (t) => {
+  // CI is Linux-only (Node 24/26 plus the postgres:13/18 matrix), so this test cannot run there.
+  // It pins replacement, NOT atomicity: Windows directory-entry crash safety stays unverified.
+  if (process.platform !== 'win32') {
+    t.skip('Windows-only: CI runs Linux only');
+    return;
+  }
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, POPULATED_MODEL);
+
+  const root = await writeOk(dir, ROUND_TRIP_MODEL);
+
+  assert.equal(root, dir);
+  assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
 });
