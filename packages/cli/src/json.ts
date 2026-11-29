@@ -13,6 +13,7 @@ import type {
   ExtensionFieldChange,
   ExtensionIdentity,
   ForeignKey,
+  GeneratedColumn,
   Grant,
   ObjectPrivilegeTarget,
   Hazard,
@@ -541,7 +542,19 @@ function mapFieldPair(field: string, before: unknown, after: unknown, converted?
 }
 
 function mapColumnFieldChange(change: ColumnFieldChange): object {
+  if (change.field === 'generated') {
+    return {
+      field: 'generated',
+      ...(change.before === undefined ? {} : { before: mapGeneratedColumn(change.before) }),
+      ...(change.after === undefined ? {} : { after: mapGeneratedColumn(change.after) }),
+    };
+  }
   return mapFieldPair(change.field, change.before, change.after);
+}
+
+/** One generation descriptor in the JSON shape. */
+function mapGeneratedColumn(generated: GeneratedColumn): object {
+  return { expression: generated.expression, stored: generated.stored };
 }
 
 function mapIdentityFieldChange(change: IdentityFieldChange): object {
@@ -658,6 +671,12 @@ function mapHazardEntity(entity: HazardEntity): object {
     case 'identity-column':
       return {
         kind: 'identity-column',
+        table: mapTableIdentity(entity.table),
+        column: entity.column,
+      };
+    case 'generated-column':
+      return {
+        kind: 'generated-column',
         table: mapTableIdentity(entity.table),
         column: entity.column,
       };
@@ -894,6 +913,12 @@ function mapTableChange(change: TableChange): object {
         ...(change.before === undefined ? {} : { before: mapRowLevelSecurity(change.before) }),
         ...(change.after === undefined ? {} : { after: mapRowLevelSecurity(change.after) }),
       };
+    case 'storage-parameters-changed':
+      return {
+        kind: 'storage-parameters-changed',
+        before: { ...change.before },
+        after: { ...change.after },
+      };
     case 'persistence-changed':
       return {
         kind: 'persistence-changed',
@@ -982,6 +1007,13 @@ function mapStep(step: Step): object {
         table: mapTableIdentity(step.table),
         column: step.column,
         ...(step.name === undefined ? {} : { name: step.name }),
+      };
+    case 'alter-storage-parameters':
+      return {
+        kind: 'alter-storage-parameters',
+        table: mapTableIdentity(step.table),
+        set: { ...step.set },
+        reset: [...step.reset],
       };
     case 'alter-persistence':
       return {
@@ -1222,6 +1254,8 @@ function mapHazard(hazard: Hazard): object {
         entity,
         ...(hazard.persistence === undefined ? {} : { persistence: hazard.persistence }),
       };
+    case 'generated-column-rewrite':
+      return { kind: 'generated-column-rewrite', step: hazard.step, entity };
     case 'render-refusal':
       return { kind: 'render-refusal', step: hazard.step, entity };
     default:

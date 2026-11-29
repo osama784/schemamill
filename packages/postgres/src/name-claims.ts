@@ -346,6 +346,7 @@ export function collectNameClaims(plan: Plan, options?: NameClaimOptions): reado
       case 'drop-table':
       case 'drop-column':
       case 'alter-column':
+      case 'alter-storage-parameters':
       case 'alter-persistence':
       case 'add-identity':
       case 'drop-identity':

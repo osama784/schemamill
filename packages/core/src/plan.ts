@@ -254,8 +254,9 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * 12. add-not-null — the name-involved not-null adds, after the column alterations. Each
  *     carries the target constraint's name, or no name when the target's not-null fact is
  *     unnamed;
- * 13. alter-persistence — the target-side persistence changes, after the column work and
- *     before the keys: each carries the target's persistence, or nothing for `SET LOGGED`;
+ * 13. alter-storage-parameters, then alter-persistence — storage parameters first, sorted SET
+ *     before sorted RESET, then the target-side persistence changes; each persistence step
+ *     carries the target's persistence, or nothing for `SET LOGGED`;
  * 14. add-primary-key — after its columns exist;
  * 15. add-unique-constraint — after its columns exist;
  * 16. add-check-constraint — after its columns exist;
@@ -436,7 +437,9 @@ export type Step =
   | { kind: 'drop-column'; table: TableIdentity; column: Column }
   /**
    * A column both sides have with differing fields, in the fixed order `type`, `notNull`,
-   * `notNullName`, `default`, `collation`, `storage`, `compression`. A name-involved change
+   * `notNullName`, `default`, `collation`, `storage`, `compression`. A `generated` difference is
+   * never carried here: it decomposes into a `drop-column` and an `add-column` instead. A
+   * name-involved change
    * (a differing `notNullName`) consumes both not-null fields into
    * `drop-not-null`/`add-not-null` steps and leaves only the other fields here. The
    * `attributes` carrier is the target side, present exactly when the diff reports one of
@@ -459,6 +462,19 @@ export type Step =
    * adds the named constraint, an unnamed one sets the column's not-null.
    */
   | { kind: 'add-not-null'; table: TableIdentity; column: string; name?: string }
+  /**
+   * A table's storage parameters: `set` names the keys whose target value is stated and differs
+   * from the baseline, `reset` the keys the target no longer states. Both lists are sorted, and a
+   * key never appears in both — `SET` replaces a value, so a changed key needs no reset.
+   */
+  | {
+      kind: 'alter-storage-parameters';
+      table: TableIdentity;
+      /** Target keys and textual values to `SET`, in sorted key order. */
+      set: Readonly<Record<string, string>>;
+      /** Target-omitted keys to `RESET`, in sorted order. */
+      reset: readonly string[];
+    }
   /**
    * The target's table persistence: `unlogged` sets `SET UNLOGGED`, and an absent persistence
    * states the `LOGGED` default (`SET LOGGED`).
@@ -603,6 +619,7 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
   'alter-column': true,
   'drop-not-null': true,
   'add-not-null': true,
+  'alter-storage-parameters': true,
   'alter-persistence': true,
   'add-identity': true,
   'drop-identity': true,
@@ -1288,8 +1305,19 @@ export function plan(baseline: Model, target: Model): Plan {
           return !recreatedViews.has(JSON.stringify([owner.view.schema, owner.view.name]));
         });
 
+  // A generated rewrite carries the target column wholesale, so the application pass needs a
+  // lookup from the target model; a hand-built `applyChange` caller may omit it.
+  const rewriteTargetColumns = new Map<string, Column>();
+  for (const table of target.tables) {
+    for (const column of table.columns) {
+      rewriteTargetColumns.set(columnKey(table, column.name), column);
+    }
+  }
+  const resolveTargetColumn = (table: TableIdentity, name: string): Column | undefined =>
+    rewriteTargetColumns.get(columnKey(table, name));
+
   const application = emptyChangeApplication();
-  for (const change of changesToApply) applyChange(application, change);
+  for (const change of changesToApply) applyChange(application, change, resolveTargetColumn);
   const policyPhases = orderPolicyPhases(changesToApply, application);
 
   const { drops: tableDrops, breaks } = orderTableDrops(application.removedTables);
@@ -1403,6 +1431,7 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.notNullDrops,
     ...application.columnAlters,
     ...application.notNullAdds,
+    ...application.storageParameterAlters,
     ...application.persistenceAlters,
     ...application.primaryKeyAdds,
     ...application.uniqueConstraintAdds,
@@ -1475,6 +1504,8 @@ export interface ChangeApplication {
   readonly columnAlters: Step[];
   /** The name-involved not-null adds, bracketing the column alterations. */
   readonly notNullAdds: Step[];
+  /** The storage-parameter alters, first in table phase 13, before the persistence alters. */
+  readonly storageParameterAlters: Step[];
   /** The persistence alters, after the not-null adds and before the primary-key adds. */
   readonly persistenceAlters: Step[];
   readonly primaryKeyAdds: Step[];
@@ -1551,6 +1582,7 @@ export function emptyChangeApplication(): ChangeApplication {
     notNullDrops: [],
     columnAlters: [],
     notNullAdds: [],
+    storageParameterAlters: [],
     persistenceAlters: [],
     primaryKeyAdds: [],
     foreignKeyAdds: [],
@@ -1741,7 +1773,11 @@ function defaultPrivilegeSteps(
   return steps;
 }
 
-export function applyChange(application: ChangeApplication, change: Change): void {
+export function applyChange(
+  application: ChangeApplication,
+  change: Change,
+  resolveTargetColumn?: (table: TableIdentity, name: string) => Column | undefined,
+): void {
   switch (change.kind) {
     case 'table-removed': {
       application.removedTables.push({
@@ -1852,6 +1888,30 @@ export function applyChange(application: ChangeApplication, change: Change): voi
             break;
           }
           case 'column-changed': {
+            // A generation expression cannot be altered in place. Any difference in it —
+            // expression, stored flag, or presence — drops and re-adds the whole target column
+            // in table phases 7 and 9. Every other field step for the column is suppressed: an
+            // ALTER, a name-involved not-null drop, or a named not-null add would address a
+            // column that the rewrite replaced, or one whose name it changed.
+            if (tableChange.fields.some((field) => field.field === 'generated')) {
+              const targetColumn = resolveTargetColumn?.(change.table, tableChange.name);
+              if (targetColumn === undefined) {
+                throw new Error(
+                  `generated rewrite of ${change.table.schema}.${change.table.name}.${tableChange.name} has no target column`,
+                );
+              }
+              application.columnDrops.push({
+                kind: 'drop-column',
+                table: copyIdentity(change.table),
+                column: copyColumn(targetColumn),
+              });
+              application.columnAdds.push({
+                kind: 'add-column',
+                table: copyIdentity(change.table),
+                column: copyColumn(targetColumn),
+              });
+              break;
+            }
             const nameInvolved = tableChange.fields.some((field) => field.field === 'notNullName');
             const remaining: ColumnFieldChange[] = [];
             if (nameInvolved) {
@@ -2195,6 +2255,26 @@ export function applyChange(application: ChangeApplication, change: Change): voi
                 table: copyIdentity(change.table),
                 field,
                 value: after,
+              });
+            }
+            break;
+          }
+          case 'storage-parameters-changed': {
+            const before = tableChange.before;
+            const after = tableChange.after;
+            const set: Record<string, string> = {};
+            for (const key of Object.keys(after).sort(compareStrings)) {
+              if (before[key] !== after[key]) set[key] = after[key]!;
+            }
+            const reset = Object.keys(before)
+              .filter((key) => !(key in after))
+              .sort(compareStrings);
+            if (Object.keys(set).length > 0 || reset.length > 0) {
+              application.storageParameterAlters.push({
+                kind: 'alter-storage-parameters',
+                table: copyIdentity(change.table),
+                set,
+                reset,
               });
             }
             break;
@@ -2555,10 +2635,11 @@ function copyIdentity(identity: TableIdentity): TableIdentity {
   return { schema: identity.schema, name: identity.name };
 }
 
-/** A copy of `column`, independent of the caller's model, nested identity included. */
+/** A copy of `column`, independent of the caller's model, nested descriptors included. */
 function copyColumn(column: Column): Column {
   return {
     ...column,
+    ...(column.generated === undefined ? {} : { generated: { ...column.generated } }),
     ...(column.identity === undefined ? {} : { identity: copyColumnIdentity(column.identity) }),
   };
 }
@@ -2930,6 +3011,9 @@ function copyTableForCreate(table: Table): Table {
     policies: canonicalPolicies(table.policies),
     ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
+    ...(table.storageParameters === undefined
+      ? {}
+      : { storageParameters: { ...table.storageParameters } }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: canonicalGrants(table.privileges) }),
     ...(table.comment === undefined ? {} : { comment: table.comment }),

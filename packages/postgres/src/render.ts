@@ -42,6 +42,7 @@ import {
   NOT_NULL_DECLARATION_MIN_MAJOR,
 } from './declaration-facts.ts';
 import type { DeclarationFact } from './declaration-facts.ts';
+import { collectGeneratedRewriteFacts } from './generated-rewrite.ts';
 import {
   collectBaselineClaims,
   collectNameClaims,
@@ -451,6 +452,19 @@ export function renderSql(plan: Plan, options?: RenderOptions): string {
     targetVersion,
   );
   assertNamesUnique(plan, options?.baseline, targetVersion);
+  // A generated rewrite drops its column outright. With both models in hand the shared collector
+  // says which modeled dependents would be lost without the plan re-creating them; refuse before
+  // emitting any statement rather than ship SQL that leaves the database unlike the target.
+  if (options?.baseline !== undefined && options.targetModel !== undefined) {
+    for (const fact of collectGeneratedRewriteFacts(options.baseline, options.targetModel, plan)) {
+      if (fact.dependents.length === 0) continue;
+      throw new RenderRefusalError(
+        `refusing to render: rewriting generated column ${renderTable(fact.table)}.${quoteIdentifier(
+          fact.column,
+        )} would drop surviving dependents: ${fact.dependents.join(', ')}`,
+      );
+    }
+  }
   if (plan.steps.length === 0) return '';
   const groups: string[] = [];
   for (const group of plan.groups) {
@@ -914,6 +928,7 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'alter-column':
     case 'drop-not-null':
     case 'add-not-null':
+    case 'alter-storage-parameters':
     case 'alter-persistence':
     case 'add-identity':
     case 'drop-identity':
@@ -1048,6 +1063,8 @@ function renderStep(step: Step, targetVersion: number): string {
         : `ALTER TABLE ${renderTable(step.table)} ADD CONSTRAINT ${quoteIdentifier(
             step.name,
           )} NOT NULL ${quoteIdentifier(step.column)};`;
+    case 'alter-storage-parameters':
+      return renderStorageParameterAlter(step.table, step.set, step.reset);
     case 'alter-persistence':
       return step.persistence === undefined
         ? `ALTER TABLE ${renderTable(step.table)} SET LOGGED;`
@@ -1290,6 +1307,53 @@ function renderCommentLiteral(text: string): string {
   return escaped ? `E'${body}'` : `'${body}'`;
 }
 
+/** The textual value of one storage parameter as a PostgreSQL string literal. */
+function renderStorageLiteral(value: string): string {
+  if (value.includes('\u0000')) {
+    throw new RenderRefusalError(
+      'refusing to render: a storage parameter cannot contain a NUL character',
+    );
+  }
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/** The sorted `WITH (key = 'value', …)` tail of a create-table, or the empty string. */
+function renderStorageParameterWith(
+  parameters: Readonly<Record<string, string>> | undefined,
+): string {
+  if (parameters === undefined) return '';
+  const keys = Object.keys(parameters).sort();
+  if (keys.length === 0) return '';
+  return `WITH (${keys
+    .map((key) => `${quoteIdentifier(key)} = ${renderStorageLiteral(parameters[key]!)}`)
+    .join(', ')})`;
+}
+
+/** One sorted `SET` statement then one sorted `RESET` statement; a key never appears in both. */
+function renderStorageParameterAlter(
+  table: TableIdentity,
+  set: Readonly<Record<string, string>>,
+  reset: readonly string[],
+): string {
+  const name = renderTable(table);
+  const statements: string[] = [];
+  const setKeys = Object.keys(set).sort();
+  if (setKeys.length > 0) {
+    statements.push(
+      `ALTER TABLE ${name} SET (${setKeys
+        .map((key) => `${quoteIdentifier(key)} = ${renderStorageLiteral(set[key]!)}`)
+        .join(', ')});`,
+    );
+  }
+  const resetKeys = [...reset].sort();
+  if (resetKeys.length > 0) {
+    statements.push(
+      `ALTER TABLE ${name} RESET (${resetKeys.map((key) => quoteIdentifier(key)).join(', ')});`,
+    );
+  }
+  return statements.join('\n');
+}
+
 /**
  * `CREATE [UNLOGGED] TABLE` for `table`, one column per line and the primary key trailing.
  * An explicit storage or compression cannot render inline in the create statement, so each
@@ -1303,10 +1367,12 @@ function renderCreateTable(table: Table, targetVersion: number): string {
   const body = lines
     .map((line, index) => (index === lines.length - 1 ? line : `${line},`))
     .join('\n');
+  const withClause = renderStorageParameterWith(table.storageParameters);
+  const suffix = withClause === '' ? '' : ` ${withClause}`;
   const statements = [
     lines.length === 0
-      ? `CREATE ${persistence}TABLE ${renderTable(table)} ();`
-      : `CREATE ${persistence}TABLE ${renderTable(table)} (\n${body}\n);`,
+      ? `CREATE ${persistence}TABLE ${renderTable(table)} () ${suffix}`.trimEnd() + ';'
+      : `CREATE ${persistence}TABLE ${renderTable(table)} (\n${body}\n)${suffix};`,
   ];
   for (const column of table.columns) {
     statements.push(...renderColumnAttributeStatements(table, column, targetVersion));
@@ -1360,8 +1426,17 @@ function renderColumn(table: TableIdentity, column: Column, targetVersion: numbe
       : column.notNull
         ? ' NOT NULL'
         : '';
+  // A generation expression is a column constraint and cannot be altered in place, so it renders
+  // inline on create and add, before NOT NULL, and never on an alter-column. VIRTUAL is PostgreSQL
+  // 18 syntax and is emitted as declared: version gating stays a named deferral (#57).
+  const generation =
+    column.generated === undefined
+      ? ''
+      : ` GENERATED ALWAYS AS (${column.generated.expression}) ${
+          column.generated.stored ? 'STORED' : 'VIRTUAL'
+        }`;
   const fallback = column.default === undefined ? '' : ` DEFAULT ${column.default}`;
-  return `${quoteIdentifier(column.name)} ${column.type}${collation}${notNull}${fallback}`;
+  return `${quoteIdentifier(column.name)} ${column.type}${collation}${generation}${notNull}${fallback}`;
 }
 
 /**
@@ -1770,6 +1845,12 @@ function renderColumnAlteration(
       return field.after === undefined
         ? `${statement} DROP DEFAULT;`
         : `${statement} SET DEFAULT ${field.after};`;
+    case 'generated':
+      // A generation expression cannot be altered in place; the plan decomposes every generated
+      // difference into a drop-column and an add-column, so reaching here is a malformed plan.
+      throw new Error(
+        `alter-column on ${renderTable(table)}.${quoteIdentifier(name)} must not carry a generated change`,
+      );
   }
 }
 

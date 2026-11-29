@@ -867,6 +867,10 @@ const applyStep = (state: SimulatedState, step: Step): void => {
             if (field.after === undefined) delete altered.default;
             else altered.default = field.after;
             break;
+          case 'generated':
+            if (field.after === undefined) delete altered.generated;
+            else altered.generated = { ...field.after };
+            break;
           case 'collation':
             if (field.after === undefined) delete altered.collation;
             else altered.collation = field.after;
@@ -921,6 +925,10 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       );
       altered.notNull = true;
       if (step.name !== undefined) altered.notNullName = step.name;
+      return;
+    }
+    case 'alter-storage-parameters': {
+      // Storage parameters are not part of the structural state the simulator compares.
       return;
     }
     case 'alter-persistence': {
@@ -2421,6 +2429,7 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'alter-column',
     'drop-not-null',
     'add-not-null',
+    'alter-storage-parameters',
     'alter-persistence',
     'add-identity',
     'drop-identity',
@@ -2458,7 +2467,7 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'comment',
   ];
 
-  assert.equal(kinds.length, 43);
+  assert.equal(kinds.length, 44);
   assert.deepStrictEqual(Object.keys(TRANSACTIONAL).sort(), [...kinds].sort());
   assert.equal(TRANSACTIONAL['create-policy'], true);
   assert.equal(TRANSACTIONAL['drop-policy'], true);
@@ -6578,6 +6587,7 @@ const applicationArrays = [
   'tableCreates',
   'columnAdds',
   'columnAlters',
+  'storageParameterAlters',
   'persistenceAlters',
   'primaryKeyAdds',
   'foreignKeyAdds',
@@ -6636,6 +6646,7 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
     tableCreates: 0,
     columnAdds: 0,
     columnAlters: 0,
+    storageParameterAlters: 0,
     persistenceAlters: 0,
     primaryKeyAdds: 0,
     foreignKeyAdds: 0,
@@ -6789,6 +6800,16 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
               count('indexCreates');
               if (tableChange.after.comment !== undefined) count('comments');
               break;
+            case 'storage-parameters-changed': {
+              const setChanged = Object.keys(tableChange.after).some(
+                (key) => tableChange.before[key] !== tableChange.after[key],
+              );
+              const resetChanged = Object.keys(tableChange.before).some(
+                (key) => !(key in tableChange.after),
+              );
+              if (setChanged || resetChanged) count('storageParameterAlters');
+              break;
+            }
             case 'persistence-changed':
               count('persistenceAlters');
               break;
@@ -6936,6 +6957,7 @@ const appendApplication = (target: ChangeApplication, source: ChangeApplication)
   target.tableCreates.push(...source.tableCreates);
   target.columnAdds.push(...source.columnAdds);
   target.columnAlters.push(...source.columnAlters);
+  target.storageParameterAlters.push(...source.storageParameterAlters);
   target.persistenceAlters.push(...source.persistenceAlters);
   target.primaryKeyAdds.push(...source.primaryKeyAdds);
   target.foreignKeyAdds.push(...source.foreignKeyAdds);
@@ -7015,7 +7037,7 @@ test('seeded diffs are consumed exactly once by the change application', () => {
 test('randomized step-kind sequences partition into transaction groups', () => {
   const random = randomOf(GROUP_SEED);
   const kinds = Object.keys(TRANSACTIONAL) as Step['kind'][];
-  assert.equal(kinds.length, 43, 'every step kind must be classified');
+  assert.equal(kinds.length, 44, 'every step kind must be classified');
   const seen = new Set<Step['kind']>();
   for (let round = 0; round < PROPERTY_ROUNDS; round += 1) {
     const length = round === 0 ? 0 : Math.floor(random.next() * 13);

@@ -21,6 +21,8 @@ export type {
   DeclarationFactOptions,
   DeclarationForm,
 } from './declaration-facts.ts';
+export { collectGeneratedRewriteFacts, expressionNamesColumn } from './generated-rewrite.ts';
+export type { GeneratedRewriteFact } from './generated-rewrite.ts';
 export {
   collectBaselineClaims,
   collectNameClaims,

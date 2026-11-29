@@ -3650,8 +3650,20 @@ const notNullConstraintNamesScene = (): LiveScene => {
           if (steps.length !== 2) return `steps: ${steps.map((step) => step.kind).join(',')}`;
           const step = steps[0]!;
           if (step.kind !== 'alter-column') return `step kind: ${step.kind}`;
+          const asText = (value: unknown): string => {
+            if (value === undefined) return 'undefined';
+            if (
+              typeof value === 'string' ||
+              typeof value === 'number' ||
+              typeof value === 'bigint' ||
+              typeof value === 'boolean'
+            ) {
+              return String(value);
+            }
+            return JSON.stringify(value);
+          };
           const fields = step.fields
-            .map((field) => `${field.field}:${String(field.before)}:${String(field.after)}`)
+            .map((field) => `${field.field}:${asText(field.before)}:${asText(field.after)}`)
             .join(',');
           return fields === 'notNull:false:true' ? undefined : `fields: ${fields}`;
         },

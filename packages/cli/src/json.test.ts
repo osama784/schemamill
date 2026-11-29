@@ -224,6 +224,11 @@ const TABLE_CHANGES: readonly TableChange[] = [
     before: { enabled: false, forced: false },
     after: { enabled: true, forced: true },
   },
+  {
+    kind: 'storage-parameters-changed',
+    before: { alpha: '1' },
+    after: { beta: '2' },
+  },
   { kind: 'persistence-changed', before: 'unlogged' },
   { kind: 'owner-changed', before: 'postgres', after: 'app' },
   { kind: 'privileges-changed', before: [GRANT], after: [GRANT] },
@@ -296,6 +301,7 @@ const STEPS: readonly Step[] = [
   },
   { kind: 'drop-not-null', table: TABLE_ID, column: 'id', name: 'nn_id' },
   { kind: 'add-not-null', table: TABLE_ID, column: 'id' },
+  { kind: 'alter-storage-parameters', table: TABLE_ID, set: { alpha: '1' }, reset: ['beta'] },
   { kind: 'alter-persistence', table: TABLE_ID, persistence: 'unlogged' },
   { kind: 'add-identity', table: TABLE_ID, name: 'id', identity: IDENTITY },
   { kind: 'drop-identity', table: TABLE_ID, name: 'id' },
@@ -374,6 +380,11 @@ const CONSTRAINT_COLLISION_ENTITY: HazardEntity = {
   table: 't',
   names: ['t_a_key', 't_a_key'],
 };
+const GENERATED_COLUMN_ENTITY: HazardEntity = {
+  kind: 'generated-column',
+  table: { schema: 'public', name: 't' },
+  column: 'a',
+};
 const DECLARATION_ENTITY: HazardEntity = {
   kind: 'unsupported-declaration',
   schema: 'public',
@@ -413,9 +424,10 @@ const HAZARDS: readonly Hazard[] = [
     after: '5',
   },
   { kind: 'table-rewrite', step: 6, entity: TABLE_ENTITY, persistence: 'unlogged' },
-  { kind: 'render-refusal', step: 7, entity: INDEX_COLLISION_ENTITY },
-  { kind: 'render-refusal', step: 8, entity: CONSTRAINT_COLLISION_ENTITY },
-  { kind: 'render-refusal', step: 9, entity: DECLARATION_ENTITY },
+  { kind: 'generated-column-rewrite', step: 7, entity: GENERATED_COLUMN_ENTITY },
+  { kind: 'render-refusal', step: 8, entity: INDEX_COLLISION_ENTITY },
+  { kind: 'render-refusal', step: 9, entity: CONSTRAINT_COLLISION_ENTITY },
+  { kind: 'render-refusal', step: 10, entity: DECLARATION_ENTITY },
 ];
 
 const GROUPS: readonly TransactionGroup[] = [
@@ -558,6 +570,7 @@ const TABLE_CHANGE_KEYS: Record<TableChange['kind'], readonly string[]> = {
   'policy-removed': ['kind', 'policy'],
   'policy-changed': ['kind', 'before', 'after'],
   'row-level-security-changed': ['kind', 'before?', 'after?'],
+  'storage-parameters-changed': ['kind', 'before', 'after'],
   'persistence-changed': ['kind', 'before?', 'after?'],
   'owner-changed': ['kind', 'before?', 'after?'],
   'privileges-changed': ['kind', 'before?', 'after?'],
@@ -572,6 +585,7 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   'alter-column': ['kind', 'table', 'name', 'fields', 'attributes?'],
   'drop-not-null': ['kind', 'table', 'column', 'name?'],
   'add-not-null': ['kind', 'table', 'column', 'name?'],
+  'alter-storage-parameters': ['kind', 'table', 'set', 'reset'],
   'alter-persistence': ['kind', 'table', 'persistence?'],
   'add-identity': ['kind', 'table', 'name', 'identity'],
   'drop-identity': ['kind', 'table', 'name'],
@@ -652,6 +666,7 @@ const HAZARD_KEYS: Record<Hazard['kind'], readonly string[]> = {
   'bound-out-of-type-range': ['kind', 'step', 'entity', 'dataType', 'field', 'value'],
   'bound-tightened': ['kind', 'step', 'entity', 'field', 'before', 'after'],
   'table-rewrite': ['kind', 'step', 'entity', 'persistence?'],
+  'generated-column-rewrite': ['kind', 'step', 'entity'],
   'render-refusal': ['kind', 'step', 'entity'],
 };
 
@@ -673,6 +688,7 @@ const COMMENT_TARGET_KEYS: Record<CommentTarget['kind'], readonly string[]> = {
 const HAZARD_ENTITY_KEYS: Record<HazardEntity['kind'], readonly string[]> = {
   sequence: ['kind', 'sequence'],
   'identity-column': ['kind', 'table', 'column'],
+  'generated-column': ['kind', 'table', 'column'],
   table: ['kind', 'table'],
   'name-collision': ['kind', 'scope', 'schema', 'table?', 'names'],
   'unsupported-declaration': ['kind', 'schema', 'table?', 'declaration', 'targetVersion', 'floor'],
@@ -848,6 +864,11 @@ const ALLOWED_KEYS = new Set<string>([
   'field',
   'fields',
   'attributes',
+  'set',
+  'reset',
+  // Storage-parameter keys are opaque names; these two are the fixtures' sample keys.
+  'alpha',
+  'beta',
   'before',
   'after',
   'converted',
