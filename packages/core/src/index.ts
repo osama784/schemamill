@@ -53,4 +53,10 @@ export type * from './model.ts';
 export type * from './plan.ts';
 export type * from './seam.ts';
 export type * from './sequence.ts';
-export type * from './workspace.ts';
+export type {
+  WorkspaceDiagnosticCode,
+  WorkspaceDiagnostic,
+  WorkspaceResolution,
+  WorkspaceInitResult,
+  WorkspaceWriteResult,
+} from './workspace.ts';

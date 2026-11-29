@@ -315,6 +315,10 @@ _Avoid_: diagram, board, graph
 The container that organizes a user's work on disk; the unit the studio and the CLI work within.
 _Avoid_: project, folder
 
+**Crash-safe write**:
+A model write that syncs a uniquely named temp before renaming it over `model.json`, so a reader sees either the previous complete model or the new complete one. On POSIX the marker directory is synced after the rename on a best-effort basis; stale temps are reaped only after a successful write. Neither a crash test nor a guarantee about a failed directory sync is implied. [ADR 0048](docs/adr/0048-workspace-model-writes-are-crash-safe.md) records the protocol and its residuals.
+_Avoid_: durability guarantee, fsync proof
+
 ### The context map
 
 **Bounded context**:

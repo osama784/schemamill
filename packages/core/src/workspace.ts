@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
@@ -332,28 +333,158 @@ async function readWorkspaceModel(root: string, marker: string): Promise<Workspa
 }
 
 /**
- * Writes `model` as `<marker>/model.json` through a same-directory temp file and an atomic
- * rename, returning the failure or `null`.
+ * The operations the workspace writer performs on an open file handle. The seam's defaults
+ * delegate to real `node:fs/promises` handles; tests wrap them to observe call order or inject
+ * faults. `writerFs` is not re-exported as a value, and this interface is not part of the
+ * package's public type surface — it is a test-only type inside this module.
+ */
+export interface WriterFileHandle {
+  write(data: string): Promise<void>;
+  chmod(mode: number): Promise<void>;
+  sync(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Private filesystem seam for the workspace writer: every call goes through real
+ * `node:fs/promises`, wrapped only so tests can observe order and inject faults. Keeping the
+ * writer's operations behind this object avoids mocking the filesystem wholesale.
+ */
+export const writerFs = {
+  /** Whether the host needs a post-rename directory fsync; tests may flip it. */
+  posix: process.platform !== 'win32',
+  /** Opens `path` with `flags` (`wx` for a new temp, `r` for the marker directory). */
+  open: async (path: string, flags: 'wx' | 'r'): Promise<WriterFileHandle> => {
+    const handle: FileHandle = await open(path, flags);
+    return {
+      write: async (data: string): Promise<void> => {
+        await handle.writeFile(data);
+      },
+      chmod: async (mode: number): Promise<void> => {
+        await handle.chmod(mode);
+      },
+      sync: async (): Promise<void> => {
+        await handle.sync();
+      },
+      close: async (): Promise<void> => {
+        await handle.close();
+      },
+    };
+  },
+  rename: async (from: string, to: string): Promise<void> => {
+    await rename(from, to);
+  },
+  rm: async (path: string): Promise<void> => {
+    await rm(path, { force: true });
+  },
+  lstat: async (path: string): Promise<Stats> => await lstat(path),
+  readdir: async (path: string): Promise<string[]> => await readdir(path),
+};
+
+/** How old a stray temp must be before a successful write reaps it. */
+const STALE_TEMP_AFTER_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Writes `model` as `<marker>/model.json` through a same-directory temp file and a rename,
+ * returning the failure or `null`.
  *
  * The temp name is unique per call, so concurrent writers cannot clobber each other's temp
- * file (the last rename wins). A failed write removes only the temp file, never the model
- * path, so the previous model survives a failure.
+ * file (the last rename wins). The temp is opened with `wx`, written, chmodded to the target's
+ * preserved mode, fsynced, closed, and only then renamed over the model: a reader sees either
+ * the old or the new complete file, and a failed write removes only its temp, so the previous
+ * model survives a failure. The directory sync and stale-temp reaping after the rename are
+ * best effort and never turn a committed write into a failure.
  */
 async function writeModelFile(marker: string, model: Model): Promise<WorkspaceDiagnostic | null> {
   const modelPath = join(marker, WORKSPACE_MODEL_FILE_NAME);
   const tempPath = join(marker, `${WORKSPACE_MODEL_FILE_NAME}.${randomUUID()}.tmp`);
+  let preservedMode: number | undefined;
   try {
-    await writeFile(tempPath, serializeModel(model), 'utf8');
-    await rename(tempPath, modelPath);
+    // lstat, never stat: a symlink's target must not lend its mode to the replacement.
+    try {
+      const target = await writerFs.lstat(modelPath);
+      if (target.isFile()) preservedMode = target.mode & 0o777;
+    } catch (error) {
+      // An absent target keeps the default mode; other inspection failures are workspace-io.
+      if (!isAbsent(error)) throw error;
+    }
+
+    const handle = await writerFs.open(tempPath, 'wx');
+    try {
+      await handle.write(serializeModel(model));
+      // Chmod before syncing so the synced inode carries the final mode.
+      if (preservedMode !== undefined) await handle.chmod(preservedMode);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await writerFs.rename(tempPath, modelPath);
   } catch (error) {
     try {
-      await rm(tempPath, { force: true });
+      await writerFs.rm(tempPath);
     } catch {
       // Best effort: the write failure is the diagnostic worth reporting.
     }
     return { code: 'workspace-io', message: `cannot write ${modelPath}: ${reason(error)}` };
   }
+
+  // Everything below commits nothing: failure must not be reported after a successful rename.
+  await syncMarkerDirectory(marker);
+  await reapStaleTemps(marker);
   return null;
+}
+
+/**
+ * Fsyncs the marker directory after a successful rename on POSIX, so the new directory entry
+ * has a chance to survive power loss. Windows has no directory-fsync path here. Failures are
+ * swallowed: the rename already committed and the result union has no post-commit error.
+ */
+async function syncMarkerDirectory(marker: string): Promise<void> {
+  if (!writerFs.posix) return;
+  try {
+    const handle = await writerFs.open(marker, 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // Best effort: the file is in place, but its directory entry may not be crash-safe.
+  }
+}
+
+/**
+ * Removes stale `model.json.*.tmp` regular files after a successful write; reads and failed
+ * writes never reap. Age comes from lstat mtime, symlinks and non-regular entries are skipped,
+ * and every failure is swallowed so an orphan never fails an already committed write.
+ */
+async function reapStaleTemps(marker: string): Promise<void> {
+  const prefix = `${WORKSPACE_MODEL_FILE_NAME}.`;
+  const suffix = '.tmp';
+  let entries: string[];
+  try {
+    entries = await writerFs.readdir(marker);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - STALE_TEMP_AFTER_MS;
+  for (const name of entries) {
+    if (
+      !name.startsWith(prefix) ||
+      !name.endsWith(suffix) ||
+      name.length <= prefix.length + suffix.length
+    ) {
+      continue;
+    }
+    const path = join(marker, name);
+    try {
+      const stats = await writerFs.lstat(path);
+      if (!stats.isFile() || stats.mtimeMs >= cutoff) continue;
+      await writerFs.rm(path);
+    } catch {
+      // Best effort: leave the orphan rather than fail the successful write.
+    }
+  }
 }
 
 /** The failure arm both workspace results share. */
