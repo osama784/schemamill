@@ -30,6 +30,17 @@ import type { Model, Table, WorkspaceDiagnostic } from './index.ts';
 import { serializeModel, writerFs, type WriterFileHandle } from './workspace.ts';
 
 /**
+ * D5 pins the seam as private: `WriterFileHandle` stays exported from `./workspace.ts` for the
+ * tests below, but must never reach the package barrel's type surface. The import below fails
+ * while the barrel keeps the type out, so the `@ts-expect-error` is consumed; re-exporting the
+ * type makes it succeed, leaving the directive unused and failing `pnpm typecheck`. The alias is
+ * exported so `noUnusedLocals` cannot silently consume the directive instead.
+ */
+// @ts-expect-error WriterFileHandle must stay off the public index.ts type surface (D5).
+import type { WriterFileHandle as BarrelSeamLeak } from './index.ts';
+export type BarrelMustNotExportWriterFileHandle = BarrelSeamLeak;
+
+/**
  * Tests for the workspace container: the `.schemamill/model.json` layout, resolution's walk
  * and marker-state table, init's refusals and the canonical model bytes it writes, the
  * serializer's byte-level determinism, and the public writer's atomic replacement, repair,

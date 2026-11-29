@@ -335,7 +335,8 @@ async function readWorkspaceModel(root: string, marker: string): Promise<Workspa
 /**
  * The operations the workspace writer performs on an open file handle. The seam's defaults
  * delegate to real `node:fs/promises` handles; tests wrap them to observe call order or inject
- * faults. Neither this interface nor `writerFs` is re-exported from the package entry point.
+ * faults. `writerFs` is not re-exported as a value, and this interface is not part of the
+ * package's public type surface — it is a test-only type inside this module.
  */
 export interface WriterFileHandle {
   write(data: string): Promise<void>;
