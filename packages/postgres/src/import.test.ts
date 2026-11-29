@@ -7176,6 +7176,51 @@ test('flags a virtual generated column backing an index, unique or primary key',
   assert.deepEqual(table.indexes, []);
 });
 
+test('flags a generated expression that references another generated column', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer GENERATED ALWAYS AS (1) STORED, b integer GENERATED ALWAYS AS (a + 1) STORED);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'generated column b on public.t references another generated column',
+    },
+  ]);
+  // The flag records the loss; both columns still import with their opaque expressions.
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      { expression: '1', stored: true },
+      { expression: 'a + 1', stored: true },
+    ],
+  );
+});
+
+test('does not flag generated expressions naming a non-generated sibling or a string', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    a integer,`,
+      `    b integer GENERATED ALWAYS AS (a + 1) STORED,`,
+      `    c integer GENERATED ALWAYS AS (length('a') + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      undefined,
+      { expression: 'a + 1', stored: true },
+      { expression: "length('a') + 1", stored: true },
+    ],
+  );
+});
+
 test('keeps a primary key on a STORED generated column without a flag', async () => {
   const { table, diagnostics } = await importedTable(
     `CREATE TABLE public.t (a integer GENERATED ALWAYS AS (1) STORED PRIMARY KEY);`,
@@ -7277,6 +7322,46 @@ test('flags a quoted DEFAULT storage-parameter value and drops every parameter',
       object: 'public.t',
       message:
         "quoted 'default' storage parameter toast.autovacuum_enabled on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags an E'default' storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = E'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags a U&'default' storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = U&'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
     },
   ]);
   assert.equal('storageParameters' in table, false);

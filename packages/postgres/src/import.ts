@@ -235,6 +235,7 @@ import type {
   WithClause,
 } from 'libpg-query';
 
+import { expressionNamesColumn } from './generated-rewrite.ts';
 import {
   synthesizedCheckConstraintName,
   synthesizedExclusionConstraintName,
@@ -275,8 +276,8 @@ interface TableDraft {
   persistence?: TablePersistence;
   /** Storage options from `WITH` and `ALTER … SET (…)`; absent means none. */
   storageParameters?: Readonly<Record<string, string>>;
-  /** Source positions of virtual generated columns, for the post-pass that drops illegal keys. */
-  readonly virtualGeneratedPositions: Map<string, SourcePosition>;
+  /** Source positions of generated columns, for the post-passes that flag illegal shapes. */
+  readonly generatedPositions: Map<string, SourcePosition>;
   /** The table's comment; a repeated `CREATE TABLE` replaces it wholesale. */
   comment?: string;
   /** The role-level owner from `ALTER … OWNER TO`, when the dump states one. */
@@ -393,6 +394,7 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
     diagnostics,
   );
   reconcileVirtualGeneratedKeys(tables, diagnostics);
+  reconcileGeneratedColumnChains(tables, diagnostics);
 
   diagnostics.sort((left, right) => left.offset - right.offset);
 
@@ -525,7 +527,7 @@ function reconcileVirtualGeneratedKeys(
     }
 
     for (const name of usedNames) {
-      const position = draft.virtualGeneratedPositions.get(name) ?? {
+      const position = draft.generatedPositions.get(name) ?? {
         offset: 0,
         line: 1,
         column: 1,
@@ -537,6 +539,47 @@ function reconcileVirtualGeneratedKeys(
           code: 'unsupported-attribute',
           object: identity,
           message: `virtual generated column ${name} on ${identity} cannot back an index, unique or primary key`,
+          position,
+        },
+      });
+    }
+  }
+}
+
+/**
+ * PostgreSQL rejects a generation expression that reads another generated column. Expressions
+ * are opaque text here, so this post-pass conservatively scans each one for a sibling generated
+ * column's name as a whole word, with the tokenizer shared by the rewrite facts: strings,
+ * quoted identifiers, and comments cannot manufacture a false positive. The flag names the
+ * dependent column and records the loss; both columns stay in the model with their expressions.
+ */
+function reconcileGeneratedColumnChains(
+  tables: Map<string, TableDraft>,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  for (const draft of tables.values()) {
+    const identity = tableIdentityName(draft);
+    const generated = draft.columns.filter((column) => column.generated !== undefined);
+    if (generated.length < 2) continue;
+    const names = generated.map((column) => column.name);
+
+    for (const column of generated) {
+      const descriptor = column.generated;
+      if (descriptor === undefined) continue;
+      const siblings = names.filter((name) => name !== column.name);
+      if (!siblings.some((name) => expressionNamesColumn(descriptor.expression, name))) continue;
+      const position = draft.generatedPositions.get(column.name) ?? {
+        offset: 0,
+        line: 1,
+        column: 1,
+      };
+      diagnostics.push({
+        offset: position.offset,
+        diagnostic: {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: identity,
+          message: `generated column ${column.name} on ${identity} references another generated column`,
           position,
         },
       });
@@ -972,7 +1015,7 @@ function translateCreateTable(
   draft.exclusionBackingNames.clear();
   draft.persistence = undefined;
   draft.storageParameters = undefined;
-  draft.virtualGeneratedPositions.clear();
+  draft.generatedPositions.clear();
   delete draft.comment;
   // The draft sees the columns as they are collected, so a table-level not-null constraint —
   // which always follows the column definitions — can attach to its column.
@@ -1294,7 +1337,7 @@ function translateColumn(
         translated.column = withoutDefault;
       } else {
         translated.column = { ...translated.column, generated };
-        if (!generated.stored) table.virtualGeneratedPositions.set(name, statement.start);
+        table.generatedPositions.set(name, statement.start);
       }
     }
   }
@@ -1890,17 +1933,94 @@ export function relOptionSpelling(sql: string, option: DefElem): RelOptionSpelli
   const equals = findRelOptionEquals(sql, cursor);
   if (equals === null) return 'unlocatable';
   const valueAt = skipTrivia(sql, equals + 1);
-  if (sql[valueAt] === "'") {
-    return sql.slice(valueAt, quotedSpanEnd(sql, valueAt)).toLowerCase() === "'default'"
-      ? 'quoted-default'
-      : 'value';
-  }
+  const quoted = quotedDefaultAt(sql, valueAt);
+  if (quoted !== undefined) return quoted ? 'quoted-default' : 'value';
   const word = readBareIdentifier(sql, valueAt);
   if (word !== undefined && word.value.toLowerCase() === 'default') {
     const after = skipTrivia(sql, word.end);
     if (after >= sql.length || sql[after] === ',' || sql[after] === ')') return 'reset';
   }
   return 'value';
+}
+
+/**
+ * Whether a single-quoted string literal starts at `start` and decodes to `default`, or
+ * `undefined` when no such literal starts there. PostgreSQL's `E'…'`, `U&'…'` and plain `'…'`
+ * spellings all collapse to the same `String` AST node, so the written literal — prefix and
+ * backslash escapes included — is the only place the quoted spelling can be recovered. The
+ * decoder is deliberately narrow: any escape it cannot turn into a character stays literal, and
+ * a literal that decodes to anything other than `default` remains a value, never a flag.
+ */
+function quotedDefaultAt(sql: string, start: number): boolean | undefined {
+  let quoteAt = start;
+  let escapes: 'plain' | 'e' | 'unicode' = 'plain';
+  const prefix = sql[start]?.toUpperCase();
+  if (prefix === 'E' && sql[start + 1] === "'") {
+    quoteAt = start + 1;
+    escapes = 'e';
+  } else if (prefix === 'U' && sql[start + 1] === '&' && sql[start + 2] === "'") {
+    quoteAt = start + 2;
+    escapes = 'unicode';
+  }
+  if (sql[quoteAt] !== "'") return undefined;
+  const end = quotedSpanEnd(sql, quoteAt);
+  const inner = sql.slice(quoteAt + 1, end - 1);
+  if (escapes === 'plain') return inner.replace(/''/g, "'").toLowerCase() === 'default';
+
+  let decoded = '';
+  for (let index = 0; index < inner.length;) {
+    if (inner[index] === "'" && inner[index + 1] === "'") {
+      decoded += "'";
+      index += 2;
+      continue;
+    }
+    if (inner[index] !== '\\') {
+      decoded += inner[index];
+      index += 1;
+      continue;
+    }
+    index += 1;
+    const rest = inner.slice(index);
+    const hex = escapes === 'unicode' ? /^(?:\+[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4})/.exec(rest) : null;
+    if (hex !== null) {
+      decoded += String.fromCodePoint(Number.parseInt(hex[0].replace('+', ''), 16));
+      index += hex[0].length;
+      continue;
+    }
+    if (escapes === 'e') {
+      const hexByte = /^x([0-9A-Fa-f]{1,2})/.exec(rest);
+      if (hexByte !== null) {
+        decoded += String.fromCodePoint(Number.parseInt(hexByte[1]!, 16));
+        index += hexByte[0].length;
+        continue;
+      }
+      const octal = /^[0-7]{1,3}/.exec(rest);
+      if (octal !== null) {
+        decoded += String.fromCodePoint(Number.parseInt(octal[0], 8));
+        index += octal[0].length;
+        continue;
+      }
+      const unicode = /^(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))/.exec(rest);
+      if (unicode !== null) {
+        decoded += String.fromCodePoint(Number.parseInt(unicode[1] ?? unicode[2]!, 16));
+        index += unicode[0].length;
+        continue;
+      }
+      const control: Readonly<Record<string, string>> = {
+        b: '\b',
+        f: '\f',
+        n: '\n',
+        r: '\r',
+        t: '\t',
+      };
+      decoded += control[rest[0] ?? ''] ?? rest[0] ?? '';
+      index += 1;
+      continue;
+    }
+    decoded += rest[0] ?? '';
+    index += 1;
+  }
+  return decoded.toLowerCase() === 'default';
 }
 
 /** The first `=` after an option name, before the option list's `,` or `)`, outside lexical spans. */
@@ -5817,7 +5937,7 @@ function getOrCreateTable(
     exclusionBackingNames: new Set<string>(),
     policies: [],
     privileges: [],
-    virtualGeneratedPositions: new Map<string, SourcePosition>(),
+    generatedPositions: new Map<string, SourcePosition>(),
   };
   tables.set(key, draft);
   return draft;
