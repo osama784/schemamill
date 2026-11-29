@@ -13,7 +13,7 @@ import {
   relOptionValueText,
   storeComment,
 } from './import.ts';
-import { ddlImporter, importDump } from './index.ts';
+import { ddlImporter, importDump, renderSql } from './index.ts';
 import { parseDump, type ParsedStatement } from './parse.ts';
 
 /** Kind, code, and object of a diagnostic, with `object` omitted for errors. */
@@ -7199,6 +7199,43 @@ test('flags a generated expression that references another generated column', as
   );
 });
 
+test('does not flag an unquoted token matching a case-sensitive quoted generated sibling', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    "A" integer GENERATED ALWAYS AS (1) STORED,`,
+      `    a integer,`,
+      `    b integer GENERATED ALWAYS AS (a + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  // `b` reads the non-generated lowercase `a`; the quoted generated `"A"` is a different column.
+  assert.deepEqual(diagnostics, []);
+  assert.equal(table.columns[2]?.generated?.expression, 'a + 1');
+});
+
+test('flags an expression naming an exactly-cased quoted generated sibling', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    "A" integer GENERATED ALWAYS AS (1) STORED,`,
+      `    "B" integer GENERATED ALWAYS AS ("A" + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'generated column B on public.t references another generated column',
+    },
+  ]);
+  assert.equal(table.columns[1]?.generated?.expression, '"A" + 1');
+});
+
 test('does not flag generated expressions naming a non-generated sibling or a string', async () => {
   const { table, diagnostics } = await importedTable(
     [
@@ -7365,6 +7402,30 @@ test("flags a U&'default' storage-parameter value and drops every parameter", as
     },
   ]);
   assert.equal('storageParameters' in table, false);
+});
+
+test("flags a U&'…' UESCAPE-quoted default storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = U&'!0064efault' UESCAPE '!');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+  const emptyModel: Model = { tables: [], sequences: [], views: [], extensions: [] };
+  const model: Model = { ...emptyModel, tables: [table] };
+  const sql = renderSql(plan(emptyModel, model));
+  assert.equal(sql.includes("fillfactor = 'default'"), false, `no quoted default in ${sql}`);
 });
 
 test('a raw-SQL scan distinguishes unquoted DEFAULT, quoted default and unlocatable options', async () => {

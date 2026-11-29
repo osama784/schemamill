@@ -402,7 +402,7 @@ test('foreign keys are filtered by the referenced column and self-FKs count', ()
   );
 });
 
-test('a generated chain names the rewritten column but strings, comments and quoted identifiers do not', () => {
+test('a generated chain names the rewritten column but strings, comments and longer names do not', () => {
   const make = (expression: string): { baseline: Model; target: Model } => ({
     baseline: model([
       table('t', [
@@ -426,7 +426,7 @@ test('a generated chain names the rewritten column but strings, comments and quo
     )[0]?.dependents,
     ['generated column "b"'],
   );
-  for (const opaque of ["'a'", '/* a */ 1', '-- a\n1', '"a"', 'alpha']) {
+  for (const opaque of ["'a'", '/* a */ 1', '-- a\n1', 'alpha']) {
     const control = make(opaque);
     assert.deepEqual(
       collectGeneratedRewriteFacts(
@@ -438,6 +438,17 @@ test('a generated chain names the rewritten column but strings, comments and quo
       `expression ${JSON.stringify(opaque)} must not block`,
     );
   }
+  // A quoted identifier preserves case: `"a"` names the lowercase sibling exactly, so it is
+  // a real reference, not a manufactured one. Bare tokens fold to lowercase and match too.
+  const quoted = make('"a"');
+  assert.deepEqual(
+    collectGeneratedRewriteFacts(
+      quoted.baseline,
+      quoted.target,
+      plan(quoted.baseline, quoted.target),
+    )[0]?.dependents,
+    ['generated column "b"'],
+  );
 });
 
 test('same-plan drops and replacements do not block the rewrite', () => {

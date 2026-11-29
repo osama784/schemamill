@@ -386,14 +386,16 @@ function quote(id: string, name: string): string {
 }
 
 /**
- * Whether an opaque expression names `column` as a whole, unquoted word. Strings, quoted
- * identifiers, line comments, block comments (nested, as PostgreSQL permits) and dollar-quoted
- * strings are skipped; identifier tokens are matched case-insensitively because unquoted SQL
- * identifiers fold to lower case. This is deliberately conservative and never parses the
- * expression: an alias or a schema-qualified spelling still names the column's bare token.
+ * Whether an opaque expression names `column` as a whole word. Strings, line comments, block
+ * comments (nested, as PostgreSQL permits) and dollar-quoted strings are skipped. Bare tokens
+ * fold to lower case and can only name a lowercase-folded sibling; a quoted `"A"`-style token
+ * keeps its exact case and matches only an exactly-cased sibling (doubled `""` quotes decode to
+ * one `"`). This is deliberately conservative and never parses the expression: an alias or a
+ * schema-qualified spelling still names the column's bare token.
  */
 export function expressionNamesColumn(expression: string, column: string): boolean {
   const target = column.toLowerCase();
+  const foldedTarget = column === target;
   const length = expression.length;
   let index = 0;
   while (index < length) {
@@ -425,18 +427,23 @@ export function expressionNamesColumn(expression: string, column: string): boole
     }
     if (char === "'" || char === '"') {
       const terminator = char;
+      let decoded = '';
       index += 1;
       while (index < length) {
         if (expression[index] === terminator) {
           if (expression[index + 1] === terminator) {
+            if (terminator === '"') decoded += '"';
             index += 2;
             continue;
           }
           index += 1;
           break;
         }
+        if (terminator === '"') decoded += expression[index];
         index += 1;
       }
+      // A quoted identifier preserves case; a single-quoted string is never a name.
+      if (terminator === '"' && decoded === column) return true;
       continue;
     }
     if (char === '$') {
@@ -451,7 +458,9 @@ export function expressionNamesColumn(expression: string, column: string): boole
       const start = index;
       index += 1;
       while (index < length && /[A-Za-z0-9_$\u0080-\uffff]/.test(expression[index]!)) index += 1;
-      if (expression.slice(start, index).toLowerCase() === target) return true;
+      // An unquoted token folds to lower case, so it can only name a sibling whose stored
+      // name is itself lowercase; `A` never reads a case-sensitive `"A"`.
+      if (foldedTarget && expression.slice(start, index).toLowerCase() === target) return true;
       continue;
     }
     index += 1;

@@ -1933,8 +1933,15 @@ export function relOptionSpelling(sql: string, option: DefElem): RelOptionSpelli
   const equals = findRelOptionEquals(sql, cursor);
   if (equals === null) return 'unlocatable';
   const valueAt = skipTrivia(sql, equals + 1);
-  const quoted = quotedDefaultAt(sql, valueAt);
-  if (quoted !== undefined) return quoted ? 'quoted-default' : 'value';
+  if (quotedLiteralAt(sql, valueAt) !== undefined) {
+    // The parser has already decoded plain, `E'…'` and `U&'…' UESCAPE '…'` spellings into the
+    // same String node. Classify from that decoded value: a spelling decoder cannot see a
+    // custom UESCAPE character and would silently turn a RESET into a stored literal.
+    const arg = option.arg;
+    return arg !== undefined && 'String' in arg && arg.String.sval?.toLowerCase() === 'default'
+      ? 'quoted-default'
+      : 'value';
+  }
   const word = readBareIdentifier(sql, valueAt);
   if (word !== undefined && word.value.toLowerCase() === 'default') {
     const after = skipTrivia(sql, word.end);
@@ -1944,83 +1951,21 @@ export function relOptionSpelling(sql: string, option: DefElem): RelOptionSpelli
 }
 
 /**
- * Whether a single-quoted string literal starts at `start` and decodes to `default`, or
- * `undefined` when no such literal starts there. PostgreSQL's `E'…'`, `U&'…'` and plain `'…'`
- * spellings all collapse to the same `String` AST node, so the written literal — prefix and
- * backslash escapes included — is the only place the quoted spelling can be recovered. The
- * decoder is deliberately narrow: any escape it cannot turn into a character stays literal, and
- * a literal that decodes to anything other than `default` remains a value, never a flag.
+ * The opening quote of a plain, `E` or `U&` single-quoted literal starting at `start`, or
+ * `undefined` when the value span begins with something else (a bare keyword, a number, an
+ * identifier). This span check is what separates a bare `DEFAULT` RESET from a quoted literal:
+ * the parser decodes both to the same `String` node. A custom `UESCAPE` character needs no
+ * decoder here — the parser has already decoded the literal by the time `relOptionSpelling` runs.
  */
-function quotedDefaultAt(sql: string, start: number): boolean | undefined {
+function quotedLiteralAt(sql: string, start: number): number | undefined {
   let quoteAt = start;
-  let escapes: 'plain' | 'e' | 'unicode' = 'plain';
   const prefix = sql[start]?.toUpperCase();
   if (prefix === 'E' && sql[start + 1] === "'") {
     quoteAt = start + 1;
-    escapes = 'e';
   } else if (prefix === 'U' && sql[start + 1] === '&' && sql[start + 2] === "'") {
     quoteAt = start + 2;
-    escapes = 'unicode';
   }
-  if (sql[quoteAt] !== "'") return undefined;
-  const end = quotedSpanEnd(sql, quoteAt);
-  const inner = sql.slice(quoteAt + 1, end - 1);
-  if (escapes === 'plain') return inner.replace(/''/g, "'").toLowerCase() === 'default';
-
-  let decoded = '';
-  for (let index = 0; index < inner.length;) {
-    if (inner[index] === "'" && inner[index + 1] === "'") {
-      decoded += "'";
-      index += 2;
-      continue;
-    }
-    if (inner[index] !== '\\') {
-      decoded += inner[index];
-      index += 1;
-      continue;
-    }
-    index += 1;
-    const rest = inner.slice(index);
-    const hex = escapes === 'unicode' ? /^(?:\+[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4})/.exec(rest) : null;
-    if (hex !== null) {
-      decoded += String.fromCodePoint(Number.parseInt(hex[0].replace('+', ''), 16));
-      index += hex[0].length;
-      continue;
-    }
-    if (escapes === 'e') {
-      const hexByte = /^x([0-9A-Fa-f]{1,2})/.exec(rest);
-      if (hexByte !== null) {
-        decoded += String.fromCodePoint(Number.parseInt(hexByte[1]!, 16));
-        index += hexByte[0].length;
-        continue;
-      }
-      const octal = /^[0-7]{1,3}/.exec(rest);
-      if (octal !== null) {
-        decoded += String.fromCodePoint(Number.parseInt(octal[0], 8));
-        index += octal[0].length;
-        continue;
-      }
-      const unicode = /^(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))/.exec(rest);
-      if (unicode !== null) {
-        decoded += String.fromCodePoint(Number.parseInt(unicode[1] ?? unicode[2]!, 16));
-        index += unicode[0].length;
-        continue;
-      }
-      const control: Readonly<Record<string, string>> = {
-        b: '\b',
-        f: '\f',
-        n: '\n',
-        r: '\r',
-        t: '\t',
-      };
-      decoded += control[rest[0] ?? ''] ?? rest[0] ?? '';
-      index += 1;
-      continue;
-    }
-    decoded += rest[0] ?? '';
-    index += 1;
-  }
-  return decoded.toLowerCase() === 'default';
+  return sql[quoteAt] === "'" ? quoteAt : undefined;
 }
 
 /** The first `=` after an option name, before the option list's `,` or `)`, outside lexical spans. */
