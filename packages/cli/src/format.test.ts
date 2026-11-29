@@ -820,6 +820,143 @@ test('added and removed tables list their constraints and indexes', () => {
   );
 });
 
+test('a generated column and table storage parameters print in model payloads', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'table-added',
+      table: {
+        schema: 'public',
+        name: 'events',
+        columns: [
+          { name: 'id', type: 'integer', notNull: true },
+          {
+            name: 'derived',
+            type: 'integer',
+            notNull: false,
+            generated: { expression: 'abs(id)', stored: true },
+          },
+        ],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [],
+        storageParameters: { fillfactor: '80', autovacuum_enabled: 'false' },
+      },
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '+ table public.events',
+      '    id integer NOT NULL',
+      '    derived integer generated AS (abs(id)) STORED',
+      '    storage parameters [autovacuum_enabled = false, fillfactor = 80]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a generated field change prints both descriptor sides as compact prose', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'table-changed',
+      table: { schema: 'public', name: 'events' },
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'derived',
+          fields: [
+            {
+              field: 'generated',
+              before: undefined,
+              after: { expression: 'abs(id)', stored: true },
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ table public.events',
+      '    ~ column derived: generated (none) → AS (abs(id)) STORED',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a storage-parameter change prints sorted maps on both sides', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'table-changed',
+      table: { schema: 'public', name: 'events' },
+      changes: [
+        {
+          kind: 'storage-parameters-changed',
+          before: { fillfactor: '70', parallel_workers: '2' },
+          after: { fillfactor: '80' },
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ table public.events',
+      '    storage parameters [fillfactor = 70, parallel_workers = 2] → [fillfactor = 80]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('an alter-storage-parameters step prints its sorted set and reset keys', () => {
+  const steps: readonly Step[] = [
+    {
+      kind: 'alter-storage-parameters',
+      table: { schema: 'public', name: 'events' },
+      set: { fillfactor: '80', autovacuum_enabled: 'false' },
+      reset: ['parallel_workers'],
+    },
+  ];
+  const plan = {
+    steps,
+    groups: [{ start: 0, end: 1, transactional: true }],
+    hazards: [],
+  } as Plan;
+  assert.equal(
+    formatPlan(plan),
+    [
+      '1 step in one transaction:',
+      ' 1. alter-storage-parameters  public.events: storage parameters set [autovacuum_enabled = false, fillfactor = 80] reset [parallel_workers]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a generated-column-rewrite hazard names the column and the stored-row loss', () => {
+  assert.equal(
+    formatHazards([
+      {
+        kind: 'generated-column-rewrite',
+        step: 0,
+        entity: {
+          kind: 'generated-column',
+          table: { schema: 'public', name: 'events' },
+          column: 'derived',
+        },
+      },
+    ]),
+    [
+      'Hazards:',
+      '  step 1 generated-column-rewrite public.events.derived: generated column public.events.derived is dropped and re-added — the rewrite loses its stored rows.',
+      '',
+    ].join('\n'),
+  );
+});
+
 test('an increment-zero hazard states the rejection at apply', () => {
   assert.equal(
     formatHazards([

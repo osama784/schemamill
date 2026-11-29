@@ -39,7 +39,11 @@
         {
           "name": "display_name",
           "type": "text",
-          "notNull": false
+          "notNull": false,
+          "generated": {
+            "expression": "lower(email)",
+            "stored": true
+          }
         },
         {
           "name": "org_id",
@@ -104,6 +108,10 @@
         }
       ],
       "persistence": "unlogged",
+      "storageParameters": {
+        "fillfactor": "80",
+        "autovacuum_enabled": "false"
+      },
       "comment": "table comment"
     },
     {

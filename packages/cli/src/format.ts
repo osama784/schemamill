@@ -71,7 +71,8 @@ import { assertNever, serializeIndexElement } from '@schemamill/core';
  * lists its policies after its indexes and its row-level-security state after them, each policy
  * spelling out command, permissive flag, roles (`PUBLIC` for the empty list), and both opaque
  * expressions with `(none)` for a missing one; a policy change keeps its name and shows the whole
- * before/after payload, and a row-level-security change shows both bits. A plan
+ * before/after payload, and a row-level-security change shows both bits. A table's storage
+ * parameters, when present, print as one sorted `key = value` line. A plan
  * renders as a numbered header
  * and one line per step: a plan that is a single transactional group covering every step
  * reads `N steps in one transaction:` (singular `1 step in one transaction:`); a plan whose
@@ -83,8 +84,8 @@ import { assertNever, serializeIndexElement } from '@schemamill/core';
  * constraint's attributes. A hazards
  * block renders as a `Hazards:` header and one two-space-indented
  * `step <n> <kind> <entity>: <clause>` line per hazard, numbered by the step it belongs to, in
- * the payload's order; the entity names the sequence (`schema.name`), the identity column
- * (`schema.table.column`), or the table (`schema.table`) the hazard belongs to, and each
+ * the payload's order; the entity names the sequence (`schema.name`), the identity or generated
+ * column (`schema.table.column`), or the table (`schema.table`) the hazard belongs to, and each
  * clause states the failure PostgreSQL would hit at apply, the failure it may hit, or the
  * certain cost it pays. SQL is not rendered here: the `plan` command prints the plan, then the
  * hazards block when the analysis finds any, then `renderSql`'s output, blank-line separated.
@@ -344,6 +345,9 @@ function formatTable(sign: string, table: Table): string {
   if (table.rowLevelSecurity !== undefined) {
     const { enabled, forced } = table.rowLevelSecurity;
     lines.push(`    row-level security enabled ${enabled}, forced ${forced}`);
+  }
+  if (table.storageParameters !== undefined) {
+    lines.push(`    storage parameters ${formatStorageParameters(table.storageParameters)}`);
   }
   if (table.owner !== undefined) lines.push(`    owner ${formatPresent(table.owner)}`);
   for (const grant of table.privileges ?? []) lines.push(`    grant ${formatGrant(grant)}`);
@@ -665,10 +669,11 @@ function formatIdentity(identity: TableIdentity): string {
 
 /**
  * A column as `<name> <type>` plus, when present, `collation <c>`, `storage <word>`, and
- * `compression <word>`, then ` NOT NULL`, ` DEFAULT <default>`, and, when it carries one,
- * a compact `identity: GENERATED …` clause naming the generation mode. The identity
- * descriptor's sequence name and options are not spelled out here; a changed column's
- * identity options get their own `identity:` sub-lines.
+ * `compression <word>`, then ` NOT NULL`, ` DEFAULT <default>`, a compact
+ * `generated AS (<expression>) STORED|VIRTUAL` clause for a generated column, and, when it
+ * carries one, a compact `identity: GENERATED …` clause naming the generation mode. The
+ * identity descriptor's sequence name and options are not spelled out here; a changed
+ * column's identity options get their own `identity:` sub-lines.
  */
 function formatColumn(column: Column): string {
   const nameAndType = [column.name, formatPresent(column.type)]
@@ -681,6 +686,9 @@ function formatColumn(column: Column): string {
   if (column.notNull) clauses.push('NOT NULL');
   if (column.default !== undefined) {
     clauses.push(`DEFAULT ${formatPresent(column.default)}`);
+  }
+  if (column.generated !== undefined) {
+    clauses.push(`generated ${formatGenerated(column.generated)}`);
   }
   if (column.identity !== undefined) {
     clauses.push(`identity: GENERATED ${formatGeneration(column.identity.generated)}`);

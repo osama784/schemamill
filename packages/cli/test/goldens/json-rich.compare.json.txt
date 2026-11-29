@@ -48,6 +48,15 @@
               "name": "widget_id",
               "type": "integer",
               "notNull": false
+            },
+            {
+              "name": "derived",
+              "type": "integer",
+              "notNull": false,
+              "generated": {
+                "expression": "id + 1",
+                "stored": true
+              }
             }
           ],
           "primaryKey": {
@@ -59,7 +68,10 @@
           "uniqueConstraints": [],
           "checkConstraints": [],
           "indexes": [],
-          "policies": []
+          "policies": [],
+          "storageParameters": {
+            "fillfactor": "80"
+          }
         }
       },
       {
@@ -114,6 +126,15 @@
               "columns": [
                 "score"
               ]
+            }
+          },
+          {
+            "kind": "storage-parameters-changed",
+            "before": {
+              "fillfactor": "70"
+            },
+            "after": {
+              "fillfactor": "80"
             }
           }
         ]

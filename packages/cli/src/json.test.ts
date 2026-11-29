@@ -67,6 +67,7 @@ const COLUMN: Column = {
   type: 'integer',
   notNull: true,
   notNullComment: 'not-null note',
+  generated: { expression: 'abs(id)', stored: true },
 };
 const PRIMARY_KEY: PrimaryKey = { columns: ['id'] };
 const FOREIGN_KEY: ForeignKey = {
@@ -145,8 +146,7 @@ const TABLE: Table = {
   policies: [POLICY],
   rowLevelSecurity: { enabled: true, forced: false },
   persistence: 'unlogged',
-  // Declared only to satisfy the exhaustive key fixture; JSON display lands with the CLI slice.
-  storageParameters: undefined,
+  storageParameters: { fillfactor: '80', autovacuum_enabled: 'false' },
   owner: 'postgres',
   privileges: [GRANT],
   comment: 'a widget',
@@ -623,6 +623,42 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   comment: ['kind', 'target', 'text?'],
 };
 
+/**
+ * `mapColumn` has no exhaustive guard, so every `Column` field is named by this fixture. Adding a
+ * field to `Column` fails the `Record<keyof Column, true>` assignment until this test decides how
+ * the JSON projection displays it.
+ */
+const COLUMN_FIELD_FIXTURE: Record<keyof Column, true> = {
+  name: true,
+  type: true,
+  notNull: true,
+  notNullName: true,
+  notNullComment: true,
+  default: true,
+  generated: true,
+  identity: true,
+  collation: true,
+  storage: true,
+  compression: true,
+  statisticsTarget: true,
+  comment: true,
+};
+const COLUMN_ALL_FIELDS: Column = {
+  name: 'id',
+  type: 'integer',
+  notNull: true,
+  notNullName: 'widgets_id_nn',
+  notNullComment: 'not-null note',
+  default: '1',
+  generated: { expression: 'abs(id)', stored: true },
+  identity: IDENTITY,
+  collation: '"C"',
+  storage: 'extended',
+  compression: 'lz4',
+  statisticsTarget: 0,
+  comment: 'a column',
+};
+
 /** `mapTable` has no exhaustive guard, so every `Table` field is named by this fixture. */
 const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
   schema: true,
@@ -798,6 +834,7 @@ const ALLOWED_KEYS = new Set<string>([
   'exclusionConstraints',
   'indexes',
   'persistence',
+  'storageParameters',
   'comment',
   'type',
   'notNull',
@@ -810,6 +847,7 @@ const ALLOWED_KEYS = new Set<string>([
   'compression',
   'statisticsTarget',
   'generated',
+  'stored',
   'sequenceName',
   'increment',
   'minValue',
@@ -866,9 +904,11 @@ const ALLOWED_KEYS = new Set<string>([
   'attributes',
   'set',
   'reset',
-  // Storage-parameter keys are opaque names; these two are the fixtures' sample keys.
+  // Storage-parameter keys are opaque names; these are the fixtures' sample keys.
   'alpha',
   'beta',
+  'fillfactor',
+  'autovacuum_enabled',
   'before',
   'after',
   'converted',
@@ -1052,6 +1092,7 @@ test('policies and row-level security map with exact recursive keys on a table p
     'policies',
     'rowLevelSecurity',
     'persistence',
+    'storageParameters',
     'owner',
     'privileges',
     'comment',
@@ -1110,6 +1151,69 @@ test('a plan refusal maps under result.policyRefusal with exact keys', () => {
     [],
     'the refusal payload must not leak internal field names',
   );
+});
+
+/**
+ * A generated-column descriptor and a table's storage parameters are additive model members: the
+ * descriptor keeps its two opaque fields and the parameter map keeps its textual values under
+ * their own keys, with the same omission rule as every other optional model field.
+ */
+test('a generated column and storage parameters map with exact recursive keys on a model payload', () => {
+  assert.deepEqual(Object.keys(COLUMN_FIELD_FIXTURE).sort(), Object.keys(COLUMN_ALL_FIELDS).sort());
+  const document = buildJsonDocument(
+    compareInput([{ kind: 'table-added', table: { ...TABLE, columns: [COLUMN_ALL_FIELDS] } }]),
+  ) as Extract<JsonDocument, { command: 'compare' }>;
+  const [change] = document.result.changes;
+  assert.notEqual(change, undefined);
+  const table = fieldOf(change!, 'table') as object;
+  assertExactKeys(
+    table,
+    [
+      'schema',
+      'name',
+      'columns',
+      'primaryKey',
+      'foreignKeys',
+      'uniqueConstraints',
+      'checkConstraints',
+      'exclusionConstraints',
+      'indexes',
+      'policies',
+      'rowLevelSecurity',
+      'persistence',
+      'storageParameters',
+      'owner',
+      'privileges',
+      'comment',
+    ],
+    'table payload with storage parameters',
+  );
+  assert.deepEqual(fieldOf(table, 'storageParameters'), {
+    fillfactor: '80',
+    autovacuum_enabled: 'false',
+  });
+  const column = (fieldOf(table, 'columns') as object[])[0]!;
+  assertExactKeys(
+    column,
+    [
+      'name',
+      'type',
+      'notNull',
+      'notNullName',
+      'notNullComment',
+      'default',
+      'generated',
+      'identity',
+      'collation',
+      'storage',
+      'compression',
+      'statisticsTarget',
+      'comment',
+    ],
+    'generated column payload',
+  );
+  assert.deepEqual(fieldOf(column, 'generated'), { expression: 'abs(id)', stored: true });
+  assert.deepEqual(assertNoInternalKeys(document), []);
 });
 
 /**

@@ -191,6 +191,14 @@ function renderColumn(out: MarkdownBuilder, column: Column): void {
   if (column.notNullName !== undefined) {
     out.bullet(`Not-null constraint name: ${fmt(column.notNullName)}`, 1);
   }
+  if (column.generated !== undefined) {
+    out.bullet(
+      `Generated: AS (${codeSpan(column.generated.expression)}) ${
+        column.generated.stored ? 'STORED' : 'VIRTUAL'
+      }`,
+      1,
+    );
+  }
   if (column.identity !== undefined) out.bullet(`Identity: ${renderIdentity(column.identity)}`, 1);
 }
 
@@ -266,6 +274,13 @@ function renderTable(out: MarkdownBuilder, table: Table): void {
   out.heading(3, `Table ${qualified(table.schema, table.name)}`);
   if (table.comment !== undefined) out.bullet(`Comment: ${fmt(table.comment)}`);
   if (table.persistence !== undefined) out.bullet(`Persistence: ${fmt(table.persistence)}`);
+  if (table.storageParameters !== undefined && Object.keys(table.storageParameters).length > 0) {
+    const parameters = Object.keys(table.storageParameters)
+      .sort()
+      .map((key) => `${codeSpan(key)} = ${codeSpan(table.storageParameters![key]!)}`)
+      .join(', ');
+    out.bullet(`Storage parameters: ${parameters}`);
+  }
   if (table.owner !== undefined) out.bullet(`Owner: ${fmt(table.owner)}`);
   if (table.privileges !== undefined && table.privileges.length > 0) {
     out.heading(4, 'Privileges');

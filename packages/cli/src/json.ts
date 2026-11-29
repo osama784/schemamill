@@ -318,6 +318,7 @@ function mapColumn(column: Column): object {
     ...(column.notNullName === undefined ? {} : { notNullName: column.notNullName }),
     ...(column.notNullComment === undefined ? {} : { notNullComment: column.notNullComment }),
     ...(column.default === undefined ? {} : { default: column.default }),
+    ...(column.generated === undefined ? {} : { generated: mapGeneratedColumn(column.generated) }),
     ...(column.identity === undefined ? {} : { identity: mapIdentity(column.identity) }),
     ...(column.collation === undefined ? {} : { collation: column.collation }),
     ...(column.storage === undefined ? {} : { storage: column.storage }),
@@ -479,6 +480,9 @@ function mapTable(table: Table): object {
       ? {}
       : { rowLevelSecurity: mapRowLevelSecurity(table.rowLevelSecurity) }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
+    ...(table.storageParameters === undefined
+      ? {}
+      : { storageParameters: { ...table.storageParameters } }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: table.privileges.map(mapGrant) }),
     ...(table.comment === undefined ? {} : { comment: table.comment }),

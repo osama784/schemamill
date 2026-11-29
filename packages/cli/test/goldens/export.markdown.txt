@@ -12,6 +12,7 @@
 
 - Comment: `table comment`
 - Persistence: `unlogged`
+- Storage parameters: `autovacuum_enabled` = `false`, `fillfactor` = `80`
 
 #### Columns
 
@@ -20,6 +21,7 @@
   - Identity: generation `always`, sequence `app.users_id_seq`, increment `1`, min `1`, max `9223372036854775807`, start `1`, cache `1`, cycle no
 - Column `email`: type `text`, not null, default `'unknown'`, collation `"C"`, storage `extended`, compression `lz4`, statistics target 0, comment `unique address`, not-null comment (none)
 - Column `display_name`: type `text`, nullable, default (none), collation (none), storage (none), compression (none), statistics target (none), comment (none), not-null comment (none)
+  - Generated: AS (`lower(email)`) STORED
 - Column `org_id`: type `integer`, nullable, default (none), collation (none), storage (none), compression (none), statistics target (none), comment (none), not-null comment (none)
 
 #### Primary key
