@@ -345,24 +345,34 @@ export function cleanCloneSmoke(root, version) {
 }
 
 /** Informational only — the release steps a human follows after this gate is green. */
+export function runbookPreviewLines() {
+  return [
+    '',
+    '--- Informational: branch-pr-flow release sequence (printed only, NOT executed;',
+    '    not a complete human checklist) ---',
+    '    1. Check out dev and pull origin dev.',
+    '    2. Bump the release/package version in all seven fields together in one commit',
+    '       (chore(release): bump the version to <X.Y.Z>), in VERSION_SOURCES order:',
+    '       root package.json; package.json for @schemamill/core, @schemamill/postgres,',
+    '       @schemamill/cli and @schemamill/server; the packages/core/src/index.ts version',
+    '       literal; the packages/postgres/src/index.ts version literal.',
+    '       Both this bump and the CHANGELOG cut below must land on dev before any tag:',
+    '       release-check requires all seven fields and the newest dated CHANGELOG header',
+    '       to agree simultaneously, so a bump-only commit leaves the gate red.',
+    '    3. Cut the CHANGELOG section for the version, commit it, and update dev.',
+    '    4. Open the release PR from dev to main with that changelog section as its body.',
+    '    5. Merge the release PR into main.',
+    '    6. Check out main and pull, run pnpm release:check immediately before tagging,',
+    '       then tag v<version>, publish the tag, and create the published release with notes.',
+    '    7. Merge main back into dev and update dev.',
+    '    See .agents/skills/branch-pr-flow/SKILL.md for the exact commands.',
+    '--- End informational preview ---',
+    '',
+  ];
+}
+
 function printRunbookPreview() {
-  process.stdout.write(
-    [
-      '',
-      '--- Informational: branch-pr-flow release sequence (printed only, NOT executed;',
-      '    not a complete human checklist) ---',
-      '    1. Check out dev and pull origin dev.',
-      '    2. Cut the CHANGELOG section for the version, commit it, and update dev.',
-      '    3. Open the release PR from dev to main with that changelog section as its body.',
-      '    4. Merge the release PR into main.',
-      '    5. Check out main and pull, tag v<version>, publish the tag, and create the',
-      '       published release with notes.',
-      '    6. Merge main back into dev and update dev.',
-      '    See .agents/skills/branch-pr-flow/SKILL.md for the exact commands.',
-      '--- End informational preview ---',
-      '',
-    ].join('\n'),
-  );
+  process.stdout.write(runbookPreviewLines().join('\n'));
 }
 
 /** Run the full check set; `--dry-run` adds only the informational preview. */
