@@ -1,8 +1,8 @@
 # Workspace writer — model persistence writes atomically
 
-**Status:** built · **Last updated:** 2026-10-28
+**Status:** built · **Last updated:** 2026-11-29
 
-`writeWorkspaceModel` writes a `Model` into an existing workspace's `.schemamill/model.json`, atomically, through the same resolution walk `compare` and `plan` use. It shipped in [#120](https://github.com/osama784/schemamill/issues/120) as the public seam snapshots ([#81](https://github.com/osama784/schemamill/issues/81)) and the studio ([#83](https://github.com/osama784/schemamill/issues/83)) consume; the durable decision is [ADR 0020](../adr/0020-model-persistence-writes-atomically.md). `init` and `init --from` write through the same private helper, so their bytes and messages are unchanged.
+`writeWorkspaceModel` writes a `Model` into an existing workspace's `.schemamill/model.json`, atomically, through the same resolution walk `compare` and `plan` use. It shipped in [#120](https://github.com/osama784/schemamill/issues/120) as the public seam snapshots ([#81](https://github.com/osama784/schemamill/issues/81)) and the studio ([#83](https://github.com/osama784/schemamill/issues/83)) consume; the durable decision is [ADR 0020](../adr/0020-model-persistence-writes-atomically.md). `init` and `init --from` write through the same private helper, so their bytes and messages are unchanged. The crash-safety hardening in [#223](https://github.com/osama784/schemamill/issues/223) is [ADR 0048](../adr/0048-workspace-model-writes-are-crash-safe.md).
 
 ## Goal
 
@@ -34,18 +34,19 @@ Three workstreams on one branch, one PR, one tracker issue ([#120](https://githu
 
 **Gates.** `pnpm build`, `pnpm lint`, `pnpm typecheck`, `pnpm test`, and `pnpm format:check` pass on the final tree; CI re-runs them on Node 24 and 26. The slice is core-only: no live-PG run, no scene or golden change.
 
-**Changelog.** No `[Unreleased]` entry is deliberate: the package is private, the writer has no CLI surface and changes no output, and the issue's acceptance says an entry is warranted only when CLI output changes. The omission is recorded in the ship note rather than left to inference.
+**Changelog.** The original decision to omit an `[Unreleased]` entry — the package is private, the writer has no CLI surface, and CLI output is unchanged — is overridden by issue #223's acceptance, promoted 2026-11-26 and verified 2026-11-29, which requires an entry for the user-visible crash-safety hardening. The entry now lands under `[Unreleased]` in `CHANGELOG.md`; the earlier omission applied only to the #120 slice.
 
 ## Deferred
 
 Named for the slices that own them, never silent:
 
-- **fsync and durability** — a successful write survives a process crash but not necessarily a machine crash.
-- **Crash-time temp cleanup** — a crash between the temp write and the rename can leave a `*.tmp` in `.schemamill/`; no cleanup policy ships here.
-- **Windows rename-over-existing behavior** — unverified; the repo already defers Windows path edges.
-- **Permission-mode preservation** — the rename installs the temp inode, so a restrictive or read-only `model.json` is replaced and its mode is dropped; overwrite policy owns the fix.
+- **fsync and crash safety** — closed by #223 / [ADR 0048](../adr/0048-workspace-model-writes-are-crash-safe.md): the temp is chmodded, synced, and closed before the rename, and POSIX syncs the marker directory after the rename. A failed post-rename directory sync is swallowed and named as a residual — the committed entry may not be crash-safe — because no post-commit diagnostic is returned. Windows skips the directory sync. No crash test is claimed.
+- **Crash-time temp cleanup** — bounded, not guaranteed, by #223: after a successful write, `model.json.*.tmp` regular files older than 24 hours (`lstat().mtimeMs`) are reaped best effort; reads and failed writes never reap. A live temp suspended past the window can be lost with its pending update — an accepted residual pending #159 (locking) — and a failed `rm` leaves an orphan on a successful write.
+- **Windows rename-over-existing behavior** — a `win32`-gated test pins replacement of an existing `model.json`; CI is Linux-only (Node 24/26 plus the PostgreSQL 13/18 matrix), so the test skips there and pins overwrite, not atomicity. Windows directory-entry crash safety stays unverified.
+- **Permission-mode preservation** — closed by #223: `lstat` on the target (never `stat`) captures `mode & 0o777` for a regular file and chmods the temp before the sync; ENOENT keeps the default umask mode, non-regular targets get no restore and keep the existing rename outcome, and other `lstat` errors return `workspace-io`. Windows honors only the write bit, a named residual. Independent of #159's overwrite policy.
 - **Overwrite/merge policy** — the writer replaces unconditionally; a merge needs an overlap policy the model does not have.
 - **Locking and concurrency** — unique temp names prevent collisions, but concurrent writers are last-wins.
 - **A stable format contract and versioning** ([#54](https://github.com/osama784/schemamill/issues/54)) — the writer emits the bare canonical model; an envelope waits for the format decision.
 - **Snapshots** ([#81](https://github.com/osama784/schemamill/issues/81)) and **studio consumption** ([#83](https://github.com/osama784/schemamill/issues/83)) — the consumers this seam exists for; each its own slice.
 - **A CLI write surface** — no command updates an existing workspace's model; `init --from` still refuses one.
+- **A crash/power-loss rig** — the #223 tests observe calls and inject faults in-process; only a crashing or power-cut process can prove that a committed entry survives. Windows directory-entry crash safety is unverified for the same reason as the skipped CI test.
