@@ -11,14 +11,16 @@ CREATE TABLE public.widgets (
     id integer NOT NULL,
     label text NOT NULL,
     score integer,
+    derived integer GENERATED ALWAYS AS (id + 1) STORED,
     CONSTRAINT widgets_pkey PRIMARY KEY (id)
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.gadgets (
     id integer NOT NULL,
     widget_id integer,
+    derived integer GENERATED ALWAYS AS (id + 1) STORED,
     CONSTRAINT gadgets_pkey PRIMARY KEY (id)
-);
+) WITH (fillfactor = 80);
 
 CREATE INDEX widgets_score_idx ON public.widgets USING btree (score);
 

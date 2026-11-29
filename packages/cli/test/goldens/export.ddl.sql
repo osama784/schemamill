@@ -17,8 +17,9 @@ CREATE TABLE app.users (
     id integer NOT NULL,
     email text NOT NULL,
     display_name text,
+    derived_name text GENERATED ALWAYS AS (upper(email)) STORED,
     CONSTRAINT users_pkey PRIMARY KEY (id)
-);
+) WITH (fillfactor = '80');
 CREATE UNIQUE INDEX users_email_idx ON app.users USING btree (email);
 ALTER TABLE app.orders ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES app.users(id) ON DELETE CASCADE;
 CREATE VIEW "Weird Schema".item_labels AS SELECT id, label FROM "Weird Schema".items WITH LOCAL CHECK OPTION;

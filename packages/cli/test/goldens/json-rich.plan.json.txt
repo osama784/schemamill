@@ -78,6 +78,15 @@
               "name": "widget_id",
               "type": "integer",
               "notNull": false
+            },
+            {
+              "name": "derived",
+              "type": "integer",
+              "notNull": false,
+              "generated": {
+                "expression": "id + 1",
+                "stored": true
+              }
             }
           ],
           "primaryKey": {
@@ -89,7 +98,10 @@
           "uniqueConstraints": [],
           "checkConstraints": [],
           "indexes": [],
-          "policies": []
+          "policies": [],
+          "storageParameters": {
+            "fillfactor": "80"
+          }
         }
       },
       {
@@ -118,6 +130,17 @@
             "after": true
           }
         ]
+      },
+      {
+        "kind": "alter-storage-parameters",
+        "table": {
+          "schema": "public",
+          "name": "widgets"
+        },
+        "set": {
+          "fillfactor": "80"
+        },
+        "reset": []
       },
       {
         "kind": "create-index",
@@ -211,17 +234,17 @@
     "groups": [
       {
         "start": 0,
-        "end": 9,
+        "end": 10,
         "transactional": true
       },
       {
-        "start": 9,
-        "end": 10,
+        "start": 10,
+        "end": 11,
         "transactional": false
       },
       {
-        "start": 10,
-        "end": 12,
+        "start": 11,
+        "end": 13,
         "transactional": true
       }
     ],

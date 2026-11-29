@@ -67,6 +67,7 @@ const COLUMN: Column = {
   type: 'integer',
   notNull: true,
   notNullComment: 'not-null note',
+  generated: { expression: 'abs(id)', stored: true },
 };
 const PRIMARY_KEY: PrimaryKey = { columns: ['id'] };
 const FOREIGN_KEY: ForeignKey = {
@@ -145,6 +146,7 @@ const TABLE: Table = {
   policies: [POLICY],
   rowLevelSecurity: { enabled: true, forced: false },
   persistence: 'unlogged',
+  storageParameters: { fillfactor: '80', autovacuum_enabled: 'false' },
   owner: 'postgres',
   privileges: [GRANT],
   comment: 'a widget',
@@ -222,6 +224,11 @@ const TABLE_CHANGES: readonly TableChange[] = [
     before: { enabled: false, forced: false },
     after: { enabled: true, forced: true },
   },
+  {
+    kind: 'storage-parameters-changed',
+    before: { alpha: '1' },
+    after: { beta: '2' },
+  },
   { kind: 'persistence-changed', before: 'unlogged' },
   { kind: 'owner-changed', before: 'postgres', after: 'app' },
   { kind: 'privileges-changed', before: [GRANT], after: [GRANT] },
@@ -294,6 +301,7 @@ const STEPS: readonly Step[] = [
   },
   { kind: 'drop-not-null', table: TABLE_ID, column: 'id', name: 'nn_id' },
   { kind: 'add-not-null', table: TABLE_ID, column: 'id' },
+  { kind: 'alter-storage-parameters', table: TABLE_ID, set: { alpha: '1' }, reset: ['beta'] },
   { kind: 'alter-persistence', table: TABLE_ID, persistence: 'unlogged' },
   { kind: 'add-identity', table: TABLE_ID, name: 'id', identity: IDENTITY },
   { kind: 'drop-identity', table: TABLE_ID, name: 'id' },
@@ -372,6 +380,11 @@ const CONSTRAINT_COLLISION_ENTITY: HazardEntity = {
   table: 't',
   names: ['t_a_key', 't_a_key'],
 };
+const GENERATED_COLUMN_ENTITY: HazardEntity = {
+  kind: 'generated-column',
+  table: { schema: 'public', name: 't' },
+  column: 'a',
+};
 const DECLARATION_ENTITY: HazardEntity = {
   kind: 'unsupported-declaration',
   schema: 'public',
@@ -411,9 +424,10 @@ const HAZARDS: readonly Hazard[] = [
     after: '5',
   },
   { kind: 'table-rewrite', step: 6, entity: TABLE_ENTITY, persistence: 'unlogged' },
-  { kind: 'render-refusal', step: 7, entity: INDEX_COLLISION_ENTITY },
-  { kind: 'render-refusal', step: 8, entity: CONSTRAINT_COLLISION_ENTITY },
-  { kind: 'render-refusal', step: 9, entity: DECLARATION_ENTITY },
+  { kind: 'generated-column-rewrite', step: 7, entity: GENERATED_COLUMN_ENTITY },
+  { kind: 'render-refusal', step: 8, entity: INDEX_COLLISION_ENTITY },
+  { kind: 'render-refusal', step: 9, entity: CONSTRAINT_COLLISION_ENTITY },
+  { kind: 'render-refusal', step: 10, entity: DECLARATION_ENTITY },
 ];
 
 const GROUPS: readonly TransactionGroup[] = [
@@ -556,6 +570,7 @@ const TABLE_CHANGE_KEYS: Record<TableChange['kind'], readonly string[]> = {
   'policy-removed': ['kind', 'policy'],
   'policy-changed': ['kind', 'before', 'after'],
   'row-level-security-changed': ['kind', 'before?', 'after?'],
+  'storage-parameters-changed': ['kind', 'before', 'after'],
   'persistence-changed': ['kind', 'before?', 'after?'],
   'owner-changed': ['kind', 'before?', 'after?'],
   'privileges-changed': ['kind', 'before?', 'after?'],
@@ -570,6 +585,7 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   'alter-column': ['kind', 'table', 'name', 'fields', 'attributes?'],
   'drop-not-null': ['kind', 'table', 'column', 'name?'],
   'add-not-null': ['kind', 'table', 'column', 'name?'],
+  'alter-storage-parameters': ['kind', 'table', 'set', 'reset'],
   'alter-persistence': ['kind', 'table', 'persistence?'],
   'add-identity': ['kind', 'table', 'name', 'identity'],
   'drop-identity': ['kind', 'table', 'name'],
@@ -607,6 +623,42 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   comment: ['kind', 'target', 'text?'],
 };
 
+/**
+ * `mapColumn` has no exhaustive guard, so every `Column` field is named by this fixture. Adding a
+ * field to `Column` fails the `Record<keyof Column, true>` assignment until this test decides how
+ * the JSON projection displays it.
+ */
+const COLUMN_FIELD_FIXTURE: Record<keyof Column, true> = {
+  name: true,
+  type: true,
+  notNull: true,
+  notNullName: true,
+  notNullComment: true,
+  default: true,
+  generated: true,
+  identity: true,
+  collation: true,
+  storage: true,
+  compression: true,
+  statisticsTarget: true,
+  comment: true,
+};
+const COLUMN_ALL_FIELDS: Column = {
+  name: 'id',
+  type: 'integer',
+  notNull: true,
+  notNullName: 'widgets_id_nn',
+  notNullComment: 'not-null note',
+  default: '1',
+  generated: { expression: 'abs(id)', stored: true },
+  identity: IDENTITY,
+  collation: '"C"',
+  storage: 'extended',
+  compression: 'lz4',
+  statisticsTarget: 0,
+  comment: 'a column',
+};
+
 /** `mapTable` has no exhaustive guard, so every `Table` field is named by this fixture. */
 const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
   schema: true,
@@ -621,6 +673,7 @@ const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
   policies: true,
   rowLevelSecurity: true,
   persistence: true,
+  storageParameters: true,
   owner: true,
   privileges: true,
   comment: true,
@@ -649,6 +702,7 @@ const HAZARD_KEYS: Record<Hazard['kind'], readonly string[]> = {
   'bound-out-of-type-range': ['kind', 'step', 'entity', 'dataType', 'field', 'value'],
   'bound-tightened': ['kind', 'step', 'entity', 'field', 'before', 'after'],
   'table-rewrite': ['kind', 'step', 'entity', 'persistence?'],
+  'generated-column-rewrite': ['kind', 'step', 'entity'],
   'render-refusal': ['kind', 'step', 'entity'],
 };
 
@@ -670,6 +724,7 @@ const COMMENT_TARGET_KEYS: Record<CommentTarget['kind'], readonly string[]> = {
 const HAZARD_ENTITY_KEYS: Record<HazardEntity['kind'], readonly string[]> = {
   sequence: ['kind', 'sequence'],
   'identity-column': ['kind', 'table', 'column'],
+  'generated-column': ['kind', 'table', 'column'],
   table: ['kind', 'table'],
   'name-collision': ['kind', 'scope', 'schema', 'table?', 'names'],
   'unsupported-declaration': ['kind', 'schema', 'table?', 'declaration', 'targetVersion', 'floor'],
@@ -779,6 +834,7 @@ const ALLOWED_KEYS = new Set<string>([
   'exclusionConstraints',
   'indexes',
   'persistence',
+  'storageParameters',
   'comment',
   'type',
   'notNull',
@@ -791,6 +847,7 @@ const ALLOWED_KEYS = new Set<string>([
   'compression',
   'statisticsTarget',
   'generated',
+  'stored',
   'sequenceName',
   'increment',
   'minValue',
@@ -845,6 +902,13 @@ const ALLOWED_KEYS = new Set<string>([
   'field',
   'fields',
   'attributes',
+  'set',
+  'reset',
+  // Storage-parameter keys are opaque names; these are the fixtures' sample keys.
+  'alpha',
+  'beta',
+  'fillfactor',
+  'autovacuum_enabled',
   'before',
   'after',
   'converted',
@@ -1028,6 +1092,7 @@ test('policies and row-level security map with exact recursive keys on a table p
     'policies',
     'rowLevelSecurity',
     'persistence',
+    'storageParameters',
     'owner',
     'privileges',
     'comment',
@@ -1086,6 +1151,69 @@ test('a plan refusal maps under result.policyRefusal with exact keys', () => {
     [],
     'the refusal payload must not leak internal field names',
   );
+});
+
+/**
+ * A generated-column descriptor and a table's storage parameters are additive model members: the
+ * descriptor keeps its two opaque fields and the parameter map keeps its textual values under
+ * their own keys, with the same omission rule as every other optional model field.
+ */
+test('a generated column and storage parameters map with exact recursive keys on a model payload', () => {
+  assert.deepEqual(Object.keys(COLUMN_FIELD_FIXTURE).sort(), Object.keys(COLUMN_ALL_FIELDS).sort());
+  const document = buildJsonDocument(
+    compareInput([{ kind: 'table-added', table: { ...TABLE, columns: [COLUMN_ALL_FIELDS] } }]),
+  ) as Extract<JsonDocument, { command: 'compare' }>;
+  const [change] = document.result.changes;
+  assert.notEqual(change, undefined);
+  const table = fieldOf(change!, 'table') as object;
+  assertExactKeys(
+    table,
+    [
+      'schema',
+      'name',
+      'columns',
+      'primaryKey',
+      'foreignKeys',
+      'uniqueConstraints',
+      'checkConstraints',
+      'exclusionConstraints',
+      'indexes',
+      'policies',
+      'rowLevelSecurity',
+      'persistence',
+      'storageParameters',
+      'owner',
+      'privileges',
+      'comment',
+    ],
+    'table payload with storage parameters',
+  );
+  assert.deepEqual(fieldOf(table, 'storageParameters'), {
+    fillfactor: '80',
+    autovacuum_enabled: 'false',
+  });
+  const column = (fieldOf(table, 'columns') as object[])[0]!;
+  assertExactKeys(
+    column,
+    [
+      'name',
+      'type',
+      'notNull',
+      'notNullName',
+      'notNullComment',
+      'default',
+      'generated',
+      'identity',
+      'collation',
+      'storage',
+      'compression',
+      'statisticsTarget',
+      'comment',
+    ],
+    'generated column payload',
+  );
+  assert.deepEqual(fieldOf(column, 'generated'), { expression: 'abs(id)', stored: true });
+  assert.deepEqual(assertNoInternalKeys(document), []);
 });
 
 /**

@@ -18,6 +18,15 @@
           "name": "display_name",
           "type": "text",
           "notNull": false
+        },
+        {
+          "name": "derived_name",
+          "type": "text",
+          "notNull": false,
+          "generated": {
+            "expression": "upper(email)",
+            "stored": true
+          }
         }
       ],
       "primaryKey": {
@@ -34,6 +43,9 @@
           "columns": ["email"]
         }
       ],
+      "storageParameters": {
+        "fillfactor": "80"
+      },
       "comment": "one row per account"
     },
     {

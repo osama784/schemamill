@@ -12,6 +12,7 @@ import type {
   Extension,
   ExtensionIdentity,
   ForeignKey,
+  GeneratedColumn,
   Grant,
   Index,
   IndexOwner,
@@ -348,6 +349,16 @@ export type TableChange =
    */
   | { kind: 'row-level-security-changed'; before?: RowLevelSecurity; after?: RowLevelSecurity }
   /**
+   * A table both sides have whose storage-parameter maps differ. Both sides are always stated,
+   * canonicalized to sorted key order; an absent map reads as the empty map. A key the target
+   * omits is reset, a key it states with a different value is set, and never both.
+   */
+  | {
+      kind: 'storage-parameters-changed';
+      before: Readonly<Record<string, string>>;
+      after: Readonly<Record<string, string>>;
+    }
+  /**
    * A table both sides have whose persistence differs; a side that states none is `LOGGED`,
    * the default, and is omitted.
    */
@@ -359,10 +370,10 @@ export type TableChange =
 
 /**
  * One differing scalar field of a changed column; only fields that differ are reported, in
- * the fixed order `type`, `notNull`, `notNullName`, `default`, `collation`, `storage`,
- * `compression`, `statisticsTarget`. A `default`, `notNullName`, `collation`, `storage`,
- * `compression`, or `statisticsTarget` change omits the side that states none: a target reset
- * to the server default carries only `before`, so `after` is `undefined`. A column's identity
+ * the fixed order `type`, `notNull`, `notNullName`, `default`, `generated`, `collation`, `storage`,
+ * `compression`, `statisticsTarget`. A `default`, `generated`, `notNullName`, `collation`,
+ * `storage`, `compression`, or `statisticsTarget` change omits the side that states none: a target
+ * reset to the server default carries only `before`, so `after` is `undefined`. A column's identity
  * is not a scalar field: it travels as the `identity` part of the `column-changed` entry.
  */
 export type ColumnFieldChange =
@@ -370,6 +381,7 @@ export type ColumnFieldChange =
   | { field: 'notNull'; before: boolean; after: boolean }
   | { field: 'notNullName'; before?: string; after?: string }
   | { field: 'default'; before?: string; after?: string }
+  | { field: 'generated'; before?: GeneratedColumn; after?: GeneratedColumn }
   | { field: 'collation'; before?: string; after?: string }
   | { field: 'storage'; before?: ColumnStorage; after?: ColumnStorage }
   | { field: 'compression'; before?: ColumnCompression; after?: ColumnCompression }
@@ -1172,10 +1184,11 @@ function tableKey(identity: TableIdentity): string {
   return JSON.stringify([identity.schema, identity.name]);
 }
 
-/** A copy of `column`, independent of the caller's model, nested identity included. */
+/** A copy of `column`, independent of the caller's model, nested descriptors included. */
 function copyColumn(column: Column): Column {
   return {
     ...column,
+    ...(column.generated === undefined ? {} : { generated: copyGenerated(column.generated) }),
     ...(column.identity === undefined ? {} : { identity: copyIdentity(column.identity) }),
   };
 }
@@ -1288,6 +1301,9 @@ function copyTable(table: Table): Table {
             .map(copyExclusionConstraint),
         }),
     indexes: [...table.indexes].sort(compareIndexesCanonically).map(copyIndex),
+    ...(table.storageParameters === undefined
+      ? {}
+      : { storageParameters: canonicalStorageParameters(table.storageParameters) }),
     ...(table.privileges === undefined ? {} : { privileges: canonicalGrants(table.privileges) }),
   };
 }
@@ -1296,6 +1312,36 @@ function copyTable(table: Table): Table {
 interface ForeignKeyPair {
   readonly before: ForeignKey;
   readonly after: ForeignKey;
+}
+
+/** The map's entries in lexicographic key order, so insertion order can never reach a diff. */
+function sortedStorageEntries(
+  parameters: Readonly<Record<string, string>> | undefined,
+): readonly (readonly [string, string])[] {
+  if (parameters === undefined) return [];
+  return Object.entries(parameters).sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  );
+}
+
+/** A caller-independent copy of a storage-parameter map in canonical key order. */
+function canonicalStorageParameters(
+  parameters: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> {
+  return Object.fromEntries(sortedStorageEntries(parameters));
+}
+
+/** Whether both sides state the same keys with the same textual values, regardless of order. */
+function sameStorageParameters(
+  baseline: Readonly<Record<string, string>> | undefined,
+  target: Readonly<Record<string, string>> | undefined,
+): boolean {
+  const before = sortedStorageEntries(baseline);
+  const after = sortedStorageEntries(target);
+  return (
+    before.length === after.length &&
+    before.every(([key, value], index) => after[index]?.[0] === key && after[index]?.[1] === value)
+  );
 }
 
 function diffTable(
@@ -1335,6 +1381,13 @@ function diffTable(
       kind: 'row-level-security-changed',
       ...(beforeSecurity === undefined ? {} : { before: { ...beforeSecurity } }),
       ...(afterSecurity === undefined ? {} : { after: { ...afterSecurity } }),
+    });
+  }
+  if (!sameStorageParameters(baseline.storageParameters, target.storageParameters)) {
+    changes.push({
+      kind: 'storage-parameters-changed',
+      before: canonicalStorageParameters(baseline.storageParameters),
+      after: canonicalStorageParameters(target.storageParameters),
     });
   }
   if (baseline.persistence !== target.persistence) {
@@ -1425,6 +1478,20 @@ function columnAttributes(baseline: Column, target: Column): ColumnAttributes | 
   };
 }
 
+/** Whether two generation descriptors state the same opaque expression and storage flag. */
+function sameGenerated(
+  baseline: GeneratedColumn | undefined,
+  target: GeneratedColumn | undefined,
+): boolean {
+  if (baseline === undefined || target === undefined) return baseline === target;
+  return baseline.expression === target.expression && baseline.stored === target.stored;
+}
+
+/** A caller-independent copy of a generation descriptor. */
+function copyGenerated(generated: GeneratedColumn): GeneratedColumn {
+  return { expression: generated.expression, stored: generated.stored };
+}
+
 function diffColumnFields(baseline: Column, target: Column): ColumnFieldChange[] {
   const fields: ColumnFieldChange[] = [];
   if (baseline.type !== target.type) {
@@ -1445,6 +1512,13 @@ function diffColumnFields(baseline: Column, target: Column): ColumnFieldChange[]
       field: 'default',
       ...(baseline.default === undefined ? {} : { before: baseline.default }),
       ...(target.default === undefined ? {} : { after: target.default }),
+    });
+  }
+  if (!sameGenerated(baseline.generated, target.generated)) {
+    fields.push({
+      field: 'generated',
+      ...(baseline.generated === undefined ? {} : { before: copyGenerated(baseline.generated) }),
+      ...(target.generated === undefined ? {} : { after: copyGenerated(target.generated) }),
     });
   }
   if (baseline.collation !== target.collation) {

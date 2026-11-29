@@ -15,6 +15,7 @@ import type {
   ExclusionConstraint,
   Extension,
   ForeignKey,
+  GeneratedColumn,
   Grant,
   Index,
   IndexElement,
@@ -489,6 +490,7 @@ function serializeTable(table: Table): object {
     policies: canonicalPolicies(table.policies).map(serializePolicy),
     ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
+    ...canonicalStorageParameters(table.storageParameters),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined
       ? {}
@@ -516,6 +518,7 @@ function serializeColumn(column: Column): object {
     ...(column.notNullName === undefined ? {} : { notNullName: column.notNullName }),
     ...(column.notNullComment === undefined ? {} : { notNullComment: column.notNullComment }),
     ...(column.default === undefined ? {} : { default: column.default }),
+    ...(column.generated === undefined ? {} : { generated: serializeGenerated(column.generated) }),
     ...(column.identity === undefined ? {} : { identity: serializeIdentity(column.identity) }),
     ...(column.collation === undefined ? {} : { collation: column.collation }),
     ...(column.storage === undefined ? {} : { storage: column.storage }),
@@ -523,6 +526,23 @@ function serializeColumn(column: Column): object {
     ...(column.statisticsTarget === undefined ? {} : { statisticsTarget: column.statisticsTarget }),
     ...(column.comment === undefined ? {} : { comment: column.comment }),
   };
+}
+
+function serializeGenerated(generated: GeneratedColumn): object {
+  return { expression: generated.expression, stored: generated.stored };
+}
+
+/**
+ * The storage-parameter object in canonical key order, or no field at all for an absent or
+ * empty map. An empty map is the absent default, so it never reaches the model bytes.
+ */
+function canonicalStorageParameters(
+  parameters: Readonly<Record<string, string>> | undefined,
+): { readonly storageParameters: Readonly<Record<string, string>> } | object {
+  if (parameters === undefined || Object.keys(parameters).length === 0) return {};
+  const sorted: Record<string, string> = {};
+  for (const key of Object.keys(parameters).sort(compareStrings)) sorted[key] = parameters[key]!;
+  return { storageParameters: sorted };
 }
 
 function serializeIdentity(identity: Identity): object {
@@ -728,6 +748,7 @@ const TABLE_KEYS = [
   'policies',
   'rowLevelSecurity',
   'persistence',
+  'storageParameters',
   'owner',
   'privileges',
   'comment',
@@ -743,6 +764,7 @@ const COLUMN_KEYS = [
   'notNullName',
   'notNullComment',
   'default',
+  'generated',
   'identity',
   'collation',
   'storage',
@@ -750,6 +772,7 @@ const COLUMN_KEYS = [
   'statisticsTarget',
   'comment',
 ] as const;
+const GENERATED_KEYS = ['expression', 'stored'] as const;
 const IDENTITY_KEYS = [
   'generated',
   'sequenceName',
@@ -1136,6 +1159,12 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
       parseTablePersistence,
     );
     if (!persistence.ok) return persistence;
+    const storageParameters = parseOptional(
+      object.storageParameters,
+      fieldPath(path, 'storageParameters'),
+      parseStorageParameters,
+    );
+    if (!storageParameters.ok) return storageParameters;
     const owner = parseOptional(object.owner, fieldPath(path, 'owner'), parseNonEmptyString);
     if (!owner.ok) return owner;
     const privileges = parseOptional(
@@ -1161,6 +1190,9 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
       policies: canonicalPolicies(policies.value),
       ...(rowLevelSecurity.value === undefined ? {} : { rowLevelSecurity: rowLevelSecurity.value }),
       ...(persistence.value === undefined ? {} : { persistence: persistence.value }),
+      ...(storageParameters.value === undefined || Object.keys(storageParameters.value).length === 0
+        ? {}
+        : { storageParameters: storageParameters.value }),
       ...(owner.value === undefined ? {} : { owner: owner.value }),
       ...(privileges.value === undefined ? {} : { privileges: canonicalGrants(privileges.value) }),
       ...(comment.value === undefined ? {} : { comment: comment.value }),
@@ -1272,6 +1304,14 @@ function parseColumn(value: unknown, path: string): Parsed<Column> {
       parseNonEmptyString,
     );
     if (!defaultValue.ok) return defaultValue;
+    const generated = parseOptional(object.generated, fieldPath(path, 'generated'), parseGenerated);
+    if (!generated.ok) return generated;
+    // PostgreSQL forbids the combination, so a reader never accepts a file carrying both.
+    if (generated.value !== undefined && defaultValue.value !== undefined) {
+      return invalid(
+        `${fieldPath(path, 'generated')} is a generated column and cannot carry default`,
+      );
+    }
     const identity = parseOptional(object.identity, fieldPath(path, 'identity'), parseIdentity);
     if (!identity.ok) return identity;
     const collation = parseOptional(
@@ -1303,6 +1343,7 @@ function parseColumn(value: unknown, path: string): Parsed<Column> {
       ...(notNullName.value === undefined ? {} : { notNullName: notNullName.value }),
       ...(notNullComment.value === undefined ? {} : { notNullComment: notNullComment.value }),
       ...(defaultValue.value === undefined ? {} : { default: defaultValue.value }),
+      ...(generated.value === undefined ? {} : { generated: generated.value }),
       ...(identity.value === undefined ? {} : { identity: identity.value }),
       ...(collation.value === undefined ? {} : { collation: collation.value }),
       ...(storage.value === undefined ? {} : { storage: storage.value }),
@@ -1332,6 +1373,37 @@ function parseStatisticsTarget(value: unknown, path: string): Parsed<number> {
     return invalid(`${path} is not an integer between 0 and 10000`);
   }
   return parsed(value);
+}
+
+/** A generated column: opaque expression text and the one stored/virtual bit. */
+function parseGenerated(value: unknown, path: string): Parsed<GeneratedColumn> {
+  return parseObject(value, path, GENERATED_KEYS, (object) => {
+    const expression = parseNonEmptyString(object.expression, fieldPath(path, 'expression'));
+    if (!expression.ok) return expression;
+    const stored = parseBoolean(object.stored, fieldPath(path, 'stored'));
+    if (!stored.ok) return stored;
+    return parsed({ expression: expression.value, stored: stored.value });
+  });
+}
+
+/**
+ * A storage-parameter object: arbitrary non-empty keys with PostgreSQL textual string values.
+ * Keys are normalized to lexicographic order so a writer's object order cannot leak into the
+ * canonical bytes; an explicit empty object reads as no options.
+ */
+function parseStorageParameters(
+  value: unknown,
+  path: string,
+): Parsed<Readonly<Record<string, string>>> {
+  if (!isRecord(value)) return invalid(`${path} is not an object`);
+  const parameters: Record<string, string> = {};
+  for (const key of Object.keys(value).sort(compareStrings)) {
+    if (key === '') return invalid(`${path} has an empty key`);
+    const text = parseString(value[key], fieldPath(path, key));
+    if (!text.ok) return text;
+    parameters[key] = text.value;
+  }
+  return parsed(parameters);
 }
 
 function parseIdentity(value: unknown, path: string): Parsed<Identity> {

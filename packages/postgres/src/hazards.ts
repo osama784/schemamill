@@ -18,6 +18,7 @@ import type {
 } from '@schemamill/core';
 
 import { collectDeclarationFacts } from './declaration-facts.ts';
+import { collectGeneratedRewriteFacts } from './generated-rewrite.ts';
 import {
   collectBaselineClaims,
   collectNameClaims,
@@ -144,6 +145,15 @@ export function analyzeHazards(
   }
   hazards.push(...renderRefusalHazards(baseline, plan, options));
   hazards.push(...declarationHazards(target, plan, targetVersion));
+  // The generated rewrite is destructive even when every modeled dependent is re-created, so
+  // the hazard is reported from the same collector that drives the render refusal.
+  for (const fact of collectGeneratedRewriteFacts(baseline, target, plan)) {
+    hazards.push({
+      kind: 'generated-column-rewrite',
+      step: fact.step,
+      entity: { kind: 'generated-column', table: fact.table, column: fact.column },
+    });
+  }
   return inPlanOrder(hazards);
 }
 
@@ -511,6 +521,7 @@ function findIdentityStep(
       case 'drop-column':
       case 'drop-not-null':
       case 'add-not-null':
+      case 'alter-storage-parameters':
       case 'alter-persistence':
       case 'drop-identity':
       case 'add-primary-key':

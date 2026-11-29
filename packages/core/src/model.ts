@@ -181,6 +181,13 @@ export interface Table extends TableIdentity {
    * `LOGGED`. Temporary persistence is not modeled and stays flagged by import and introspection.
    */
   readonly persistence?: TablePersistence;
+  /**
+   * The table's PostgreSQL storage parameters as a deterministic key → textual value map;
+   * absent or empty means the source stated none. Keys are stored as written, including the
+   * `toast.` namespace the parser reports separately; values are PostgreSQL's textual values
+   * (`'70'`, `'false'`), never coerced to JavaScript numbers or booleans.
+   */
+  readonly storageParameters?: Readonly<Record<string, string>>;
   /** The table's role-level object owner, an opaque role name; absent means unstated. */
   readonly owner?: string;
   /** The table's object privileges, in canonical order; absent means unstated. */
@@ -237,6 +244,20 @@ export type ColumnStorage = 'plain' | 'external' | 'extended' | 'main';
 /** A column's explicit compression method, in PostgreSQL's words (`pg_attribute.attcompression`). */
 export type ColumnCompression = 'pglz' | 'lz4';
 
+/**
+ * A column's generated-expression descriptor, distinct from `Identity`: `expression` is the
+ * opaque, whitespace-normalized generation expression as the source wrote it, and `stored`
+ * reads PostgreSQL's `generated_kind` (`'s'` → true, `'v'` → false). A bare PostgreSQL 18
+ * `GENERATED ALWAYS AS (…)` is virtual, so `stored` is false. Absent means the column is not
+ * generated. PostgreSQL forbids a generated column from also carrying a `DEFAULT`.
+ */
+export interface GeneratedColumn {
+  /** The expression between `AS (` and its balanced `)`, whitespace-normalized; opaque text. */
+  readonly expression: string;
+  /** `true` for `STORED`, `false` for `VIRTUAL` (including PostgreSQL 18's bare form). */
+  readonly stored: boolean;
+}
+
 /** A column of a table. */
 export interface Column {
   /** The column's name, as written without quoting. */
@@ -261,6 +282,12 @@ export interface Column {
   readonly notNullComment?: string;
   /** The `DEFAULT` expression as written, whitespace-normalized; opaque to the model. */
   readonly default?: string;
+  /**
+   * The column's generation expression when it is a generated column; absent when it is not.
+   * PostgreSQL forbids a generated column from also carrying `default`, so the two are never
+   * both present. This is not `identity`: `GENERATED … AS IDENTITY` is a separate descriptor.
+   */
+  readonly generated?: GeneratedColumn;
   /**
    * The column's identity descriptor when it is declared `GENERATED … AS IDENTITY`, in
    * effective values (normalization lives in `identity.ts`); absent when it is not.

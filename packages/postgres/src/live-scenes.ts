@@ -241,6 +241,7 @@ interface TableParts {
   indexes?: readonly Index[];
   policies?: readonly Policy[];
   rowLevelSecurity?: RowLevelSecurity;
+  storageParameters?: Readonly<Record<string, string>>;
   owner?: string;
   privileges?: readonly Grant[];
 }
@@ -262,6 +263,7 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   indexes: parts.indexes ?? [],
   policies: parts.policies ?? [],
   ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
+  ...(parts.storageParameters === undefined ? {} : { storageParameters: parts.storageParameters }),
   ...(parts.owner === undefined ? {} : { owner: parts.owner }),
   ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
 });
@@ -3650,8 +3652,20 @@ const notNullConstraintNamesScene = (): LiveScene => {
           if (steps.length !== 2) return `steps: ${steps.map((step) => step.kind).join(',')}`;
           const step = steps[0]!;
           if (step.kind !== 'alter-column') return `step kind: ${step.kind}`;
+          const asText = (value: unknown): string => {
+            if (value === undefined) return 'undefined';
+            if (
+              typeof value === 'string' ||
+              typeof value === 'number' ||
+              typeof value === 'bigint' ||
+              typeof value === 'boolean'
+            ) {
+              return String(value);
+            }
+            return JSON.stringify(value);
+          };
           const fields = step.fields
-            .map((field) => `${field.field}:${String(field.before)}:${String(field.after)}`)
+            .map((field) => `${field.field}:${asText(field.before)}:${asText(field.after)}`)
             .join(',');
           return fields === 'notNull:false:true' ? undefined : `fields: ${fields}`;
         },
@@ -8730,6 +8744,112 @@ const rowLevelSecurityScene = (): LiveScene => {
   };
 };
 
+/**
+ * Generated-column and table-storage-parameter round trip. The baseline has three reloptions; the
+ * target changes two, drops the third, and adds a STORED generated column whose expression is
+ * opaque text. STORED keeps the scene portable across PostgreSQL 13 and 18 — PG18's VIRTUAL form
+ * is not claimed here. The catalog checks pin `attgenerated`, the deparsed expression, and the
+ * table's `reloptions`, sorted so the server's array order cannot fail them. `pg_dump` excludes
+ * generated columns from its data COPY list, so the round-trip evidence here is the schema dump's
+ * two imports plus those catalog facts, not a copied value. Catalog introspection is deliberately
+ * omitted: catalog parity for these attributes is deferred.
+ */
+const persistenceAttributesScene = (): LiveScene => {
+  const tableName = 'events';
+  const generatedName = 'derived';
+  const relation = `public.${tableName}`;
+  const generatedFlagSql = `select attgenerated from pg_attribute where attrelid = '${relation}'::regclass and attname = '${generatedName}' and attnum > 0 and not attisdropped`;
+  const generationExpressionSql =
+    `select pg_get_expr(d.adbin, d.adrelid) from pg_attrdef d ` +
+    `where d.adrelid = '${relation}'::regclass and d.adnum = ` +
+    `(select attnum from pg_attribute where attrelid = d.adrelid and attname = '${generatedName}')`;
+  const relOptionsSql =
+    `select string_agg(option, ',' order by option) from pg_class, ` +
+    `unnest(reloptions) as option where pg_class.oid = '${relation}'::regclass`;
+  const baseline = model(
+    table(tableName, {
+      columns: [column('id', { type: 'integer', notNull: true })],
+      storageParameters: {
+        autovacuum_enabled: 'true',
+        fillfactor: '70',
+        parallel_workers: '2',
+      },
+    }),
+  );
+  const target = model(
+    table(tableName, {
+      columns: [
+        column('id', { type: 'integer', notNull: true }),
+        column(generatedName, {
+          type: 'integer',
+          generated: { expression: 'abs(id)', stored: true },
+        }),
+      ],
+      storageParameters: { autovacuum_enabled: 'false', fillfactor: '80' },
+    }),
+  );
+  const targetOptions = 'autovacuum_enabled=false,fillfactor=80';
+  return {
+    name: 'persistence-attributes',
+    baseline,
+    target,
+    planChecks: [
+      {
+        description: 'the generated column is added and the storage alter sets before it resets',
+        failure: (steps) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'add-column,alter-storage-parameters') return `steps: ${kinds}`;
+          const step = steps[1];
+          if (step?.kind !== 'alter-storage-parameters') return `step kind: ${String(step?.kind)}`;
+          const set = Object.keys(step.set).sort().join(',');
+          if (set !== 'autovacuum_enabled,fillfactor') return `set: ${set}`;
+          const reset = step.reset.join(',');
+          return reset === 'parallel_workers' ? undefined : `reset: ${reset}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migration adds a STORED generated column',
+        sql: generatedFlagSql,
+        expected: 's',
+      },
+      {
+        description: 'the generation expression is deparsed as the opaque target text',
+        sql: generationExpressionSql,
+        expected: 'abs(id)',
+      },
+      {
+        description: 'the migration leaves exactly the target reloptions, in sorted order',
+        sql: relOptionsSql,
+        expected: targetOptions,
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the generated descriptor and the target reloptions',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === tableName);
+          if (entry === undefined) return `${source}: ${tableName} is not imported`;
+          const generated = entry.columns.find(
+            (candidate) => candidate.name === generatedName,
+          )?.generated;
+          if (generated?.expression !== 'abs(id)' || generated.stored !== true) {
+            return `${source}: generated: ${JSON.stringify(generated)}`;
+          }
+          const parameters = entry.storageParameters;
+          if (parameters === undefined) return `${source}: storageParameters is absent`;
+          const actual = Object.keys(parameters)
+            .sort()
+            .map((key) => `${key}=${parameters[key]}`)
+            .join(',');
+          return actual === targetOptions ? undefined : `${source}: reloptions: ${actual}`;
+        },
+      },
+    ],
+  };
+};
+
 /** Every scene, in the order the harness runs them. */
 export const scenes: readonly LiveScene[] = [
   createTableScene(),
@@ -8793,4 +8913,5 @@ export const scenes: readonly LiveScene[] = [
   viewColumnRewriteScene(),
   objectPrivilegesScene(),
   rowLevelSecurityScene(),
+  persistenceAttributesScene(),
 ];

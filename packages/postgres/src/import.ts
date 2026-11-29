@@ -158,6 +158,7 @@ import type {
   ExclusionConstraint,
   Extension,
   ForeignKey,
+  GeneratedColumn,
   Grant,
   Identity,
   IdentityGeneration,
@@ -228,11 +229,13 @@ import type {
   RangeVar,
   RoleSpec,
   SelectStmt,
+  TypeName,
   VariableSetStmt,
   ViewStmt,
   WithClause,
 } from 'libpg-query';
 
+import { expressionNamesColumn } from './generated-rewrite.ts';
 import {
   synthesizedCheckConstraintName,
   synthesizedExclusionConstraintName,
@@ -271,6 +274,10 @@ interface TableDraft {
   readonly exclusionBackingNames: Set<string>;
   /** `unlogged` while the source says so; `undefined` is `LOGGED`, the default. */
   persistence?: TablePersistence;
+  /** Storage options from `WITH` and `ALTER … SET (…)`; absent means none. */
+  storageParameters?: Readonly<Record<string, string>>;
+  /** Source positions of generated columns, for the post-passes that flag illegal shapes. */
+  readonly generatedPositions: Map<string, SourcePosition>;
   /** The table's comment; a repeated `CREATE TABLE` replaces it wholesale. */
   comment?: string;
   /** The role-level owner from `ALTER … OWNER TO`, when the dump states one. */
@@ -386,6 +393,8 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
     sequenceFindings,
     diagnostics,
   );
+  reconcileVirtualGeneratedKeys(tables, diagnostics);
+  reconcileGeneratedColumnChains(tables, diagnostics);
 
   diagnostics.sort((left, right) => left.offset - right.offset);
 
@@ -462,6 +471,119 @@ function reconcileSequenceOwners(
   // diagnostic, like the catalog reader.
   for (const [key, findings] of sequenceFindings) {
     if (sequences.has(key)) diagnostics.push(...findings);
+  }
+}
+
+/**
+ * PostgreSQL 18 allows `NOT NULL` on a virtual generated column but refuses an index, unique
+ * constraint or primary key that reads one. Such a model could never be rendered back to a
+ * server, so the post-pass drops the offending keys and flags each column instead of keeping an
+ * unrepresentable shape. Judging the completed drafts also catches forward references — a table
+ * constraint or a later `CREATE INDEX` can name a column declared before it.
+ */
+function reconcileVirtualGeneratedKeys(
+  tables: Map<string, TableDraft>,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  for (const draft of tables.values()) {
+    const identity = tableIdentityName(draft);
+    const virtualNames = draft.columns
+      .filter((column) => column.generated !== undefined && !column.generated.stored)
+      .map((column) => column.name);
+    if (virtualNames.length === 0) continue;
+    const names = new Set(virtualNames);
+    const used = (columns: readonly string[]): boolean =>
+      columns.some((column) => names.has(column));
+    const indexed = (index: Index): boolean =>
+      index.columns.some((element) => typeof element === 'string' && names.has(element));
+    const usedNames = virtualNames.filter(
+      (name) =>
+        (draft.primaryKey?.columns.includes(name) ?? false) ||
+        draft.uniqueConstraints.some((constraint) => constraint.columns.includes(name)) ||
+        draft.indexes.some(indexed),
+    );
+    if (usedNames.length === 0) continue;
+
+    if (draft.primaryKey !== undefined && used(draft.primaryKey.columns)) {
+      draft.primaryKey = undefined;
+    }
+    const unique = new Set(
+      draft.uniqueConstraints.filter((constraint) => used(constraint.columns)),
+    );
+    if (unique.size > 0) {
+      draft.uniqueConstraints.splice(
+        0,
+        draft.uniqueConstraints.length,
+        ...draft.uniqueConstraints.filter((constraint) => !unique.has(constraint)),
+      );
+    }
+    const indexes = new Set(draft.indexes.filter(indexed));
+    if (indexes.size > 0) {
+      draft.indexes.splice(
+        0,
+        draft.indexes.length,
+        ...draft.indexes.filter((index) => !indexes.has(index)),
+      );
+    }
+
+    for (const name of usedNames) {
+      const position = draft.generatedPositions.get(name) ?? {
+        offset: 0,
+        line: 1,
+        column: 1,
+      };
+      diagnostics.push({
+        offset: position.offset,
+        diagnostic: {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: identity,
+          message: `virtual generated column ${name} on ${identity} cannot back an index, unique or primary key`,
+          position,
+        },
+      });
+    }
+  }
+}
+
+/**
+ * PostgreSQL rejects a generation expression that reads another generated column. Expressions
+ * are opaque text here, so this post-pass conservatively scans each one for a sibling generated
+ * column's name as a whole word, with the tokenizer shared by the rewrite facts: strings,
+ * quoted identifiers, and comments cannot manufacture a false positive. The flag names the
+ * dependent column and records the loss; both columns stay in the model with their expressions.
+ */
+function reconcileGeneratedColumnChains(
+  tables: Map<string, TableDraft>,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  for (const draft of tables.values()) {
+    const identity = tableIdentityName(draft);
+    const generated = draft.columns.filter((column) => column.generated !== undefined);
+    if (generated.length < 2) continue;
+    const names = generated.map((column) => column.name);
+
+    for (const column of generated) {
+      const descriptor = column.generated;
+      if (descriptor === undefined) continue;
+      const siblings = names.filter((name) => name !== column.name);
+      if (!siblings.some((name) => expressionNamesColumn(descriptor.expression, name))) continue;
+      const position = draft.generatedPositions.get(column.name) ?? {
+        offset: 0,
+        line: 1,
+        column: 1,
+      };
+      diagnostics.push({
+        offset: position.offset,
+        diagnostic: {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: identity,
+          message: `generated column ${column.name} on ${identity} references another generated column`,
+          position,
+        },
+      });
+    }
   }
 }
 
@@ -892,6 +1014,8 @@ function translateCreateTable(
   draft.rowLevelSecurity = undefined;
   draft.exclusionBackingNames.clear();
   draft.persistence = undefined;
+  draft.storageParameters = undefined;
+  draft.generatedPositions.clear();
   delete draft.comment;
   // The draft sees the columns as they are collected, so a table-level not-null constraint —
   // which always follows the column definitions — can attach to its column.
@@ -1132,10 +1256,9 @@ function translateColumn(
         );
         break;
       case 'CONSTR_GENERATED':
+        // A generated expression is assembled after every sibling constraint is seen, so an
+        // impossible generated+DEFAULT pair can be flagged and dropped whole.
         fold = undefined;
-        diagnostics.push(
-          flagAttribute(statement, identity, `${constraintLabel(constraint)} on ${place}`),
-        );
         break;
       case 'CONSTR_DEFAULT':
       case 'CONSTR_NULL':
@@ -1185,7 +1308,63 @@ function translateColumn(
     }
   }
 
+  const generatedConstraint = constraints.find(
+    (constraint) => constraint.contype === 'CONSTR_GENERATED',
+  );
+  if (generatedConstraint !== undefined) {
+    const kind = generatedConstraint.generated_kind;
+    const expression =
+      kind === 's' || kind === 'v'
+        ? generatedExpressionText(statement, generatedConstraint)
+        : undefined;
+    if (expression === undefined) {
+      diagnostics.push(
+        flagAttribute(statement, identity, `${constraintLabel(generatedConstraint)} on ${place}`),
+      );
+    } else {
+      const generated: GeneratedColumn = { expression, stored: kind === 's' };
+      if (translated.column.default !== undefined) {
+        // PostgreSQL rejects the pair; never carry both into the model.
+        diagnostics.push(
+          flagAttribute(
+            statement,
+            identity,
+            `generated column expression with DEFAULT on ${place}`,
+          ),
+        );
+        const { default: droppedDefault, ...withoutDefault } = translated.column;
+        void droppedDefault;
+        translated.column = withoutDefault;
+      } else {
+        translated.column = { ...translated.column, generated };
+        table.generatedPositions.set(name, statement.start);
+      }
+    }
+  }
+
   return translated;
+}
+
+/**
+ * The opaque generation expression: the text between `AS (` and its balanced `)`, sliced from
+ * source so nested parentheses, quoted strings and comments cannot cut it short. `Constraint`'s
+ * location points at the `GENERATED` keyword, and `generated_when` is identity mode and is never
+ * consulted here.
+ */
+function generatedExpressionText(
+  statement: ParsedStatement,
+  constraint: Constraint,
+): string | undefined {
+  const location = constraint.location;
+  if (location === undefined || location < 0) return undefined;
+  const from = byteOffsetToUtf16(statement.sql, location);
+  const as = findKeyword(statement.sql, from, statement.sql.length, 'AS');
+  if (as === null) return undefined;
+  const open = skipTrivia(statement.sql, as + 'AS'.length);
+  if (statement.sql[open] !== '(') return undefined;
+  const close = matchingParen(statement.sql, open);
+  if (close === null) return undefined;
+  return normalizeSourceText(statement.sql.slice(open + 1, close));
 }
 
 /** PostgreSQL's storage words, as the model spells them. */
@@ -1573,14 +1752,248 @@ function translateCreateTableExtras(
 
   if ((create.inhRelations ?? []).length > 0) flag('inheritance');
   if (create.partspec !== undefined) flag('partitioning clauses');
-  if (create.ofTypename !== undefined) flag('typed-table definition');
-  if (create.oncommit !== undefined && create.oncommit !== 'ONCOMMIT_NOOP')
-    flag('ON COMMIT behaviour');
+  if (create.ofTypename !== undefined) {
+    const typeName = typeNameText(create.ofTypename);
+    flag(`typed-table definition OF ${typeName}`);
+    // An `OF type` table carries no inline ColumnDefs: every column comes from an unmodeled
+    // composite type, so a count is unknowable and the loss must be stated explicitly.
+    flag(`all columns derived from the unmodeled composite type OF ${typeName}`);
+  }
+  if (create.relation?.relpersistence === 't') flag('temporary-table persistence');
+  const onCommit = onCommitMode(create.oncommit);
+  if (onCommit !== undefined) flag(`ON COMMIT ${onCommit}`);
   if (create.tablespacename !== undefined) flag('tablespace');
   if (create.accessMethod !== undefined) flag('access method');
-  if ((create.options ?? []).length > 0) flag('storage parameters');
+  const parameters = readRelationOptions(statement, identity, create.options ?? [], diagnostics);
+  if (parameters !== undefined) {
+    draft.storageParameters = canonicalStorageParameters(parameters.set);
+  }
   if (create.relation?.relpersistence === 'u') draft.persistence = 'unlogged';
-  if (create.relation?.relpersistence === 't') flag('temporary-table persistence');
+}
+
+/** A qualified type name as `schema.type`, for the typed-table flag's type identity. */
+function typeNameText(type: TypeName): string {
+  return (type.names ?? [])
+    .map((node) => ('String' in node ? (node.String.sval ?? '') : ''))
+    .filter((part) => part !== '')
+    .join('.');
+}
+
+/** The SQL mode an `ONCOMMIT_*` enum states, where NOOP is the unstated default. */
+function onCommitMode(action: string | undefined): string | undefined {
+  if (action === undefined) return undefined;
+  switch (action) {
+    case 'ONCOMMIT_DROP':
+      return 'DROP';
+    case 'ONCOMMIT_DELETE_ROWS':
+      return 'DELETE ROWS';
+    case 'ONCOMMIT_PRESERVE_ROWS':
+      return 'PRESERVE ROWS';
+    default:
+      return undefined;
+  }
+}
+
+/** The key of a reloption `DefElem`, keeping the parser's `toast.` namespace in the name. */
+function storageParameterKey(option: DefElem): string {
+  const name = option.defname ?? 'option';
+  return option.defnamespace === undefined || option.defnamespace === ''
+    ? name
+    : `${option.defnamespace}.${name}`;
+}
+
+/** An empty option map is the absent default and never reaches the model. */
+function canonicalStorageParameters(
+  parameters: Readonly<Record<string, string>>,
+): Record<string, string> | undefined {
+  return Object.keys(parameters).length === 0 ? undefined : { ...parameters };
+}
+
+/**
+ * Reads one option list — `CreateStmt.options` or an `AT_SetRelOptions` `List` — into its textual
+ * values. A repeated key is flagged and the WHOLE map is dropped: PostgreSQL's
+ * `parse_one_reloption` rejects duplicates, so no last-wins value is invented. Every fail-closed
+ * case names its key and the whole-map loss. A bare unquoted `DEFAULT` is a RESET; a quoted
+ * `'default'` cannot be told apart from a real value in the AST and is therefore flagged.
+ */
+function readRelationOptions(
+  statement: ParsedStatement,
+  identity: string,
+  options: readonly Node[],
+  diagnostics: PositionedDiagnostic[],
+): RelationOptionUpdate | undefined {
+  const result: RelationOptionUpdate = { set: {}, reset: [] };
+  for (const item of options) {
+    if (!('DefElem' in item)) {
+      diagnostics.push(
+        relOptionFlag(
+          statement,
+          identity,
+          `storage option on ${identity} has no locatable value in the source; dropping all storage parameters from ${identity}`,
+        ),
+      );
+      return undefined;
+    }
+    const option = item.DefElem;
+    const key = storageParameterKey(option);
+    if (Object.hasOwn(result.set, key) || result.reset.includes(key)) {
+      diagnostics.push(
+        relOptionFlag(
+          statement,
+          identity,
+          `duplicate storage parameter ${key} on ${identity} is not representable; dropping all storage parameters from ${identity}`,
+        ),
+      );
+      return undefined;
+    }
+    const spelling = relOptionSpelling(statement.sql, option);
+    if (spelling === 'reset') {
+      result.reset.push(key);
+      continue;
+    }
+    if (spelling === 'quoted-default') {
+      diagnostics.push(
+        relOptionFlag(
+          statement,
+          identity,
+          `quoted 'default' storage parameter ${key} on ${identity} is not representable; dropping all storage parameters from ${identity}`,
+        ),
+      );
+      return undefined;
+    }
+    if (spelling === 'unlocatable') {
+      diagnostics.push(
+        relOptionFlag(
+          statement,
+          identity,
+          `storage parameter ${key} on ${identity} has no locatable value in the source; dropping all storage parameters from ${identity}`,
+        ),
+      );
+      return undefined;
+    }
+    const value = relOptionValueText(option.arg);
+    if (value === undefined) {
+      diagnostics.push(
+        relOptionFlag(
+          statement,
+          identity,
+          `storage parameter ${key} on ${identity} has an unspellable value; dropping all storage parameters from ${identity}`,
+        ),
+      );
+      return undefined;
+    }
+    result.set[key] = value;
+  }
+  return result;
+}
+
+/** One option list's net effect: keys to set and keys an unquoted `DEFAULT` resets. */
+interface RelationOptionUpdate {
+  readonly set: Record<string, string>;
+  readonly reset: string[];
+}
+
+/** A flag naming the whole option map's loss, with the statement's own source position. */
+function relOptionFlag(
+  statement: ParsedStatement,
+  identity: string,
+  message: string,
+): PositionedDiagnostic {
+  return {
+    offset: statement.start.offset,
+    diagnostic: {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: identity,
+      message,
+      position: statement.start,
+    },
+  };
+}
+
+/**
+ * How one reloption's value is written in the source. `DefElem.location` points at the option
+ * name and a `String` argument carries no location, so the unquoted/quoted `default` distinction
+ * is only recoverable by scanning the raw SQL from the name to the value — skipping trivia,
+ * quoted spans and comments. Exported for the unit tests that pin the three spellings.
+ */
+export type RelOptionSpelling = 'value' | 'reset' | 'quoted-default' | 'unlocatable';
+
+export function relOptionSpelling(sql: string, option: DefElem): RelOptionSpelling {
+  const location = option.location;
+  if (location === undefined || location < 0) return 'unlocatable';
+  let cursor = skipTrivia(sql, byteOffsetToUtf16(sql, location));
+  if (sql[cursor] === '"') {
+    cursor = quotedSpanEnd(sql, cursor);
+  } else {
+    const name = readBareIdentifier(sql, cursor);
+    if (name === undefined) return 'unlocatable';
+    cursor = name.end;
+  }
+  const equals = findRelOptionEquals(sql, cursor);
+  if (equals === null) return 'unlocatable';
+  const valueAt = skipTrivia(sql, equals + 1);
+  if (quotedLiteralAt(sql, valueAt) !== undefined) {
+    // The parser has already decoded plain, `E'…'` and `U&'…' UESCAPE '…'` spellings into the
+    // same String node. Classify from that decoded value: a spelling decoder cannot see a
+    // custom UESCAPE character and would silently turn a RESET into a stored literal.
+    const arg = option.arg;
+    return arg !== undefined && 'String' in arg && arg.String.sval?.toLowerCase() === 'default'
+      ? 'quoted-default'
+      : 'value';
+  }
+  const word = readBareIdentifier(sql, valueAt);
+  if (word !== undefined && word.value.toLowerCase() === 'default') {
+    const after = skipTrivia(sql, word.end);
+    if (after >= sql.length || sql[after] === ',' || sql[after] === ')') return 'reset';
+  }
+  return 'value';
+}
+
+/**
+ * The opening quote of a plain, `E` or `U&` single-quoted literal starting at `start`, or
+ * `undefined` when the value span begins with something else (a bare keyword, a number, an
+ * identifier). This span check is what separates a bare `DEFAULT` RESET from a quoted literal:
+ * the parser decodes both to the same `String` node. A custom `UESCAPE` character needs no
+ * decoder here — the parser has already decoded the literal by the time `relOptionSpelling` runs.
+ */
+function quotedLiteralAt(sql: string, start: number): number | undefined {
+  let quoteAt = start;
+  const prefix = sql[start]?.toUpperCase();
+  if (prefix === 'E' && sql[start + 1] === "'") {
+    quoteAt = start + 1;
+  } else if (prefix === 'U' && sql[start + 1] === '&' && sql[start + 2] === "'") {
+    quoteAt = start + 2;
+  }
+  return sql[quoteAt] === "'" ? quoteAt : undefined;
+}
+
+/** The first `=` after an option name, before the option list's `,` or `)`, outside lexical spans. */
+function findRelOptionEquals(sql: string, from: number): number | null {
+  for (let index = from; index < sql.length;) {
+    const skipped = skipLexicalSpan(sql, index);
+    if (skipped !== undefined && skipped > index) {
+      index = skipped;
+      continue;
+    }
+    const character = sql[index]!;
+    if (character === '=') return index;
+    if (character === ',' || character === ')') return null;
+    index += 1;
+  }
+  return null;
+}
+
+/** A reloption argument as PostgreSQL's textual value, or `undefined` when it cannot be spelled. */
+export function relOptionValueText(node: Node | undefined): string | undefined {
+  if (node === undefined) return undefined;
+  if ('Integer' in node) return String(node.Integer.ival ?? 0);
+  if ('Float' in node) return node.Float.fval;
+  if ('Boolean' in node) return node.Boolean.boolval === true ? 'true' : 'false';
+  if ('String' in node) return node.String.sval;
+  if ('BitString' in node) return node.BitString.bsval;
+  if ('A_Const' in node) return constantText(node);
+  return undefined;
 }
 
 /**
@@ -2793,6 +3206,7 @@ function translateAlterTable(
       tableDraft,
       diagnostics,
       context,
+      alter.objtype,
     );
   }
 }
@@ -2804,7 +3218,40 @@ function translateAlterTableCommand(
   draft: TableDraft,
   diagnostics: PositionedDiagnostic[],
   context: AlterTableContext,
+  objectType: string | undefined,
 ): void {
+  // Storage parameters belong to `OBJECT_TABLE` only: a view or matview `SET (...)` falls through
+  // to the generic skip and never creates a phantom table's option map.
+  if (
+    objectType === 'OBJECT_TABLE' &&
+    (command.subtype === 'AT_SetRelOptions' || command.subtype === 'AT_ResetRelOptions')
+  ) {
+    const items =
+      command.def !== undefined && 'List' in command.def ? (command.def.List.items ?? []) : [];
+    if (command.subtype === 'AT_SetRelOptions') {
+      const update = readRelationOptions(statement, identity, items, diagnostics);
+      if (update === undefined) {
+        draft.storageParameters = undefined;
+      } else {
+        const next: Record<string, string> = {
+          ...(draft.storageParameters ?? {}),
+          ...update.set,
+        };
+        for (const key of update.reset) delete next[key];
+        draft.storageParameters = canonicalStorageParameters(next);
+      }
+    } else {
+      const removed = new Set<string>();
+      for (const item of items) {
+        if ('DefElem' in item) removed.add(storageParameterKey(item.DefElem));
+      }
+      const next: Record<string, string> = { ...(draft.storageParameters ?? {}) };
+      for (const key of removed) delete next[key];
+      draft.storageParameters = canonicalStorageParameters(next);
+    }
+    return;
+  }
+
   // The four row-security commands carry no `def`, so they must be handled before any
   // definition-based branch and before the generic skip (which would name them as unsupported).
   if (
@@ -5435,6 +5882,7 @@ function getOrCreateTable(
     exclusionBackingNames: new Set<string>(),
     policies: [],
     privileges: [],
+    generatedPositions: new Map<string, SourcePosition>(),
   };
   tables.set(key, draft);
   return draft;
@@ -5644,6 +6092,7 @@ function finalizeTable(draft: TableDraft): Table {
   const rowLevelSecurity = canonicalRowLevelSecurity(draft.rowLevelSecurity);
   if (rowLevelSecurity !== undefined) table.rowLevelSecurity = rowLevelSecurity;
   if (draft.persistence !== undefined) table.persistence = draft.persistence;
+  if (draft.storageParameters !== undefined) table.storageParameters = draft.storageParameters;
   if (draft.owner !== undefined) table.owner = draft.owner;
   if (draft.privileges.length > 0) table.privileges = canonicalGrants(draft.privileges);
   if (draft.comment !== undefined) table.comment = draft.comment;

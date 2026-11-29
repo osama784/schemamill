@@ -3290,3 +3290,151 @@ test('serializeModel collapses a PUBLIC-first mixed role list to the default rol
   };
   assert.deepEqual(written.tables[0]?.policies[0]?.roles, []);
 });
+
+// ---- Workstream 1: generated columns and storage parameters in the workspace ----
+
+/** A minimal model payload with one column, optionally carrying the new members. */
+function persistencePayload(
+  column: Record<string, unknown> = {},
+  table: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    tables: [
+      tablePayload({
+        columns: [{ name: 'id', type: 'integer', notNull: false, ...column }],
+        ...table,
+      }),
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+}
+
+test('resolveWorkspace reads generated columns and storage parameters written literally', async (t) => {
+  const model = await resolvePayloadOk(
+    t,
+    persistencePayload(
+      {
+        generated: { expression: 'id * 2', stored: true },
+      },
+      {
+        storageParameters: {
+          fillfactor: '70',
+          'toast.autovacuum_enabled': 'false',
+        },
+      },
+    ),
+  );
+
+  assert.deepEqual(model.tables[0]?.columns[0]?.generated, {
+    expression: 'id * 2',
+    stored: true,
+  });
+  assert.deepEqual(model.tables[0]?.storageParameters, {
+    fillfactor: '70',
+    'toast.autovacuum_enabled': 'false',
+  });
+});
+
+test('a pre-slice model without generated or storageParameters reads unchanged', async (t) => {
+  const model = await resolvePayloadOk(t, persistencePayload());
+
+  assert.equal('generated' in model.tables[0]!.columns[0]!, false);
+  assert.equal('storageParameters' in model.tables[0]!, false);
+});
+
+test('an absent or empty storage-parameter map reads as no options', async (t) => {
+  const absent = await resolvePayloadOk(t, persistencePayload());
+  const empty = await resolvePayloadOk(t, persistencePayload({}, { storageParameters: {} }));
+
+  assert.equal('storageParameters' in absent.tables[0]!, false);
+  assert.equal('storageParameters' in empty.tables[0]!, false);
+  assert.equal(serializeModel(empty).includes('storageParameters'), false);
+});
+
+test('serializeModel sorts storage-parameter keys and keeps generated key order', async (t) => {
+  const model = await resolvePayloadOk(
+    t,
+    persistencePayload(
+      {
+        generated: { expression: 'id * 2', stored: false },
+      },
+      {
+        storageParameters: {
+          'toast.autovacuum_enabled': 'false',
+          fillfactor: '70',
+          autovacuum_enabled: 'true',
+        },
+      },
+    ),
+  );
+  const written = JSON.parse(serializeModel(model)) as {
+    tables: Array<{
+      columns: Array<Record<string, unknown>>;
+      storageParameters: Record<string, string>;
+    }>;
+  };
+
+  assert.deepEqual(Object.keys(written.tables[0]!.columns[0]!), [
+    'name',
+    'type',
+    'notNull',
+    'generated',
+  ]);
+  assert.deepEqual(written.tables[0]!.columns[0]!.generated, {
+    expression: 'id * 2',
+    stored: false,
+  });
+  assert.deepEqual(Object.keys(written.tables[0]!.storageParameters), [
+    'autovacuum_enabled',
+    'fillfactor',
+    'toast.autovacuum_enabled',
+  ]);
+});
+
+test('resolveWorkspace fails closed on generated plus DEFAULT', async (t) => {
+  const diagnostic = await resolvePayload(
+    t,
+    persistencePayload({
+      default: '0',
+      generated: { expression: 'id * 2', stored: true },
+    }),
+  );
+
+  assert.equal(diagnostic.code, 'workspace-model-invalid');
+  assert.match(
+    diagnostic.message,
+    /tables\[0\]\.columns\[0\]\.generated is a generated column and cannot carry default/,
+  );
+});
+
+test('resolveWorkspace fails closed on malformed generated and storage-parameter shapes', async (t) => {
+  const unknownKey = await resolvePayload(
+    t,
+    persistencePayload({ generated: { expression: 'id * 2', stored: true, extra: true } }),
+  );
+  assert.equal(unknownKey.code, 'workspace-model-invalid');
+  assert.match(unknownKey.message, /unknown field tables\[0\]\.columns\[0\]\.generated\.extra/);
+
+  const badStored = await resolvePayload(
+    t,
+    persistencePayload({ generated: { expression: 'id * 2', stored: 'yes' } }),
+  );
+  assert.equal(badStored.code, 'workspace-model-invalid');
+  assert.match(badStored.message, /tables\[0\]\.columns\[0\]\.generated\.stored is not a boolean/);
+
+  const nonStringValue = await resolvePayload(
+    t,
+    persistencePayload({}, { storageParameters: { fillfactor: 70 } }),
+  );
+  assert.equal(nonStringValue.code, 'workspace-model-invalid');
+  assert.match(
+    nonStringValue.message,
+    /tables\[0\]\.storageParameters\.fillfactor is not a string/,
+  );
+
+  const arrayValue = await resolvePayload(t, persistencePayload({}, { storageParameters: [] }));
+  assert.equal(arrayValue.code, 'workspace-model-invalid');
+  assert.match(arrayValue.message, /tables\[0\]\.storageParameters is not an object/);
+});

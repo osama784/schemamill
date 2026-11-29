@@ -10,6 +10,7 @@ import type {
   ExtensionFieldChange,
   ExtensionIdentity,
   ForeignKey,
+  GeneratedColumn,
   Grant,
   ObjectPrivilegeTarget,
   Hazard,
@@ -70,7 +71,8 @@ import { assertNever, serializeIndexElement } from '@schemamill/core';
  * lists its policies after its indexes and its row-level-security state after them, each policy
  * spelling out command, permissive flag, roles (`PUBLIC` for the empty list), and both opaque
  * expressions with `(none)` for a missing one; a policy change keeps its name and shows the whole
- * before/after payload, and a row-level-security change shows both bits. A plan
+ * before/after payload, and a row-level-security change shows both bits. A table's storage
+ * parameters, when present, print as one sorted `key = value` line. A plan
  * renders as a numbered header
  * and one line per step: a plan that is a single transactional group covering every step
  * reads `N steps in one transaction:` (singular `1 step in one transaction:`); a plan whose
@@ -82,8 +84,8 @@ import { assertNever, serializeIndexElement } from '@schemamill/core';
  * constraint's attributes. A hazards
  * block renders as a `Hazards:` header and one two-space-indented
  * `step <n> <kind> <entity>: <clause>` line per hazard, numbered by the step it belongs to, in
- * the payload's order; the entity names the sequence (`schema.name`), the identity column
- * (`schema.table.column`), or the table (`schema.table`) the hazard belongs to, and each
+ * the payload's order; the entity names the sequence (`schema.name`), the identity or generated
+ * column (`schema.table.column`), or the table (`schema.table`) the hazard belongs to, and each
  * clause states the failure PostgreSQL would hit at apply, the failure it may hit, or the
  * certain cost it pays. SQL is not rendered here: the `plan` command prints the plan, then the
  * hazards block when the analysis finds any, then `renderSql`'s output, blank-line separated.
@@ -180,6 +182,7 @@ function formatEntity(entity: HazardEntity): string {
     case 'sequence':
       return formatIdentity(entity.sequence);
     case 'identity-column':
+    case 'generated-column':
       return `${formatIdentity(entity.table)}.${entity.column}`;
     case 'table':
       return formatIdentity(entity.table);
@@ -232,6 +235,8 @@ function formatHazard(hazard: Hazard): string {
       return `${formatBoundField(hazard.field, true)} ${hazard.before} → ${hazard.after} — may fail at apply; PostgreSQL cross-checks the sequence's current value against the tightened bound, and sequence state is not modeled.`;
     case 'table-rewrite':
       return `${hazard.persistence === undefined ? 'SET LOGGED' : 'SET UNLOGGED'} rewrites the table under an ACCESS EXCLUSIVE lock.`;
+    case 'generated-column-rewrite':
+      return `generated column ${formatEntity(hazard.entity)} is dropped and re-added — the rewrite loses its stored rows.`;
     case 'render-refusal': {
       const entity = hazard.entity;
       if (entity.kind === 'unsupported-declaration') {
@@ -340,6 +345,9 @@ function formatTable(sign: string, table: Table): string {
   if (table.rowLevelSecurity !== undefined) {
     const { enabled, forced } = table.rowLevelSecurity;
     lines.push(`    row-level security enabled ${enabled}, forced ${forced}`);
+  }
+  if (table.storageParameters !== undefined) {
+    lines.push(`    storage parameters ${formatStorageParameters(table.storageParameters)}`);
   }
   if (table.owner !== undefined) lines.push(`    owner ${formatPresent(table.owner)}`);
   for (const grant of table.privileges ?? []) lines.push(`    grant ${formatGrant(grant)}`);
@@ -514,6 +522,8 @@ function formatTableChange(change: TableChange): string {
           change.after?.forced,
         )}`
       );
+    case 'storage-parameters-changed':
+      return `storage parameters ${formatStorageParameters(change.before)} → ${formatStorageParameters(change.after)}`;
     case 'persistence-changed':
       return `persistence ${formatPersistence(change.before)} → ${formatPersistence(change.after)}`;
     case 'owner-changed':
@@ -548,6 +558,11 @@ function formatStep(step: Step): string {
       return step.name === undefined
         ? `${formatIdentity(step.table)}.${step.column}`
         : `${formatIdentity(step.table)}.${step.column} (${step.name})`;
+    case 'alter-storage-parameters':
+      return `${formatIdentity(step.table)}: storage parameters set [${Object.keys(step.set)
+        .sort()
+        .map((key) => `${key} = ${step.set[key]}`)
+        .join(', ')}] reset [${[...step.reset].sort().join(', ')}]`;
     case 'alter-persistence':
       return `${formatIdentity(step.table)}: persistence ${formatPersistence(step.persistence)}`;
     case 'add-identity':
@@ -654,10 +669,11 @@ function formatIdentity(identity: TableIdentity): string {
 
 /**
  * A column as `<name> <type>` plus, when present, `collation <c>`, `storage <word>`, and
- * `compression <word>`, then ` NOT NULL`, ` DEFAULT <default>`, and, when it carries one,
- * a compact `identity: GENERATED …` clause naming the generation mode. The identity
- * descriptor's sequence name and options are not spelled out here; a changed column's
- * identity options get their own `identity:` sub-lines.
+ * `compression <word>`, then ` NOT NULL`, ` DEFAULT <default>`, a compact
+ * `generated AS (<expression>) STORED|VIRTUAL` clause for a generated column, and, when it
+ * carries one, a compact `identity: GENERATED …` clause naming the generation mode. The
+ * identity descriptor's sequence name and options are not spelled out here; a changed
+ * column's identity options get their own `identity:` sub-lines.
  */
 function formatColumn(column: Column): string {
   const nameAndType = [column.name, formatPresent(column.type)]
@@ -670,6 +686,9 @@ function formatColumn(column: Column): string {
   if (column.notNull) clauses.push('NOT NULL');
   if (column.default !== undefined) {
     clauses.push(`DEFAULT ${formatPresent(column.default)}`);
+  }
+  if (column.generated !== undefined) {
+    clauses.push(`generated ${formatGenerated(column.generated)}`);
   }
   if (column.identity !== undefined) {
     clauses.push(`identity: GENERATED ${formatGeneration(column.identity.generated)}`);
@@ -962,6 +981,19 @@ function formatColumnFields(fields: readonly ColumnFieldChange[]): string {
   return fields.map(formatColumnField).join(', ');
 }
 
+/** A storage-parameter map as sorted `key = value` prose. */
+function formatStorageParameters(parameters: Readonly<Record<string, string>>): string {
+  const entries = Object.keys(parameters)
+    .sort()
+    .map((key) => `${key} = ${parameters[key]}`);
+  return entries.length === 0 ? '(none)' : `[${entries.join(', ')}]`;
+}
+
+/** One generation descriptor as compact prose. */
+function formatGenerated(generated: GeneratedColumn): string {
+  return `AS (${generated.expression}) ${generated.stored ? 'STORED' : 'VIRTUAL'}`;
+}
+
 /**
  * One column field change; `default`, `notNullName`, `collation`, `storage`, `compression`, and
  * `statisticsTarget` name the absent side `(none)`.
@@ -976,6 +1008,10 @@ function formatColumnField(field: ColumnFieldChange): string {
       return `not null name ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
     case 'default':
       return `default ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'generated':
+      return `generated ${formatOptional(
+        field.before === undefined ? undefined : formatGenerated(field.before),
+      )} → ${formatOptional(field.after === undefined ? undefined : formatGenerated(field.after))}`;
     case 'collation':
       return `collation ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
     case 'storage':

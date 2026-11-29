@@ -9,9 +9,11 @@ import {
   extractCollationText,
   policyFromStatement,
   readCreateExtensionOptions,
+  relOptionSpelling,
+  relOptionValueText,
   storeComment,
 } from './import.ts';
-import { ddlImporter, importDump } from './index.ts';
+import { ddlImporter, importDump, renderSql } from './index.ts';
 import { parseDump, type ParsedStatement } from './parse.ts';
 
 /** Kind, code, and object of a diagnostic, with `object` omitted for errors. */
@@ -7066,4 +7068,421 @@ test('a repeated CREATE TABLE clears policies and row-level security state', asy
     table.columns.map((column) => column.name),
     ['id', 'name'],
   );
+});
+
+// ---- Workstream 1: modeled generated columns and table storage parameters, precise flags ----
+
+test('imports a STORED generated column with an opaque, whitespace-normalized expression', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    id integer,`,
+      `    doubled integer GENERATED ALWAYS AS (id * 2) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.columns[1]?.generated, { expression: 'id * 2', stored: true });
+});
+
+test('slices a generated expression across nested parens, quoted strings and comments', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    id integer,`,
+      `    label text GENERATED ALWAYS AS (concat('x)', 'y') || /* ) */ (id::text)) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.columns[1]?.generated, {
+    expression: "concat('x)','y') ||(id::text)",
+    stored: true,
+  });
+});
+
+test('reads PG18 virtual generated columns from generated_kind, never generated_when', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    id integer,`,
+      `    bare integer GENERATED ALWAYS AS (id + 1),`,
+      `    virt integer GENERATED ALWAYS AS (id + 2) VIRTUAL,`,
+      `    kept integer GENERATED ALWAYS AS (id + 3) STORED,`,
+      `    ident bigint GENERATED ALWAYS AS IDENTITY`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      undefined,
+      { expression: 'id + 1', stored: false },
+      { expression: 'id + 2', stored: false },
+      { expression: 'id + 3', stored: true },
+      undefined,
+    ],
+  );
+  // `GENERATED … AS IDENTITY` uses generated_when but is not a generated column.
+  assert.ok(table.columns[4]?.identity !== undefined);
+});
+
+test('flags an impossible generated column that also carries DEFAULT', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer DEFAULT 5 GENERATED ALWAYS AS (a * 2) STORED);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'dropped generated column expression with DEFAULT on public.t.a from public.t',
+    },
+  ]);
+  // Both sides of the impossible combination are dropped, never stored together.
+  assert.equal('default' in table.columns[0]!, false);
+  assert.equal('generated' in table.columns[0]!, false);
+});
+
+test('flags a virtual generated column backing an index, unique or primary key', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    a integer GENERATED ALWAYS AS (1),`,
+      `    b integer,`,
+      `    PRIMARY KEY (a),`,
+      `    UNIQUE (a)`,
+      `);`,
+      `CREATE INDEX t_a_idx ON public.t (a);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'virtual generated column a on public.t cannot back an index, unique or primary key',
+    },
+  ]);
+  assert.deepEqual(table.columns[0]?.generated, { expression: '1', stored: false });
+  assert.equal('primaryKey' in table, false);
+  assert.deepEqual(table.uniqueConstraints, []);
+  assert.deepEqual(table.indexes, []);
+});
+
+test('flags a generated expression that references another generated column', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer GENERATED ALWAYS AS (1) STORED, b integer GENERATED ALWAYS AS (a + 1) STORED);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'generated column b on public.t references another generated column',
+    },
+  ]);
+  // The flag records the loss; both columns still import with their opaque expressions.
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      { expression: '1', stored: true },
+      { expression: 'a + 1', stored: true },
+    ],
+  );
+});
+
+test('does not flag an unquoted token matching a case-sensitive quoted generated sibling', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    "A" integer GENERATED ALWAYS AS (1) STORED,`,
+      `    a integer,`,
+      `    b integer GENERATED ALWAYS AS (a + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  // `b` reads the non-generated lowercase `a`; the quoted generated `"A"` is a different column.
+  assert.deepEqual(diagnostics, []);
+  assert.equal(table.columns[2]?.generated?.expression, 'a + 1');
+});
+
+test('flags an expression naming an exactly-cased quoted generated sibling', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    "A" integer GENERATED ALWAYS AS (1) STORED,`,
+      `    "B" integer GENERATED ALWAYS AS ("A" + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'generated column B on public.t references another generated column',
+    },
+  ]);
+  assert.equal(table.columns[1]?.generated?.expression, '"A" + 1');
+});
+
+test('does not flag generated expressions naming a non-generated sibling or a string', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    a integer,`,
+      `    b integer GENERATED ALWAYS AS (a + 1) STORED,`,
+      `    c integer GENERATED ALWAYS AS (length('a') + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      undefined,
+      { expression: 'a + 1', stored: true },
+      { expression: "length('a') + 1", stored: true },
+    ],
+  );
+});
+
+test('keeps a primary key on a STORED generated column without a flag', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer GENERATED ALWAYS AS (1) STORED PRIMARY KEY);`,
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.primaryKey, { columns: ['a'] });
+  assert.deepEqual(table.columns[0]?.generated, { expression: '1', stored: true });
+});
+
+test('emits precise flags for typed tables, ON COMMIT modes and temporary persistence', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE public.typed OF public.mytype;`,
+      `CREATE TEMPORARY TABLE public.drop_commit (id integer) ON COMMIT DROP;`,
+      `CREATE TEMPORARY TABLE public.delete_commit (id integer) ON COMMIT DELETE ROWS;`,
+      `CREATE TEMPORARY TABLE public.preserve_commit (id integer) ON COMMIT PRESERVE ROWS;`,
+      `CREATE TEMPORARY TABLE public.plain_temp (id integer);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(
+    diagnostics.map((diagnostic) => diagnostic.message),
+    [
+      'dropped typed-table definition OF public.mytype from public.typed',
+      'dropped all columns derived from the unmodeled composite type OF public.mytype from public.typed',
+      'dropped temporary-table persistence from public.drop_commit',
+      'dropped ON COMMIT DROP from public.drop_commit',
+      'dropped temporary-table persistence from public.delete_commit',
+      'dropped ON COMMIT DELETE ROWS from public.delete_commit',
+      'dropped temporary-table persistence from public.preserve_commit',
+      'dropped ON COMMIT PRESERVE ROWS from public.preserve_commit',
+      'dropped temporary-table persistence from public.plain_temp',
+    ],
+  );
+  assert.ok(diagnostics.every((diagnostic) => diagnostic.kind === 'flag'));
+  assert.ok(diagnostics.every((diagnostic) => diagnostic.code === 'unsupported-attribute'));
+  const typed = model.tables.find((table) => table.name === 'typed');
+  assert.deepEqual(typed?.columns, []);
+});
+
+test('imports CREATE TABLE storage parameters with namespaces and textual values', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (id integer) WITH (fillfactor = 70, toast.autovacuum_enabled = false, autovacuum_vacuum_scale_factor = 0.1);`,
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.storageParameters, {
+    autovacuum_vacuum_scale_factor: '0.1',
+    fillfactor: '70',
+    'toast.autovacuum_enabled': 'false',
+  });
+});
+
+test('applies ALTER TABLE SET and RESET storage parameters in statement order', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = 80, toast.autovacuum_enabled = true);`,
+      `ALTER TABLE public.t SET (fillfactor = DEFAULT);`,
+      `ALTER TABLE public.t RESET (toast.autovacuum_enabled);`,
+      `ALTER TABLE public.t SET (autovacuum_analyze_scale_factor = 0.05);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.storageParameters, { autovacuum_analyze_scale_factor: '0.05' });
+});
+
+test('flags a duplicate storage parameter and drops the whole option map', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (id integer) WITH (fillfactor = 70, fillfactor = 80, autovacuum_enabled = true);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        'duplicate storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t',
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test('flags a quoted DEFAULT storage-parameter value and drops every parameter', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (toast.autovacuum_enabled = 'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter toast.autovacuum_enabled on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags an E'default' storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = E'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags a U&'default' storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = U&'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags a U&'…' UESCAPE-quoted default storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = U&'!0064efault' UESCAPE '!');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+  const emptyModel: Model = { tables: [], sequences: [], views: [], extensions: [] };
+  const model: Model = { ...emptyModel, tables: [table] };
+  const sql = renderSql(plan(emptyModel, model));
+  assert.equal(sql.includes("fillfactor = 'default'"), false, `no quoted default in ${sql}`);
+});
+
+test('a raw-SQL scan distinguishes unquoted DEFAULT, quoted default and unlocatable options', async () => {
+  const { statements } = await parseDump(
+    `ALTER TABLE public.t SET (a = DEFAULT, b = 'default', c = 5);`,
+  );
+  const statement = statements[0];
+  assert.ok(statement !== undefined, 'the statement parses');
+  const node = statement.result.stmts?.[0]?.stmt;
+  assert.ok(node !== undefined && 'AlterTableStmt' in node, 'an ALTER TABLE parses');
+  const command = node.AlterTableStmt.cmds?.[0];
+  assert.ok(command !== undefined && 'AlterTableCmd' in command, 'the command parses');
+  const list = command.AlterTableCmd.def;
+  assert.ok(list !== undefined && 'List' in list, 'the option list parses');
+  const options = (list.List.items ?? []).map((item) => {
+    assert.ok('DefElem' in item, 'each item is a DefElem');
+    return item.DefElem;
+  });
+
+  assert.deepEqual(
+    options.map((option) => relOptionSpelling(statement.sql, option)),
+    ['reset', 'quoted-default', 'value'],
+  );
+  assert.equal(relOptionSpelling(statement.sql, { defname: 'x' }), 'unlocatable');
+  assert.equal(relOptionValueText({ FuncCall: {} }), undefined);
+  assert.equal(relOptionValueText({ Integer: { ival: 70 } }), '70');
+});
+
+test('does not create storage parameters from ALTER VIEW or ALTER MATERIALIZED VIEW SET', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE VIEW public.v AS SELECT 1;`,
+      `CREATE MATERIALIZED VIEW public.mv AS SELECT 1;`,
+      `ALTER VIEW public.v SET (fillfactor = 70);`,
+      `ALTER MATERIALIZED VIEW public.mv SET (fillfactor = 70);`,
+    ].join('\n'),
+  );
+
+  assert.equal(model.tables.length, 0);
+  assert.deepEqual(
+    diagnostics
+      .map((diagnostic) => diagnostic.message)
+      .filter((message) => message.startsWith('skipped ALTER')),
+    ['skipped ALTER VIEW public.v', 'skipped ALTER MATERIALIZED VIEW public.mv'],
+  );
+});
+
+test('keeps SET TABLESPACE outside the imported storage parameters', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET TABLESPACE pg_default;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.storageParameters, { fillfactor: '70' });
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0]!.message, /AT_SetTableSpace/);
+  assert.equal(diagnostics[0]!.kind, 'skip');
 });

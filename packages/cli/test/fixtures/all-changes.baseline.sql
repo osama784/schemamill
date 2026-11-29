@@ -46,7 +46,7 @@ CREATE TABLE public.kept (
     removed text,
     metric integer,
     note text DEFAULT 'old'
-);
+) WITH (fillfactor = 70);
 
 CREATE TABLE public.pk_added (
     id integer NOT NULL,

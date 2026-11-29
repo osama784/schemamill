@@ -243,6 +243,43 @@ test('the row-level-security scene plans same-phase policies and omits catalog i
   );
 });
 
+/**
+ * The persistence-attributes scene's non-live half is checkable on every `pnpm test` run: the
+ * scene exists, it pins the three catalog families the live harness reads, and it makes no
+ * catalog-introspection claim because catalog parity for these attributes is deferred. The
+ * catalog values themselves need `SCHEMAMILL_TEST_PG_URL` and are asserted only in the gated loop.
+ */
+test('the persistence-attributes scene pins catalog facts and omits catalog introspection', () => {
+  const scene = scenes.find((candidate) => candidate.name === 'persistence-attributes');
+  assert.ok(scene !== undefined, 'the persistence-attributes scene is part of the live corpus');
+  assert.equal(
+    scene.introspection,
+    undefined,
+    'catalog introspection of persistence attributes is deferred',
+  );
+
+  const checks = [
+    ...(scene.baselineChecks ?? []),
+    ...(scene.targetChecks ?? []),
+    ...(scene.checks ?? []),
+  ];
+  const sql = checks.map((check) => check.sql).join('\n');
+  assert.match(sql, /attgenerated/, 'the scene pins the generated-column catalog flag');
+  assert.match(sql, /pg_get_expr/, 'the scene pins the stored generation expression');
+  assert.match(sql, /reloptions/, 'the scene pins the table storage parameters');
+  assert.ok(
+    checks.some((check) => check.sql.includes('unnest(reloptions)') && /order by/i.test(check.sql)),
+    'the reloptions comparison is order-insensitive',
+  );
+
+  const planned = plan(scene.baseline, scene.target);
+  assert.deepEqual(
+    planned.steps.map((step) => step.kind),
+    ['add-column', 'alter-storage-parameters'],
+    'a generated column is added and storage parameters are set before the phase-13 alter',
+  );
+});
+
 /** The base URI, checked to be a `postgresql:` URI that names a database. */
 function validateBaseUrl(raw: string): string {
   let parsed: URL;

@@ -284,6 +284,7 @@ function collectStepFacts(facts: DeclarationFact[], step: number, planStep: Step
     case 'create-schema':
     case 'drop-table':
     case 'drop-column':
+    case 'alter-storage-parameters':
     case 'alter-persistence':
     case 'add-identity':
     case 'drop-identity':

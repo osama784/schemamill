@@ -1,6 +1,9 @@
 + table app.bad_identity
     id integer NOT NULL identity: GENERATED ALWAYS
 
+~ table public.rewrite
+    ~ column derived: generated AS (id + 1) STORED → AS (id + 2) STORED
+
 + sequence public.bad_cache
     data type bigint
     increment 1
@@ -46,5 +49,6 @@ Hazards:
   step 4 bound-out-of-type-range public.bad_range: MAXVALUE 9999999999 is out of range for sequence data type integer — PostgreSQL rejects this at apply.
   step 5 bounds-inverted public.bad_two: MINVALUE 200 must be less than MAXVALUE 100 — PostgreSQL rejects this at apply.
   step 5 start-out-of-bounds public.bad_two: START 200 is greater than MAXVALUE 100 — PostgreSQL rejects this at apply.
-  step 7 bound-tightened public.kept_seq: max value 1000 → 100 — may fail at apply; PostgreSQL cross-checks the sequence's current value against the tightened bound, and sequence state is not modeled.
-  step 8 cache-nonpositive app.bad_identity.id: CACHE 0 — PostgreSQL rejects this at apply (CACHE (0) must be greater than zero).
+  step 6 generated-column-rewrite public.rewrite.derived: generated column public.rewrite.derived is dropped and re-added — the rewrite loses its stored rows.
+  step 9 bound-tightened public.kept_seq: max value 1000 → 100 — may fail at apply; PostgreSQL cross-checks the sequence's current value against the tightened bound, and sequence state is not modeled.
+  step 10 cache-nonpositive app.bad_identity.id: CACHE 0 — PostgreSQL rejects this at apply (CACHE (0) must be greater than zero).
