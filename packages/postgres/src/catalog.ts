@@ -4,8 +4,8 @@
  * The transport is the `psql` binary — the live harness's choice, so no client-library
  * dependency is added. One `-c` batch carries one `SELECT` returning one `json` document with
  * the `tables`, `columns`, `primaryKeys`, `indexes`, `constraints`, `notNullConstraints`,
- * `sequences`, `views`, and `extensions` sections; `psql` runs a single `-c` batch as one
- * implicit transaction, so the sections share one snapshot. The child
+ * `sequences`, `views`, and `extensions` sections plus a `detected_major` envelope key; `psql`
+ * runs a single `-c` batch as one implicit transaction, so the sections share one snapshot. The child
  * environment's `PGOPTIONS` sets `search_path=''` — the congruence with `pg_dump`, which
  * reads the catalog under the same empty path, so `format_type`'s spelling matches the dumped
  * DDL — and `default_transaction_read_only=on` as read-only posture. The read itself is the
@@ -37,16 +37,19 @@
  * named while the identity still attaches, the constraint attributes the model does not carry
  * are flagged and named, an exclusion constraint is
  * skipped whole, and an index outside the importer's envelope or not valid and ready is
- * skipped and named while one on a non-default tablespace is kept and flagged. Every
- * diagnostic keeps the import module's grammar: `object` is `<schema>.<table>` — for an index
+ * skipped and named while one on a non-default tablespace is kept and flagged. The one soft
+ * envelope field is `detected_major`: a missing or non-integer value flags that version-sensitive
+ * guidance cannot be determined, and a major below the supported floor reports an error, neither
+ * failing the one-snapshot read. Every diagnostic keeps the import module's grammar: `object` is `<schema>.<table>` — for an index
  * or sequence finding, `<schema>.<indexName>` or `<schema>.<sequenceName>`, for an
  * identity-persistence flag `<schema>.<table>`, and for an exclusion skip
  * `<schema>.<table>` (the owning table) — and the column or object, when relevant, is named in `message`;
  * `position` is never set.
  *
- * The pure half, `mapCatalog`, takes the parsed payload to the model and diagnostics; it is
- * exported for the unit suite but deliberately not re-exported from `index.ts`, which carries
- * only the seam binding.
+ * The live read, `introspectLive`, adds the connected server's detected major to the model and
+ * diagnostics; it and its result type `LiveCatalogRead` are re-exported from `index.ts` alongside
+ * the seam binding. The pure half, `mapCatalog`, and the recorded-output seam,
+ * `introspectLiveWith`, are exported for the unit suite but deliberately absent from the barrel.
  */
 
 import { execFile } from 'node:child_process';
@@ -173,6 +176,10 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * the extension name, its install schema, and the extension's `pg_extension` object
  * description. Extensions are not schema objects in the `pg_catalog`/`pg_%` sense, so the read
  * applies no namespace exclusion; the mapper returns the rows in name-only order.
+ *
+ * One envelope key is not a section: `detected_major` is computed inside the same `SELECT` from
+ * `current_setting('server_version_num')::int / 10000`, so detection needs no second `psql` batch
+ * and no separate connection. It is guidance only — it never overrides the declared target.
  *
  * The comment columns are the PostgreSQL catalog's own: `obj_description` for a table,
  * sequence, view, or index (`pg_class`), for a primary key's or unique constraint's backing
@@ -592,17 +599,36 @@ SELECT json_build_object(
       JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = extension.extnamespace
       ORDER BY extension.extname
     ) AS extension_row
-  ), '[]'::json)
+  ), '[]'::json),
+  -- The connected server's major, derived in this one snapshot; guidance only, never an override.
+  'detected_major', current_setting('server_version_num')::int / 10000
 ) AS document
 `.trim();
 
+/** A live read that also carries the connected server's major when the catalog reported one. */
+export interface LiveCatalogRead extends ReadResult<Model, Diagnostic> {
+  readonly detectedMajor?: number;
+}
+
 /**
  * Reads `connection` — a libpq connection URI — into the canonical model, with diagnostics for
- * the catalog state the model does not represent. Throws on transport failure, unparseable
- * output, or a payload-contract violation.
+ * the catalog state the model does not represent and the connected server's detected major.
+ * Throws on transport failure, unparseable output, or a payload-contract violation.
  */
-export async function introspect(connection: string): Promise<ReadResult<Model, Diagnostic>> {
-  const stdout = await runPsql(connection);
+export async function introspectLive(connection: string): Promise<LiveCatalogRead> {
+  return introspectLiveWith(connection, runPsql);
+}
+
+/**
+ * The recorded-output seam: `read` stands in for `psql`, so the unit suite can feed a captured
+ * catalog document through the live read. Exported for that suite only; the barrel exposes just
+ * `introspectLive` and `LiveCatalogRead`.
+ */
+export async function introspectLiveWith(
+  connection: string,
+  read: (connection: string) => Promise<string>,
+): Promise<LiveCatalogRead> {
+  const stdout = await read(connection);
   let payload: unknown;
   try {
     payload = JSON.parse(stdout);
@@ -612,8 +638,15 @@ export async function introspect(connection: string): Promise<ReadResult<Model, 
   return mapCatalog(payload);
 }
 
+/** Reads a live catalog without the detected-major carrier, for the unchanged seam shape. */
+export async function introspect(connection: string): Promise<ReadResult<Model, Diagnostic>> {
+  return introspectLive(connection);
+}
+
 /** The seam binding: a structurally checked `CatalogReader` over a libpq connection URI. */
-export const catalogReader: CatalogReader<string, Model, Diagnostic> = { introspect };
+export const catalogReader: CatalogReader<string, Model, Diagnostic> = {
+  introspect: introspectLive,
+};
 
 /** Spawns `psql` for the one read; a failure carries the exit code and the trimmed stderr. */
 async function runPsql(connection: string): Promise<string> {
@@ -824,6 +857,9 @@ interface ViewRow {
  */
 const LAST_BUILT_IN_EXTENSION_OID = 16383n;
 
+/** The oldest PostgreSQL major this studio supports; a detected major below it is an error. */
+const MIN_DETECTED_MAJOR = 13;
+
 /**
  * One `extensions` row of the payload after validation: the extension's OID as canonical
  * decimal text, its database-unique name, its install schema, and the extension's
@@ -860,7 +896,9 @@ interface SequenceMapping {
  * and never enter `Model.sequences`. Views and materialized views come back in the importer's
  * schema-then-name order, definitions normalized with the importer's canonicalizer. Extensions
  * come back in the importer's name-only order: pg_dump's built-in OID boundary drops the
- * initdb-installed rows, and an empty comment reads as none. Contract
+ * initdb-installed rows, and an empty comment reads as none. The envelope's `detected_major` is
+ * the one soft field: absent or non-integer it flags the missing guidance, below the supported
+ * floor it reports an error, and neither case exposes a detected major. Contract
  * violations throw; only the deferred catalog
  * states become diagnostics, in canonical table order with table-level flags before a table's
  * column flags, columns in attribute order, not-null flags in the same attribute order,
@@ -873,7 +911,7 @@ interface SequenceMapping {
  * by `name ?? ''` exactly as
  * `finalizeTable` sorts the importer's.
  */
-export async function mapCatalog(payload: unknown): Promise<ReadResult<Model, Diagnostic>> {
+export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
   const document = expectObject(payload, 'catalog payload');
   expectFields(document, 'catalog payload', [
     'tables',
@@ -885,6 +923,7 @@ export async function mapCatalog(payload: unknown): Promise<ReadResult<Model, Di
     'sequences',
     'views',
     'extensions',
+    'detected_major',
   ]);
   const tables = expectArray(document, 'tables', 'catalog payload').map((row, index) =>
     parseTableRow(row, `catalog payload.tables[${index}]`),
@@ -1091,7 +1130,8 @@ export async function mapCatalog(payload: unknown): Promise<ReadResult<Model, Di
     .sort(compareExtensionRows)
     .map(extensionFromRow);
 
-  const diagnostics: Diagnostic[] = [];
+  const detected = parseDetectedMajor(document);
+  const diagnostics: Diagnostic[] = detected.diagnostic === undefined ? [] : [detected.diagnostic];
   const modelTables: Table[] = [];
   for (const row of [...tablesByKey.values()].sort(compareTableRows)) {
     const identity: TableIdentity = { schema: row.schema, name: row.name };
@@ -1335,6 +1375,7 @@ export async function mapCatalog(payload: unknown): Promise<ReadResult<Model, Di
   diagnostics.push(...sequenceMapping.diagnostics);
 
   return {
+    ...(detected.detectedMajor === undefined ? {} : { detectedMajor: detected.detectedMajor }),
     model: {
       tables: modelTables,
       sequences: sequenceMapping.sequences,
@@ -1343,6 +1384,39 @@ export async function mapCatalog(payload: unknown): Promise<ReadResult<Model, Di
     },
     diagnostics,
   };
+}
+
+/**
+ * The soft envelope field, read without failing the catalog contract. A missing or non-integer
+ * value leaves guidance unanswered and is flagged with the existing `unsupported-attribute`
+ * code; a major below the supported floor is reported with the existing `parse-failure` code.
+ * Neither case yields a usable detected major, so callers never receive an invalid value.
+ */
+function parseDetectedMajor(document: Record<string, unknown>): {
+  readonly detectedMajor: number | undefined;
+  readonly diagnostic: Diagnostic | undefined;
+} {
+  const value = document['detected_major'];
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return {
+      detectedMajor: undefined,
+      diagnostic: flagDiagnostic(
+        'catalog payload',
+        'catalog read carried no integer detected_major; version-sensitive guidance cannot be determined',
+      ),
+    };
+  }
+  if (value < MIN_DETECTED_MAJOR) {
+    return {
+      detectedMajor: undefined,
+      diagnostic: {
+        kind: 'error',
+        code: 'parse-failure',
+        message: `catalog read detected unsupported PostgreSQL major ${value} (floor is ${MIN_DETECTED_MAJOR})`,
+      },
+    };
+  }
+  return { detectedMajor: value, diagnostic: undefined };
 }
 
 /** The ordinary table a column, key, index, constraint, or not-null row must reference. */

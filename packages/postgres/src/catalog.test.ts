@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { diff } from '@schemamill/core';
 import type { Diagnostic, Index, Model, TableIdentity } from '@schemamill/core';
 
+import * as catalogModule from './catalog.ts';
 import { canonicalizeConstraintNames, canonicalizeIndexNames, mapCatalog } from './catalog.ts';
 import { importDump } from './import.ts';
 
@@ -322,6 +323,7 @@ const payload = (sections: {
   sequences: [],
   views: [],
   extensions: [],
+  detected_major: 16,
   ...sections,
 });
 
@@ -431,7 +433,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
     extensions: [],
   };
 
-  assert.deepEqual(read, { model: expected, diagnostics: [] });
+  assert.deepEqual(read, { detectedMajor: 16, model: expected, diagnostics: [] });
 
   // The four ordering contracts on their own, so a failure names the broken one.
   assert.deepEqual(
@@ -1524,6 +1526,7 @@ test('maps extensions by name with their install schema and comment', async () =
 
   assert.deepEqual(forward, shuffled, 'the mapper does not depend on extension payload order');
   assert.deepEqual(forward, {
+    detectedMajor: 16,
     model: {
       tables: [],
       sequences: [],
@@ -2953,6 +2956,7 @@ test('never sets concurrently, even when a definition states it', async () => {
 
 test('maps an empty catalog to the empty model with no diagnostics', async () => {
   assert.deepEqual(await mapCatalog(payload({})), {
+    detectedMajor: 16,
     model: { tables: [], sequences: [], views: [], extensions: [] },
     diagnostics: [],
   });
@@ -4350,4 +4354,60 @@ test('rejects malformed constraint, primary-key, index, and not-null rows', asyn
   for (const [label, malformed, pattern] of cases) {
     await assert.rejects(() => mapCatalog(malformed), pattern, label);
   }
+});
+
+/**
+ * Feeds a recorded catalog document through the live read's injectable text reader, so the
+ * detection path is exercised without a `psql` binary. The seam is exported from `catalog.ts`
+ * for this suite but is deliberately absent from the package barrel.
+ */
+const liveRead = (document: unknown) => {
+  const catalog = catalogModule as unknown as {
+    introspectLiveWith: (
+      connection: string,
+      read: (connection: string) => Promise<string>,
+    ) => Promise<{
+      readonly detectedMajor?: number;
+      readonly diagnostics: readonly Diagnostic[];
+    }>;
+  };
+  return catalog.introspectLiveWith('postgresql://localhost/schemamill', () =>
+    Promise.resolve(JSON.stringify(document)),
+  );
+};
+
+void test('a live catalog read exposes a recorded detected major', async () => {
+  const read = await liveRead({ ...payload({}), detected_major: 16 });
+  assert.equal(read.detectedMajor, 16);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+void test('a live catalog read flags a missing or non-integer detected major', async () => {
+  // JSON.stringify drops the undefined key, so the recorded document genuinely omits it.
+  const missing: Record<string, unknown> = { ...payload({}), detected_major: undefined };
+  for (const document of [missing, { ...payload({}), detected_major: '16' }]) {
+    const read = await liveRead(document);
+    assert.equal('detectedMajor' in read, false);
+    assert.deepEqual(read.diagnostics, [
+      {
+        kind: 'flag',
+        code: 'unsupported-attribute',
+        object: 'catalog payload',
+        message:
+          'catalog read carried no integer detected_major; version-sensitive guidance cannot be determined',
+      },
+    ]);
+  }
+});
+
+void test('a live catalog read reports a detected major below the supported floor', async () => {
+  const read = await liveRead({ ...payload({}), detected_major: 12 });
+  assert.equal('detectedMajor' in read, false);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'error',
+      code: 'parse-failure',
+      message: 'catalog read detected unsupported PostgreSQL major 12 (floor is 13)',
+    },
+  ]);
 });

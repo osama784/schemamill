@@ -10,7 +10,8 @@ export const version = '0.7.0';
 export const coreVersionUsed = coreVersion;
 
 export { analyzeHazards, hazardAnalyzer } from './hazards.ts';
-export { catalogReader } from './catalog.ts';
+export { catalogReader, introspectLive } from './catalog.ts';
+export type { LiveCatalogRead } from './catalog.ts';
 export {
   collectDeclarationFacts,
   COMPRESSION_DECLARATION_MIN_MAJOR,
