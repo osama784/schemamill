@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { diff } from '@schemamill/core';
+import { diff, plan } from '@schemamill/core';
 import type { Diagnostic, Index, Model, TableIdentity } from '@schemamill/core';
 
 import * as catalogModule from './catalog.ts';
 import { canonicalizeConstraintNames, canonicalizeIndexNames, mapCatalog } from './catalog.ts';
 import { importDump } from './import.ts';
+import { RenderRefusalError, renderSql } from './render.ts';
 
 /**
  * Tests for the live-catalog payload mapper: literal payload fixtures in the dump-importer
@@ -4376,10 +4377,54 @@ const liveRead = (document: unknown) => {
   );
 };
 
+/** A one-column compression reset, for the recorded-payload → detected-major → renderer pin. */
+const compressionResetModel = (compression?: 'pglz'): Model => ({
+  tables: [
+    {
+      schema: 'public',
+      name: 't',
+      columns: [
+        {
+          name: 'c',
+          type: 'text',
+          notNull: false,
+          ...(compression === undefined ? {} : { compression }),
+        },
+      ],
+      foreignKeys: [],
+      uniqueConstraints: [],
+      checkConstraints: [],
+      indexes: [],
+      policies: [],
+    },
+  ],
+  sequences: [],
+  views: [],
+  extensions: [],
+});
+
 void test('a live catalog read exposes a recorded detected major', async () => {
   const read = await liveRead({ ...payload({}), detected_major: 16 });
   assert.equal(read.detectedMajor, 16);
   assert.deepEqual(read.diagnostics, []);
+
+  // The recorded payload crosses both committed seams: the major the live read exposes becomes
+  // the renderer's guidance-only input, while the declared target still decides to refuse. No SQL
+  // is emitted, and the conditional clause names the major the recorded catalog reported.
+  let refusal: unknown;
+  try {
+    renderSql(plan(compressionResetModel('pglz'), compressionResetModel()), {
+      targetVersion: 13,
+      detectedMajor: read.detectedMajor,
+    });
+  } catch (error) {
+    refusal = error;
+  }
+  assert.ok(refusal instanceof RenderRefusalError, 'the compression reset is refused by name');
+  assert.equal(
+    refusal.message,
+    'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer; connected server 16 could accept this form',
+  );
 });
 
 void test('a live catalog read flags a missing or non-integer detected major', async () => {

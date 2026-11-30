@@ -270,6 +270,10 @@ _Avoid_: server version, PG version, dialect, version
 The first PostgreSQL major that can express a declaration the model carries: 18 for a named `NOT NULL` (including a named drop or a `COMMENT ON CONSTRAINT` on the fact) and for `NOT ENFORCED`, 14 for an explicit compression method. A **Target version** below the floor refuses the declaration by name before emitting SQL, and a step-backed instance is reported as a hazard by human `compare`; a declaration on a table the plan never touches still refuses but has no hazard. Inline `STORAGE` has no floor here: the renderer never emits it, and the `ALTER … SET STORAGE` it emits is valid on every supported major.
 _Avoid_: version gate, minimum server version
 
+**Detected major**:
+The PostgreSQL major observed on a connected server when its catalog is read, carried from that one-snapshot read as `LiveCatalogRead.detectedMajor` and handed to `RenderOptions.detectedMajor` when a caller has one. It is guidance only: it may add a clause naming the connected server to a refusal whose guidance depends on it, but it never overrides, defaults into, or is copied from a **Target version**, and it changes no emission or floor decision. A read that cannot determine it leaves it absent with a diagnostic rather than guessing; a major below the supported floor is an error. Distinct from a **Target version**, which is declared offline and is the sole authority for the SQL the renderer emits.
+_Avoid_: server version, PG version, connected server version, live version
+
 **Transaction group**:
 A run of consecutive migration-plan steps that applies as one unit. Transaction-safe steps coalesce into one group; a step PostgreSQL cannot run inside a transaction stands alone. Boundaries are derived from step semantics, never configured by the user. A plan with more than one group displays the group count with one section per group, and its SQL separates the groups with a blank line.
 _Avoid_: batch, transaction block, commit point
