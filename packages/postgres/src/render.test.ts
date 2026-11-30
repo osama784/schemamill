@@ -3052,6 +3052,16 @@ test('the default target refuses both synthesized resets below their floors', ()
     () => renderSql(compressionResetPlan()),
     'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer',
   );
+  // A detected major is guidance only: the refusal still fires, emits no SQL, and keeps the
+  // long-standing message byte-identical when absent. With one, a distinct clause names it.
+  assertRefusal(
+    () => renderSql(compressionResetPlan(), { targetVersion: 13, detectedMajor: 14 }),
+    'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer; connected server 14 could accept this form',
+  );
+  assertRefusal(
+    () => renderSql(compressionResetPlan(), { targetVersion: 13, detectedMajor: 13 }),
+    'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer; connected server 13 also refuses this form',
+  );
 });
 
 test('target 15 refuses the storage reset and renders the compression reset', () => {
@@ -3086,6 +3096,27 @@ test('the reset floors are PostgreSQL 14 for compression and 16 for storage', ()
   assertRefusal(
     () => renderSql(storageResetPlan(), { targetVersion: 13 }),
     'refusing to render for PostgreSQL 13: SET STORAGE DEFAULT on public.t column c needs PostgreSQL 16 or newer',
+  );
+  // The connected server never becomes the emission authority: every target that emits the reset
+  // emits byte-identical SQL with and without the guidance, and the other floors ignore it too.
+  const expected =
+    'BEGIN;\nALTER TABLE ONLY public.t ALTER COLUMN c SET COMPRESSION default;\nCOMMIT;\n';
+  for (const targetVersion of [14, 16, 18, 19]) {
+    const withGuidance = renderSql(compressionResetPlan(), { targetVersion, detectedMajor: 14 });
+    assert.equal(withGuidance, expected);
+    assert.equal(withGuidance, renderSql(compressionResetPlan(), { targetVersion }));
+  }
+  assertRefusal(
+    () => renderSql(storageResetPlan(), { targetVersion: 13, detectedMajor: 14 }),
+    'refusing to render for PostgreSQL 13: SET STORAGE DEFAULT on public.t column c needs PostgreSQL 16 or newer',
+  );
+  const declared = plan(
+    model(),
+    model(table('t', { columns: [column('c', { compression: 'lz4' })] })),
+  );
+  assertRefusal(
+    () => renderSql(declared, { targetVersion: 13, detectedMajor: 14 }),
+    'refusing to render for PostgreSQL 13: COMPRESSION lz4 on public.t column c needs PostgreSQL 14 or newer',
   );
 });
 
@@ -3248,6 +3279,16 @@ test('a target below the floor or not an integer is a plain Error', () => {
     name: 'Error',
     message: 'targetVersion must be a PostgreSQL major of 13 or newer, got 13.5',
   });
+  // A connected-server major is validated the same way when supplied. At target 13 a floor check
+  // would otherwise refuse; at 18 there is no floor check at all. Validation wins in both cases.
+  for (const detectedMajor of [12, 13.5]) {
+    for (const targetVersion of [13, 18]) {
+      assert.throws(() => renderSql(compressionResetPlan(), { targetVersion, detectedMajor }), {
+        name: 'Error',
+        message: `detectedMajor must be a PostgreSQL major of 13 or newer, got ${detectedMajor}`,
+      });
+    }
+  }
   assertRefusal(
     () => renderSql(storageResetPlan(), {}),
     'refusing to render for PostgreSQL 13: SET STORAGE DEFAULT on public.t column c needs PostgreSQL 16 or newer',
