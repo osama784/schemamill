@@ -365,9 +365,12 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
   const views = new Map<string, ViewDraft>();
   const extensions = new Map<string, ExtensionDraft>();
   // Sequence-keyed side state for the owner post-pass: where the latest `OWNED BY` was set, the
-  // create-time findings that wait for the pass, and every table created with a partition spec.
+  // statement-level findings that wait for the pass, an unqualified owner that cannot be bound
+  // until the final tables are known, and every table created with a partition spec. None of it
+  // lives on `SequenceDraft`: the drafts become the public `Sequence` model verbatim.
   const ownerPositions = new Map<string, SourcePosition>();
   const sequenceFindings = new Map<string, PositionedDiagnostic[]>();
+  const unresolvedOwners = new Map<string, UnresolvedOwner>();
   const partitionedTables = new Set<string>();
   const privilegeState: PrivilegeState = { defaultPrivileges: [], sessionAuthorization: undefined };
   for (const statement of parsed.statements) {
@@ -380,6 +383,7 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
       diagnostics,
       ownerPositions,
       sequenceFindings,
+      unresolvedOwners,
       partitionedTables,
       privilegeState,
     );
@@ -391,6 +395,7 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
     partitionedTables,
     ownerPositions,
     sequenceFindings,
+    unresolvedOwners,
     diagnostics,
   );
   reconcileVirtualGeneratedKeys(tables, diagnostics);
@@ -429,8 +434,44 @@ function reconcileSequenceOwners(
   partitionedTables: ReadonlySet<string>,
   ownerPositions: Map<string, SourcePosition>,
   sequenceFindings: Map<string, PositionedDiagnostic[]>,
+  unresolvedOwners: Map<string, UnresolvedOwner>,
   diagnostics: PositionedDiagnostic[],
 ): void {
+  // An unqualified `OWNED BY t.c` is bound here, against the final tables, so a forward reference
+  // resolves and a hand-written dump with one importable `t` names that table's schema. More than
+  // one candidate cannot be told apart from the dump, so the sequence takes the existing skip
+  // disposition instead of guessing a schema.
+  for (const [key, unresolved] of unresolvedOwners) {
+    const sequence = sequences.get(key);
+    if (sequence === undefined) continue;
+    const candidates = [...tables.values()].filter((table) => table.name === unresolved.name);
+    if (candidates.length === 1) {
+      const table = candidates[0]!;
+      sequence.ownedBy = {
+        table: { schema: table.schema, name: table.name },
+        column: unresolved.column,
+      };
+      // The ordinary owner checks below use this recorded position if the table is unread in
+      // another way (a partitioned parent or a missing column).
+      ownerPositions.set(key, unresolved.position);
+      continue;
+    }
+
+    sequences.delete(key);
+    sequenceFindings.delete(key);
+    const identity = tableIdentityName(sequence);
+    diagnostics.push({
+      offset: unresolved.position.offset,
+      diagnostic: {
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object: identity,
+        message: `skipped sequence ${identity} has an unresolvable unqualified owner ${unresolved.name}.${unresolved.column}; it is not represented`,
+        position: unresolved.position,
+      },
+    });
+  }
+
   for (const [key, sequence] of sequences) {
     const owner = sequence.ownedBy;
     if (owner === undefined) continue;
@@ -865,6 +906,7 @@ function translateStatement(
   diagnostics: PositionedDiagnostic[],
   ownerPositions: Map<string, SourcePosition>,
   sequenceFindings: Map<string, PositionedDiagnostic[]>,
+  unresolvedOwners: Map<string, UnresolvedOwner>,
   partitionedTables: Set<string>,
   privilegeState: PrivilegeState,
 ): void {
@@ -898,11 +940,20 @@ function translateStatement(
       diagnostics,
       ownerPositions,
       sequenceFindings,
+      unresolvedOwners,
     );
     return;
   }
   if ('AlterSeqStmt' in node) {
-    translateAlterSequence(statement, node.AlterSeqStmt, sequences, diagnostics, ownerPositions);
+    translateAlterSequence(
+      statement,
+      node.AlterSeqStmt,
+      sequences,
+      diagnostics,
+      ownerPositions,
+      sequenceFindings,
+      unresolvedOwners,
+    );
     return;
   }
   if ('IndexStmt' in node) {
@@ -2535,6 +2586,7 @@ function translateCreateSequence(
   diagnostics: PositionedDiagnostic[],
   ownerPositions: Map<string, SourcePosition>,
   sequenceFindings: Map<string, PositionedDiagnostic[]>,
+  unresolvedOwners: Map<string, UnresolvedOwner>,
 ): void {
   const schema = create.sequence?.schemaname ?? 'public';
   const name = create.sequence?.relname ?? '';
@@ -2547,6 +2599,7 @@ function translateCreateSequence(
     diagnostics,
     key,
     ownerPositions,
+    unresolvedOwners,
   );
   if (options === undefined) return;
 
@@ -2568,8 +2621,7 @@ function translateCreateSequence(
   }
 
   // A repeated CREATE SEQUENCE replaces the sequence wholesale, like a repeated CREATE TABLE:
-  // only an inline owner on this definition keeps an owner position.
-  if (options.ownedBy === undefined) ownerPositions.delete(key);
+  // only an inline owner on this definition keeps an owner position or an unresolved owner.
   sequenceFindings.set(key, findings);
 
   sequences.set(key, effectiveSequence({ schema, name, ...options }));
@@ -2587,6 +2639,7 @@ function readCreateSequenceOptions(
   diagnostics: PositionedDiagnostic[],
   key: string,
   ownerPositions: Map<string, SourcePosition>,
+  unresolvedOwners: Map<string, UnresolvedOwner>,
 ): SequenceOptions | undefined {
   const defs = sequenceOptionDefs(elements);
   for (const defname of defs.keys()) {
@@ -2634,12 +2687,27 @@ function readCreateSequenceOptions(
   }
 
   const ownedBy = defs.get('owned_by');
-  if (ownedBy !== undefined) {
+  if (ownedBy === undefined) {
+    // A repeated CREATE with no inline owner clears every owner the earlier draft had.
+    ownerPositions.delete(key);
+    unresolvedOwners.delete(key);
+  } else {
     const owner = parseSequenceOwner(ownedBy);
     if (owner.kind === 'invalid') return unsupported('invalid OWNED BY');
-    if (owner.kind === 'owner') {
+    if (owner.kind === 'unresolved') {
+      ownerPositions.delete(key);
+      unresolvedOwners.set(key, {
+        name: owner.name,
+        column: owner.column,
+        position: statement.start,
+      });
+    } else if (owner.kind === 'owner') {
       options.ownedBy = owner.owner;
       ownerPositions.set(key, statement.start);
+      unresolvedOwners.delete(key);
+    } else {
+      ownerPositions.delete(key);
+      unresolvedOwners.delete(key);
     }
   }
 
@@ -2652,6 +2720,8 @@ function translateAlterSequence(
   sequences: Map<string, SequenceDraft>,
   diagnostics: PositionedDiagnostic[],
   ownerPositions: Map<string, SourcePosition>,
+  sequenceFindings: Map<string, PositionedDiagnostic[]>,
+  unresolvedOwners: Map<string, UnresolvedOwner>,
 ): void {
   const schema = alter.sequence?.schemaname ?? 'public';
   const name = alter.sequence?.relname ?? '';
@@ -2667,10 +2737,15 @@ function translateAlterSequence(
   }
 
   const defs = sequenceOptionDefs(alter.options ?? []);
+  // The draft exists, so these skips ride its findings buffer: an owner-dropped sequence reports
+  // only its skip, and a repeated CREATE discards them with the old draft. An ALTER with no draft
+  // returned above keeps its skip direct — there is no sequence to attach it to.
+  const findings = sequenceFindings.get(key) ?? [];
   const skip = (description: string): void => {
-    diagnostics.push(
+    findings.push(
       skipStatement(statement, `ALTER SEQUENCE ${identity} (${description})`, identity),
     );
+    sequenceFindings.set(key, findings);
   };
 
   // The engine collects every option first and then applies them in this fixed order, not in
@@ -2754,9 +2829,20 @@ function translateAlterSequence(
     else if (owner.kind === 'none') {
       delete draft.ownedBy;
       ownerPositions.delete(key);
+      unresolvedOwners.delete(key);
+    } else if (owner.kind === 'unresolved') {
+      // The schema is unknown here; the reconcile pass binds it against the final tables.
+      delete draft.ownedBy;
+      ownerPositions.delete(key);
+      unresolvedOwners.set(key, {
+        name: owner.name,
+        column: owner.column,
+        position: statement.start,
+      });
     } else {
       draft.ownedBy = owner.owner;
       ownerPositions.set(key, statement.start);
+      unresolvedOwners.delete(key);
     }
   }
 
@@ -2811,23 +2897,31 @@ function sequenceDataType(argument: Node | undefined): SequenceDataType | undefi
   return last === undefined ? undefined : SEQUENCE_DATA_TYPES[last];
 }
 
+/** An `OWNED BY t.c` whose schema is only knowable once every table has been imported. */
+type UnresolvedOwner = {
+  readonly name: string;
+  readonly column: string;
+  readonly position: SourcePosition;
+};
+
 /** What an `OWNED BY` option names: an owner, `OWNED BY NONE`, or an unusable argument. */
 type ParsedOwner =
   | { readonly kind: 'owner'; readonly owner: SequenceOwner }
+  | { readonly kind: 'unresolved'; readonly name: string; readonly column: string }
   | { readonly kind: 'none' }
   | { readonly kind: 'invalid' };
 
-/** Parses an `OWNED BY` option; the table is `public` when the source omits the schema. */
+/**
+ * Parses an `OWNED BY` option. A two-name owner stays unresolved: `pg_dump` writes it only for a
+ * single importable table, and a hand-written dump may mean a same-named table in any schema.
+ */
 function parseSequenceOwner(defel: DefElem): ParsedOwner {
   const argument = defel.arg;
   if (argument === undefined || !('List' in argument)) return { kind: 'invalid' };
   const names = stringList(argument.List.items);
   if (names.length === 1 && names[0] === 'none') return { kind: 'none' };
   if (names.length === 2) {
-    return {
-      kind: 'owner',
-      owner: { table: { schema: 'public', name: names[0]! }, column: names[1]! },
-    };
+    return { kind: 'unresolved', name: names[0]!, column: names[1]! };
   }
   if (names.length === 3) {
     return {
