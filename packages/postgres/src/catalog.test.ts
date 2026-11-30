@@ -4403,7 +4403,7 @@ const compressionResetModel = (compression?: 'pglz'): Model => ({
   extensions: [],
 });
 
-void test('a live catalog read exposes a recorded detected major', async () => {
+test('a live catalog read exposes a recorded detected major', async () => {
   const read = await liveRead({ ...payload({}), detected_major: 16 });
   assert.equal(read.detectedMajor, 16);
   assert.deepEqual(read.diagnostics, []);
@@ -4427,7 +4427,7 @@ void test('a live catalog read exposes a recorded detected major', async () => {
   );
 });
 
-void test('a live catalog read flags a missing or non-integer detected major', async () => {
+test('a live catalog read flags a missing or non-integer detected major', async () => {
   // JSON.stringify drops the undefined key, so the recorded document genuinely omits it.
   const missing: Record<string, unknown> = { ...payload({}), detected_major: undefined };
   for (const document of [missing, { ...payload({}), detected_major: '16' }]) {
@@ -4445,7 +4445,7 @@ void test('a live catalog read flags a missing or non-integer detected major', a
   }
 });
 
-void test('a live catalog read reports a detected major below the supported floor', async () => {
+test('a live catalog read reports a detected major below the supported floor', async () => {
   const read = await liveRead({ ...payload({}), detected_major: 12 });
   assert.equal('detectedMajor' in read, false);
   assert.deepEqual(read.diagnostics, [
