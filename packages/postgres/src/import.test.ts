@@ -3972,6 +3972,41 @@ test('attaches separate OWNED BY options, NONE, and unqualified table names', as
   // The `AS integer` bounds are the effective ones.
   assert.equal(byName.get('t_id_seq')?.maxValue, '2147483647');
   assert.deepEqual(diagnostics, []);
+
+  // An unqualified owner resolves against the final tables, not a hardcoded `public`: a
+  // same-named table in the one importable schema is the owner.
+  const nonPublic = await importDump(
+    [
+      `CREATE TABLE app.t (id bigint, x bigint);`,
+      `CREATE SEQUENCE s;`,
+      `ALTER SEQUENCE s OWNED BY t.x;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(nonPublic.model.sequences, [
+    sequence('s', { ownedBy: { table: { schema: 'app', name: 't' }, column: 'x' } }),
+  ]);
+  assert.deepEqual(nonPublic.diagnostics, []);
+
+  // Two importable tables with that name make the unqualified owner unresolvable: the sequence
+  // is dropped with exactly one skip naming the written owner.
+  const ambiguous = await importDump(
+    [
+      `CREATE TABLE public.t (id bigint, x bigint);`,
+      `CREATE TABLE app.t (id bigint, x bigint);`,
+      `CREATE SEQUENCE s;`,
+      `ALTER SEQUENCE s OWNED BY t.x;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(ambiguous.model.sequences, []);
+  assert.deepEqual(ambiguous.diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.s',
+      message:
+        'skipped sequence public.s has an unresolvable unqualified owner t.x; it is not represented',
+    },
+  ]);
 });
 
 test('applies ALTER SEQUENCE options as the engine does, not in source order', async () => {
@@ -4156,6 +4191,17 @@ test('reports only the last repeated CREATE SEQUENCE clause and keeps the last d
   );
   assert.deepEqual(flagged.model.sequences, [last]);
   assert.deepEqual(flagged.diagnostics.map(describeDiagnostic), [clause]);
+
+  // An ALTER skip rides the same buffer: a repeated CREATE replaces the draft and its skips.
+  const afterAlter = await importDump(
+    [
+      `CREATE SEQUENCE public.s;`,
+      `ALTER SEQUENCE public.s RESTART WITH 5;`,
+      `CREATE SEQUENCE public.s;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(afterAlter.model.sequences, [sequence('s')]);
+  assert.deepEqual(afterAlter.diagnostics, []);
 });
 
 test('drops an IF NOT EXISTS sequence flag with a sequence dropped by owner reconciliation', async () => {
@@ -4170,6 +4216,27 @@ test('drops an IF NOT EXISTS sequence flag with a sequence dropped by owner reco
   // The findings buffer is discarded with the dropped sequence: only the owner skip remains.
   assert.deepEqual(model.sequences, []);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.s',
+      message:
+        'skipped sequence public.s belongs to unread column public.kept.missing; it is not represented',
+    },
+  ]);
+
+  // An ALTER statement-level skip is buffered too: an owner-dropped sequence reports only its
+  // own skip, not an orphan ALTER finding.
+  const dropped = await importDump(
+    [
+      `CREATE SEQUENCE public.s;`,
+      `ALTER SEQUENCE public.s RESTART WITH 5;`,
+      `CREATE TABLE public.kept (id bigint);`,
+      `ALTER SEQUENCE public.s OWNED BY public.kept.missing;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(dropped.model.sequences, []);
+  assert.deepEqual(dropped.diagnostics.map(describeDiagnostic), [
     {
       kind: 'skip',
       code: 'unsupported-statement',
@@ -4432,6 +4499,14 @@ test('OWNED BY NONE clears an earlier unread owner and keeps the sequence', asyn
   assert.deepEqual(model.sequences, [sequence('s')]);
   assert.equal(model.sequences[0]?.ownedBy, undefined);
   assert.deepEqual(diagnostics, []);
+
+  // An unresolved unqualified owner cleared by a later NONE must not re-bind at reconcile.
+  const cleared = await importDump(
+    [`CREATE SEQUENCE s OWNED BY t.x;`, `ALTER SEQUENCE s OWNED BY NONE;`].join('\n'),
+  );
+  assert.deepEqual(cleared.model.sequences, [sequence('s')]);
+  assert.equal(cleared.model.sequences[0]?.ownedBy, undefined);
+  assert.deepEqual(cleared.diagnostics, []);
 });
 
 test('validates inline OWNED BY and keeps a resolvable inline owner', async () => {
