@@ -14,6 +14,7 @@ import type {
   Extension,
   Identity,
   Model,
+  Plan,
   ReadResult,
   Sequence,
   SequenceIdentity,
@@ -21,7 +22,13 @@ import type {
   View,
 } from '@schemamill/core';
 
-import { catalogReader, importDump, renderSql } from './index.ts';
+import {
+  catalogReader,
+  importDump,
+  introspectLive,
+  RenderRefusalError,
+  renderSql,
+} from './index.ts';
 import { baselineOccupancyRefusedTarget, scenes } from './live-scenes.ts';
 import type {
   IntrospectionIgnore,
@@ -43,6 +50,8 @@ import type {
  * The parent test reads `server_version_num` once before the scene loop, and a scene whose
  * `minServerMajor` exceeds the server's major is skipped with a named reason, so a scene
  * carrying PostgreSQL 18 shapes still lets older local servers run the rest of the corpus.
+ * The parent test also reads the connected server's major through production `introspectLive`,
+ * compares it with its own query, and threads it into the render probes as guidance-only input.
  *
  * Every render in this file targets that major: the baseline and target builds, the plan
  * checks' probe renders, and the migration all pass `{ targetVersion: serverMajor }`, so the
@@ -97,6 +106,22 @@ test(
     const serverMajor = Math.floor(
       Number.parseInt(await query(baseUrl, 'show server_version_num'), 10) / 10000,
     );
+    // Production detection rides the same one-snapshot catalog read the introspection checks use.
+    // The harness keeps its own `show server_version_num` result as the authority to compare it
+    // against, so a disagreement between the two sources fails the suite by name.
+    const liveRead = await introspectLive(baseUrl);
+    const detectedMajor = liveRead.detectedMajor;
+    if (detectedMajor === undefined) {
+      throw new Error(
+        `the production live read carried no detected major: ${liveRead.diagnostics.map((diagnostic) => diagnostic.message).join('; ')}`,
+      );
+    }
+    assert.equal(
+      detectedMajor,
+      serverMajor,
+      "production detection agrees with the harness's server_version_num result",
+    );
+    assertDetectedMajorGuidance(serverMajor, detectedMajor);
 
     const workDir = await mkdtemp(join(tmpdir(), 'schemamill-live-pg-'));
     try {
@@ -111,7 +136,7 @@ test(
                 : false,
           },
           async () => {
-            await runScene(baseUrl, workDir, scene, serverMajor);
+            await runScene(baseUrl, workDir, scene, serverMajor, detectedMajor);
           },
         );
       }
@@ -311,6 +336,69 @@ async function assertReachable(baseUrl: string): Promise<void> {
   }
 }
 
+/** A one-column compression reset: `pglz` in the baseline, absent in the target. */
+function compressionResetPlan(): Plan {
+  const modelWith = (compression?: 'pglz'): Model => ({
+    tables: [
+      {
+        schema: 'public',
+        name: 't',
+        columns: [
+          {
+            name: 'c',
+            type: 'text',
+            notNull: false,
+            ...(compression === undefined ? {} : { compression }),
+          },
+        ],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [],
+      },
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+  return plan(modelWith('pglz'), modelWith());
+}
+
+/**
+ * The detected-major render probe: the production value from `introspectLive(baseUrl)` reaches
+ * the compression refusal as guidance, which still refuses at the declared target of 13 and adds
+ * a clause naming the connected server. At the server's own target the same input emits exactly
+ * the SQL it would without the guidance, so `targetVersion` stays the sole emission authority.
+ */
+function assertDetectedMajorGuidance(serverMajor: number, detectedMajor: number): void {
+  const reset = compressionResetPlan();
+  let refusal: string | undefined;
+  try {
+    renderSql(reset, { targetVersion: 13, detectedMajor });
+  } catch (error) {
+    if (!(error instanceof RenderRefusalError)) throw error;
+    refusal = error.message;
+  }
+  const clause =
+    detectedMajor >= 14
+      ? `; connected server ${detectedMajor} could accept this form`
+      : `; connected server ${detectedMajor} also refuses this form`;
+  assert.equal(
+    refusal,
+    'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer' +
+      clause,
+    'the production-detected major reaches the compression refusal as guidance',
+  );
+  if (serverMajor >= 14) {
+    assert.equal(
+      renderSql(reset, { targetVersion: serverMajor, detectedMajor }),
+      renderSql(reset, { targetVersion: serverMajor }),
+      'the connected server never becomes the emission authority',
+    );
+  }
+}
+
 /**
  * One scene's whole round trip, against fresh databases named after the scene and this run's
  * token, so concurrent runs against one cluster never touch each other's databases.
@@ -320,6 +408,7 @@ async function runScene(
   workDir: string,
   scene: LiveScene,
   serverMajor: number,
+  detectedMajor: number,
 ): Promise<void> {
   const slug = scene.name.replace(/[^a-z0-9]+/g, '_');
   const appliedDb = `schemamill_w6_${slug}_${runToken}`;
@@ -334,7 +423,7 @@ async function runScene(
     await createDatabase(baseUrl, targetDb);
 
     const files = await writeSceneFiles(workDir, slug, scene, serverMajor);
-    assertPlanChecks(scene, serverMajor);
+    assertPlanChecks(scene, serverMajor, detectedMajor);
 
     if (files.setup !== undefined) {
       await applyFile(appliedUrl, files.setup);
@@ -854,14 +943,16 @@ async function assertChecks(url: string, checks: readonly SceneCheck[]): Promise
 
 /**
  * Asserts every plan fact in order against `plan(baseline, target)`. Each check also receives
- * the server's major, so a check that renders can generate the SQL for the same target the
- * harness applies it to.
+ * the server's major and the production-detected major, so a check that renders can generate
+ * the SQL for the same target the harness applies it to and can see the connected-server
+ * guidance the same caller would pass.
  */
-function assertPlanChecks(scene: LiveScene, serverMajor: number): void {
+function assertPlanChecks(scene: LiveScene, serverMajor: number, detectedMajor: number): void {
   const migration = plan(scene.baseline, scene.target);
   for (const check of scene.planChecks ?? []) {
     const failure = check.failure(migration.steps, migration, serverMajor, {
       targetVersion: serverMajor,
+      detectedMajor,
       baseline: scene.baseline,
       targetModel: scene.target,
     });

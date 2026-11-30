@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { diff } from '@schemamill/core';
+import { diff, plan } from '@schemamill/core';
 import type { Diagnostic, Index, Model, TableIdentity } from '@schemamill/core';
 
+import * as catalogModule from './catalog.ts';
 import { canonicalizeConstraintNames, canonicalizeIndexNames, mapCatalog } from './catalog.ts';
 import { importDump } from './import.ts';
+import { RenderRefusalError, renderSql } from './render.ts';
 
 /**
  * Tests for the live-catalog payload mapper: literal payload fixtures in the dump-importer
@@ -322,6 +324,7 @@ const payload = (sections: {
   sequences: [],
   views: [],
   extensions: [],
+  detected_major: 16,
   ...sections,
 });
 
@@ -431,7 +434,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
     extensions: [],
   };
 
-  assert.deepEqual(read, { model: expected, diagnostics: [] });
+  assert.deepEqual(read, { detectedMajor: 16, model: expected, diagnostics: [] });
 
   // The four ordering contracts on their own, so a failure names the broken one.
   assert.deepEqual(
@@ -1524,6 +1527,7 @@ test('maps extensions by name with their install schema and comment', async () =
 
   assert.deepEqual(forward, shuffled, 'the mapper does not depend on extension payload order');
   assert.deepEqual(forward, {
+    detectedMajor: 16,
     model: {
       tables: [],
       sequences: [],
@@ -2953,6 +2957,7 @@ test('never sets concurrently, even when a definition states it', async () => {
 
 test('maps an empty catalog to the empty model with no diagnostics', async () => {
   assert.deepEqual(await mapCatalog(payload({})), {
+    detectedMajor: 16,
     model: { tables: [], sequences: [], views: [], extensions: [] },
     diagnostics: [],
   });
@@ -4350,4 +4355,104 @@ test('rejects malformed constraint, primary-key, index, and not-null rows', asyn
   for (const [label, malformed, pattern] of cases) {
     await assert.rejects(() => mapCatalog(malformed), pattern, label);
   }
+});
+
+/**
+ * Feeds a recorded catalog document through the live read's injectable text reader, so the
+ * detection path is exercised without a `psql` binary. The seam is exported from `catalog.ts`
+ * for this suite but is deliberately absent from the package barrel.
+ */
+const liveRead = (document: unknown) => {
+  const catalog = catalogModule as unknown as {
+    introspectLiveWith: (
+      connection: string,
+      read: (connection: string) => Promise<string>,
+    ) => Promise<{
+      readonly detectedMajor?: number;
+      readonly diagnostics: readonly Diagnostic[];
+    }>;
+  };
+  return catalog.introspectLiveWith('postgresql://localhost/schemamill', () =>
+    Promise.resolve(JSON.stringify(document)),
+  );
+};
+
+/** A one-column compression reset, for the recorded-payload → detected-major → renderer pin. */
+const compressionResetModel = (compression?: 'pglz'): Model => ({
+  tables: [
+    {
+      schema: 'public',
+      name: 't',
+      columns: [
+        {
+          name: 'c',
+          type: 'text',
+          notNull: false,
+          ...(compression === undefined ? {} : { compression }),
+        },
+      ],
+      foreignKeys: [],
+      uniqueConstraints: [],
+      checkConstraints: [],
+      indexes: [],
+      policies: [],
+    },
+  ],
+  sequences: [],
+  views: [],
+  extensions: [],
+});
+
+test('a live catalog read exposes a recorded detected major', async () => {
+  const read = await liveRead({ ...payload({}), detected_major: 16 });
+  assert.equal(read.detectedMajor, 16);
+  assert.deepEqual(read.diagnostics, []);
+
+  // The recorded payload crosses both committed seams: the major the live read exposes becomes
+  // the renderer's guidance-only input, while the declared target still decides to refuse. No SQL
+  // is emitted, and the conditional clause names the major the recorded catalog reported.
+  let refusal: unknown;
+  try {
+    renderSql(plan(compressionResetModel('pglz'), compressionResetModel()), {
+      targetVersion: 13,
+      detectedMajor: read.detectedMajor,
+    });
+  } catch (error) {
+    refusal = error;
+  }
+  assert.ok(refusal instanceof RenderRefusalError, 'the compression reset is refused by name');
+  assert.equal(
+    refusal.message,
+    'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer; connected server 16 could accept this form',
+  );
+});
+
+test('a live catalog read flags a missing or non-integer detected major', async () => {
+  // JSON.stringify drops the undefined key, so the recorded document genuinely omits it.
+  const missing: Record<string, unknown> = { ...payload({}), detected_major: undefined };
+  for (const document of [missing, { ...payload({}), detected_major: '16' }]) {
+    const read = await liveRead(document);
+    assert.equal('detectedMajor' in read, false);
+    assert.deepEqual(read.diagnostics, [
+      {
+        kind: 'flag',
+        code: 'unsupported-attribute',
+        object: 'catalog payload',
+        message:
+          'catalog read carried no integer detected_major; version-sensitive guidance cannot be determined',
+      },
+    ]);
+  }
+});
+
+test('a live catalog read reports a detected major below the supported floor', async () => {
+  const read = await liveRead({ ...payload({}), detected_major: 12 });
+  assert.equal('detectedMajor' in read, false);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'error',
+      code: 'parse-failure',
+      message: 'catalog read detected unsupported PostgreSQL major 12 (floor is 13)',
+    },
+  ]);
 });

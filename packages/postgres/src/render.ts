@@ -349,6 +349,13 @@ export interface RenderOptions {
    */
   readonly targetVersion?: number;
   /**
+   * The major observed on a connected server, when the caller has one. Guidance only: it never
+   * overrides, defaults into, or is copied from `targetVersion`, so emission and every floor
+   * decision stay the declared target's authority. When supplied it must be an integer major of
+   * `MIN_TARGET_VERSION` or newer, just like `targetVersion`; only a refusal's message may name it.
+   */
+  readonly detectedMajor?: number;
+  /**
    * The model the plan starts from, when the caller has one. A baseline object already occupies
    * its server-form name, so a create claim that collides with it is refused before any SQL is
    * emitted; a same-identity drop in the plan releases the name first, so drop-then-recreate of
@@ -425,13 +432,24 @@ function declarationRefusalMessage(fact: DeclarationFact, targetVersion: number)
  * defaulting to `MIN_TARGET_VERSION`; a declaration below its floor — carried by a plan step or
  * by `options.targetModel` when supplied — refuses with `RenderRefusalError`, as does a
  * renderer-synthesized reset form below its own floor. A target that is not an integer major at or
- * above `MIN_TARGET_VERSION` is a caller bug and throws a plain `Error`.
+ * above `MIN_TARGET_VERSION` is a caller bug and throws a plain `Error`. `options.detectedMajor` is
+ * connected-server guidance only: it is validated the same way when supplied, but it never changes
+ * emission or a floor decision — it can only add context to a refusal's message.
  */
 export function renderSql(plan: Plan, options?: RenderOptions): string {
   const targetVersion = options?.targetVersion ?? MIN_TARGET_VERSION;
   if (!Number.isInteger(targetVersion) || targetVersion < MIN_TARGET_VERSION) {
     throw new Error(
       `targetVersion must be a PostgreSQL major of ${MIN_TARGET_VERSION} or newer, got ${String(targetVersion)}`,
+    );
+  }
+  const detectedMajor = options?.detectedMajor;
+  if (
+    detectedMajor !== undefined &&
+    (!Number.isInteger(detectedMajor) || detectedMajor < MIN_TARGET_VERSION)
+  ) {
+    throw new Error(
+      `detectedMajor must be a PostgreSQL major of ${MIN_TARGET_VERSION} or newer, got ${String(detectedMajor)}`,
     );
   }
   assertGroupsTileSteps(plan);
@@ -473,7 +491,7 @@ export function renderSql(plan: Plan, options?: RenderOptions): string {
     for (let index = group.start; index < group.end; index += 1) {
       if (collapsed !== undefined && collapsed.suppressed.has(index)) continue;
       const replacement = collapsed?.statements.get(index);
-      lines.push(replacement ?? renderStep(plan.steps[index]!, targetVersion));
+      lines.push(replacement ?? renderStep(plan.steps[index]!, targetVersion, detectedMajor));
     }
     if (group.transactional) lines.push('COMMIT;');
     groups.push(lines.join('\n'));
@@ -1003,7 +1021,7 @@ function renderCreatePolicy(table: TableIdentity, policy: Policy): string {
 }
 
 /** One plan step as one or more statements, without a trailing newline. */
-function renderStep(step: Step, targetVersion: number): string {
+function renderStep(step: Step, targetVersion: number, detectedMajor?: number): string {
   switch (step.kind) {
     case 'create-schema':
       return `CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(step.schema)};`;
@@ -1018,7 +1036,14 @@ function renderStep(step: Step, targetVersion: number): string {
         step.column.name,
       )};`;
     case 'alter-column':
-      return renderAlterColumn(step.table, step.name, step.fields, step.attributes, targetVersion);
+      return renderAlterColumn(
+        step.table,
+        step.name,
+        step.fields,
+        step.attributes,
+        targetVersion,
+        detectedMajor,
+      );
     case 'drop-not-null':
       if (step.name !== undefined) {
         assertDeclarationsSupported(
@@ -1512,12 +1537,22 @@ function renderSetCompression(
   name: string,
   compression: ColumnCompression | undefined,
   targetVersion: number,
+  detectedMajor?: number,
 ): string {
   if (compression === undefined && targetVersion < COMPRESSION_DEFAULT_MIN_MAJOR) {
+    // Guidance only: the refusal and its floor still come from the declared target. The optional
+    // clause names the connected server so a caller can tell a stricter target from an incapable
+    // server; without it the message stays byte-identical to the long-standing one-line form.
+    const guidance =
+      detectedMajor === undefined
+        ? ''
+        : detectedMajor >= COMPRESSION_DEFAULT_MIN_MAJOR
+          ? `; connected server ${detectedMajor} could accept this form`
+          : `; connected server ${detectedMajor} also refuses this form`;
     throw new RenderRefusalError(
       `refusing to render for PostgreSQL ${targetVersion}: SET COMPRESSION default on ` +
         `${renderTable(table)} column ${quoteIdentifier(name)} needs PostgreSQL ` +
-        `${COMPRESSION_DEFAULT_MIN_MAJOR} or newer`,
+        `${COMPRESSION_DEFAULT_MIN_MAJOR} or newer${guidance}`,
     );
   }
   if (compression !== undefined) {
@@ -1746,6 +1781,7 @@ function renderAlterColumn(
   fields: readonly ColumnFieldChange[],
   attributes: ColumnAttributes | undefined,
   targetVersion: number,
+  detectedMajor?: number,
 ): string {
   const statement = `ALTER TABLE ${renderTable(table)} ALTER COLUMN ${quoteIdentifier(name)}`;
   const merged = fields.some((field) => field.field === 'type' || field.field === 'collation');
@@ -1782,7 +1818,9 @@ function renderAlterColumn(
       if (field.field === 'storage') {
         statements.push(renderSetStorage(table, name, field.after, targetVersion));
       } else if (field.field === 'compression') {
-        statements.push(renderSetCompression(table, name, field.after, targetVersion));
+        statements.push(
+          renderSetCompression(table, name, field.after, targetVersion, detectedMajor),
+        );
       } else if (field.field === 'statisticsTarget') {
         statements.push(renderSetStatistics(table, name, field.after));
       }
