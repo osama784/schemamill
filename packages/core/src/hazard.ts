@@ -8,14 +8,19 @@ import type {
 /**
  * Plan hazards — what could hurt when a migration plan is applied.
  *
- * A hazard is a fact about the plan, not an instruction: analysis never changes steps. Three
- * families exist. The definite kinds are self-inconsistent targets — values PostgreSQL rejects
- * at apply regardless of any stored state. The state-dependent kind is a bound the plan
- * tightens: PostgreSQL cross-checks the sequence's stored value against the new bound at apply,
- * that state is not modeled, and the migration may fail. The certain-cost kind is a persistence
- * flip: `SET LOGGED` / `SET UNLOGGED` rewrites the table and takes an ACCESS EXCLUSIVE lock at
- * apply — neither a rejection nor a may-fail. The render-refusal kind is a plan-local collision:
- * two claims occupy one index or constraint name, so the renderer refuses before emitting SQL.
+ * A hazard is a fact about the plan, not an instruction: analysis never changes steps. The hazard
+ * union carries nine kinds: seven inside the three named families — the five definite kinds
+ * (self-inconsistent targets PostgreSQL rejects at apply regardless of stored state), the
+ * state-dependent `bound-tightened` (a tightened bound cross-checked against unmodeled sequence
+ * state at apply, so it may fail), and the certain-cost `table-rewrite` (`SET LOGGED` /
+ * `SET UNLOGGED` rewrites the table under an ACCESS EXCLUSIVE lock — neither a rejection nor a
+ * may-fail) — plus two family-independent kinds with no family assignment,
+ * `generated-column-rewrite` (a destructive rewrite that loses stored rows) and `render-refusal`.
+ * `render-refusal` is a render-guard refusal surfaced as a hazard kind, not a fourth family: it
+ * covers both a `name-collision` (two claims occupy one index or constraint name) and an
+ * `unsupported-declaration` (a declaration form newer than the declared target's PostgreSQL
+ * floor), and the renderer refuses before emitting SQL. The canonical enumeration is in
+ * [docs/plans/hazards.md](../../../docs/plans/hazards.md).
  *
  * Every hazard carries `step`: the index into `Plan.steps` of the step that carries it, and
  * `entity`: the sequence, identity column, generated column, table, name collision, or unsupported
