@@ -3960,3 +3960,90 @@ test('serializeModel round-trips an unsupportedForms refusal entry', async (t) =
   await writeWorkspace(dir, bytes);
   assert.deepStrictEqual((await resolveOk(dir)).model, model);
 });
+
+test('resolveWorkspace rejects impossible hash bounds with a named JSON path', async (t) => {
+  const cases: ReadonlyArray<readonly [string, unknown, string]> = [
+    [
+      'a zero modulus',
+      { kind: 'hash', modulus: 0, remainder: 0 },
+      'invalid model: tables[0].partitionOf.bound.modulus is not a positive integer',
+    ],
+    [
+      'a remainder equal to the modulus',
+      { kind: 'hash', modulus: 4, remainder: 4 },
+      'invalid model: tables[0].partitionOf.bound.remainder must be less than modulus',
+    ],
+    [
+      'a remainder above the modulus',
+      { kind: 'hash', modulus: 4, remainder: 5 },
+      'invalid model: tables[0].partitionOf.bound.remainder must be less than modulus',
+    ],
+    [
+      'a negative remainder',
+      { kind: 'hash', modulus: 4, remainder: -1 },
+      'invalid model: tables[0].partitionOf.bound.remainder is not a non-negative integer',
+    ],
+  ];
+  for (const [reason, bound, message] of cases) {
+    const payload = {
+      tables: [
+        tablePayload({
+          name: 'events',
+          partitionOf: { parent: { schema: 'public', name: 'events_parent' }, bound },
+        }),
+      ],
+      sequences: [],
+    };
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, JSON.stringify(payload));
+
+    const diagnostic = await resolveFail(dir);
+
+    assert.equal(diagnostic.code, 'workspace-model-invalid', reason);
+    assert.equal(diagnostic.message, message, reason);
+  }
+});
+
+test('resolveWorkspace rejects zero-based source positions with a named JSON path', async (t) => {
+  const cases: ReadonlyArray<readonly [string, object, string]> = [
+    [
+      'a zero line',
+      { offset: 0, line: 0, column: 1 },
+      'invalid model: tables[0].unsupportedForms[0].position.line is not a positive integer',
+    ],
+    [
+      'a zero column',
+      { offset: 0, line: 1, column: 0 },
+      'invalid model: tables[0].unsupportedForms[0].position.column is not a positive integer',
+    ],
+    [
+      'a negative line',
+      { offset: 0, line: -1, column: 1 },
+      'invalid model: tables[0].unsupportedForms[0].position.line is not a positive integer',
+    ],
+  ];
+  for (const [reason, position, message] of cases) {
+    const payload = {
+      tables: [
+        tablePayload({
+          name: 'events',
+          unsupportedForms: [
+            {
+              form: 'like',
+              detail: 'LIKE on public.events is not supported',
+              position,
+            },
+          ],
+        }),
+      ],
+      sequences: [],
+    };
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, JSON.stringify(payload));
+
+    const diagnostic = await resolveFail(dir);
+
+    assert.equal(diagnostic.code, 'workspace-model-invalid', reason);
+    assert.equal(diagnostic.message, message, reason);
+  }
+});

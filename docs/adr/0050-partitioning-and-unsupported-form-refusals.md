@@ -24,6 +24,13 @@ slice. This slice is that later slice.
      (`default`, `range`, `list`, or `hash`).
    - `unsupportedForms` — a refusal carrier recording each form the importer could
      not faithfully model, with its kind, detail, and source position.
+   `partition.key` is a `readonly string[]` of bare column names, not the brief's
+   `readonly ColumnIdentity[]`: PostgreSQL `PARTITION BY` keys are bare column names within
+   the partitioned table, core has no `ColumnIdentity` alias (a column is identified by its
+   name within its table — `model.ts:13-14`), and the importer does not track `SET search_path`,
+   so unqualified parent names resolve to `public` under its existing convention. This
+   supersedes the brief's qualified-identity phrasing for keys; neither the model type nor
+   import behavior changes here.
 
 2. `LIKE`, `INHERITS`, and `ALTER TABLE ... PARTITION BY` are refused **by name**:
    the importer emits an exact diagnostic and a marker on the table rather than

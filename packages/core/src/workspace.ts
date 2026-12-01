@@ -1637,10 +1637,18 @@ function parseColumnCompression(value: unknown, path: string): Parsed<ColumnComp
   return parseEnum(value, path, COLUMN_COMPRESSIONS, 'column compression');
 }
 
-/** A non-negative safe integer, for source positions and hash bound components. */
+/** A non-negative safe integer, for source offsets and hash bound remainders. */
 function parseNonNegativeInteger(value: unknown, path: string): Parsed<number> {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     return invalid(`${path} is not a non-negative integer`);
+  }
+  return parsed(value);
+}
+
+/** A positive safe integer, for source lines and columns and hash bound moduli. */
+function parsePositiveSafeInteger(value: unknown, path: string): Parsed<number> {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    return invalid(`${path} is not a positive integer`);
   }
   return parsed(value);
 }
@@ -1715,10 +1723,13 @@ function parsePartitionBound(value: unknown, path: string): Parsed<PartitionBoun
       });
     case 'hash':
       return parseObject(value, path, PARTITION_BOUND_HASH_KEYS, (object) => {
-        const modulus = parseNonNegativeInteger(object.modulus, fieldPath(path, 'modulus'));
+        const modulus = parsePositiveSafeInteger(object.modulus, fieldPath(path, 'modulus'));
         if (!modulus.ok) return modulus;
         const remainder = parseNonNegativeInteger(object.remainder, fieldPath(path, 'remainder'));
         if (!remainder.ok) return remainder;
+        if (remainder.value >= modulus.value) {
+          return invalid(`${fieldPath(path, 'remainder')} must be less than modulus`);
+        }
         return parsed<PartitionBound>({
           kind: 'hash',
           modulus: modulus.value,
@@ -1780,9 +1791,9 @@ function parseSourcePosition(value: unknown, path: string): Parsed<UnsupportedFo
   return parseObject(value, path, SOURCE_POSITION_KEYS, (object) => {
     const offset = parseNonNegativeInteger(object.offset, fieldPath(path, 'offset'));
     if (!offset.ok) return offset;
-    const line = parseNonNegativeInteger(object.line, fieldPath(path, 'line'));
+    const line = parsePositiveSafeInteger(object.line, fieldPath(path, 'line'));
     if (!line.ok) return line;
-    const column = parseNonNegativeInteger(object.column, fieldPath(path, 'column'));
+    const column = parsePositiveSafeInteger(object.column, fieldPath(path, 'column'));
     if (!column.ok) return column;
     return parsed({ offset: offset.value, line: line.value, column: column.value });
   });
