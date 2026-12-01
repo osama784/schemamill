@@ -3845,3 +3845,105 @@ test('writeWorkspaceModel replaces an existing model on Windows (rename over exi
   assert.equal(root, dir);
   assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
 });
+
+/** A one-table model for pinning the partition and refusal-carrier round-trip. */
+function partitionModel(
+  partition: Table['partition'],
+  partitionOf: Table['partitionOf'],
+  unsupportedForms: Table['unsupportedForms'],
+): Model {
+  return {
+    tables: [
+      {
+        schema: 'public',
+        name: 'events',
+        columns: [{ name: 'id', type: 'bigint', notNull: true }],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [],
+        ...(partition === undefined ? {} : { partition }),
+        ...(partitionOf === undefined ? {} : { partitionOf }),
+        ...(unsupportedForms === undefined ? {} : { unsupportedForms }),
+      },
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+}
+
+test('serializeModel round-trips a partition strategy and key through resolveWorkspace', async (t) => {
+  for (const strategy of ['range', 'list', 'hash'] as const) {
+    const model = partitionModel(
+      { strategy, key: ['tenant_id', 'created_at'] },
+      undefined,
+      undefined,
+    );
+    const bytes = serializeModel(model);
+    const payload = JSON.parse(bytes) as { tables: Array<{ partition?: unknown }> };
+    assert.deepStrictEqual(payload.tables[0]!.partition, {
+      strategy,
+      key: ['tenant_id', 'created_at'],
+    });
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, bytes);
+    assert.deepStrictEqual((await resolveOk(dir)).model, model);
+  }
+
+  const bare = partitionModel(undefined, undefined, undefined);
+  const bytes = serializeModel(bare);
+  assert.equal(bytes.includes('"partition"'), false);
+  assert.equal(bytes.includes('"partitionOf"'), false);
+  assert.equal(bytes.includes('"unsupportedForms"'), false);
+});
+
+test('serializeModel round-trips every partition bound and bound-value variant', async (t) => {
+  const bounds: Array<NonNullable<Table['partitionOf']>['bound']> = [
+    { kind: 'default' },
+    {
+      kind: 'range',
+      lower: [
+        { kind: 'literal', text: "'2026-01-01'" },
+        { kind: 'minvalue' },
+      ],
+      upper: [{ kind: 'maxvalue' }, { kind: 'null' }],
+    },
+    {
+      kind: 'list',
+      values: [
+        { kind: 'literal', text: "'a'" },
+        { kind: 'minvalue' },
+        { kind: 'maxvalue' },
+        { kind: 'null' },
+      ],
+    },
+    { kind: 'hash', modulus: 4, remainder: 2 },
+  ];
+  const parent = { schema: 'public', name: 'events_parent' };
+  for (const bound of bounds) {
+    const model = partitionModel(undefined, { parent, bound }, undefined);
+    const bytes = serializeModel(model);
+    const payload = JSON.parse(bytes) as { tables: Array<{ partitionOf?: unknown }> };
+    assert.deepStrictEqual(payload.tables[0]!.partitionOf, { parent, bound });
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, bytes);
+    assert.deepStrictEqual((await resolveOk(dir)).model, model);
+  }
+});
+
+test('serializeModel round-trips an unsupportedForms refusal entry', async (t) => {
+  const form = {
+    form: 'like' as const,
+    detail: 'LIKE on public.events is not supported; table imported without LIKE',
+    position: { offset: 42, line: 3, column: 7 },
+  };
+  const model = partitionModel(undefined, undefined, [form]);
+  const bytes = serializeModel(model);
+  const payload = JSON.parse(bytes) as { tables: Array<{ unsupportedForms?: unknown }> };
+  assert.deepStrictEqual(payload.tables[0]!.unsupportedForms, [form]);
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, bytes);
+  assert.deepStrictEqual((await resolveOk(dir)).model, model);
+});
