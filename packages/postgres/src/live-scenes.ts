@@ -35,6 +35,7 @@ import type {
   TableIdentity,
   TablePersistence,
   UniqueConstraint,
+  UnsupportedForm,
   View,
   ViewDependency,
   ViewOutputColumn,
@@ -439,6 +440,17 @@ export type SceneIntrospection =
  */
 export type IntrospectionIgnore = 'view.columns' | 'view.dependsOn';
 
+/**
+ * A refused source form a scene expects a dump to preserve on both sides of the round trip.
+ * `form` and `detail` are pinned exactly; `position` is deliberately omitted because `pg_dump`
+ * deparses the statement at a different source position on each server major.
+ */
+export type ExpectedUnsupportedForm = {
+  readonly table: string;
+  readonly form: UnsupportedForm['form'];
+  readonly detail: string;
+};
+
 /** One scene of the live-PostgreSQL harness. */
 export interface LiveScene {
   /** Stable scene name; the harness derives its database names from it. */
@@ -494,6 +506,13 @@ export interface LiveScene {
    * same importer — so a check can compare them without pinning the server's deparse spelling.
    */
   readonly crossImportChecks?: readonly SceneCrossImportCheck[];
+  /**
+   * Refusal markers both dumps must carry. Each is pinned on both imports by table, form, and
+   * detail (never by position), then removed from both models before the final diff: an identical
+   * marker on both sides is refusal evidence, not a semantic change. The importer's refusal and
+   * the plan/render refusal checks stay untouched.
+   */
+  readonly expectedUnsupportedForms?: readonly ExpectedUnsupportedForm[];
   /**
    * Live-introspection facts: when present, the harness reads the migrated database through
    * `catalogReader` — consumed as `CatalogReader<string, Model, Diagnostic>` — after the
@@ -5659,7 +5678,9 @@ const partitionChildGuardsScene = (): LiveScene => ({
  * build check pins the `PARTITION BY` create suffix. A `PARTITION OF` child is created on both
  * databases after the build (through `probes` on the applied side and `targetExtraSql` on the
  * target side), so the applied and target dumps both carry that server form and the round trip
- * proves both attach spellings import to the same `partitionOf` model.
+ * proves both attach spellings import to the same `partitionOf` model. PostgreSQL's `PARTITION OF`
+ * takes no typed column list — the child takes the parent's columns — so the raw statement must
+ * name only the parent and the bound.
  */
 const partitionRoundTripScene = (): LiveScene => {
   const eventColumns = () => [
@@ -5694,8 +5715,8 @@ const partitionRoundTripScene = (): LiveScene => {
     }),
   );
   const directChild =
-    'CREATE TABLE public.events_direct (id integer, region text, occurred date)' +
-    " PARTITION OF public.events FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');";
+    'CREATE TABLE public.events_direct PARTITION OF public.events' +
+    " FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');";
 
   return {
     name: 'partition-round-trip',
@@ -5951,6 +5972,9 @@ const inheritsRefusalScene = (): LiveScene => {
     ].join('\n'),
     baseline: plain,
     target: plain,
+    // `pg_dump` preserves the inheritance clause, so both dumps carry the marker; pinning it
+    // here keeps the refusal as evidence and keeps the final model diff from reporting it.
+    expectedUnsupportedForms: [{ table: 'public.inh_child', form: 'inherits', detail }],
     planChecks: [
       {
         description: 'an inheritance marker plans a refusal step with the exact import diagnostic',

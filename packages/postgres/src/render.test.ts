@@ -5527,7 +5527,7 @@ test('create-policy omits default clauses and quotes names, roles, and expressio
   );
 });
 
-test('a partitioned table renders PARTITION BY in the create suffix for every strategy', () => {
+test('a partitioned table renders PARTITION BY in the create suffix and attaches children separately', () => {
   for (const [strategy, clause] of [
     ['range', 'PARTITION BY RANGE (id)'],
     ['list', 'PARTITION BY LIST (id)'],
@@ -5547,6 +5547,44 @@ test('a partitioned table renders PARTITION BY in the create suffix for every st
       `${strategy}: the suffix states the strategy and key`,
     );
   }
+
+  // A child is a plain create plus its own ATTACH step; the renderer never emits the inline
+  // `PARTITION OF` spelling, whose typed column list would be a syntax error on the server.
+  const withChild = model(
+    table('events', {
+      columns: [column('occurred', { type: 'date' })],
+      partition: { strategy: 'range', key: ['occurred'] },
+    }),
+    table('events_2026', {
+      columns: [column('occurred', { type: 'date' })],
+      partitionOf: {
+        parent: identity('events'),
+        bound: {
+          kind: 'range',
+          lower: [{ kind: 'literal', text: "'2026-01-01'" }],
+          upper: [{ kind: 'literal', text: "'2027-01-01'" }],
+        },
+      },
+    }),
+  );
+  const build = renderSql(plan(model(), withChild));
+  assert.equal(
+    build,
+    [
+      'BEGIN;',
+      'CREATE TABLE public.events (',
+      '    occurred date',
+      ') PARTITION BY RANGE (occurred);',
+      'CREATE TABLE public.events_2026 (',
+      '    occurred date',
+      ');',
+      'ALTER TABLE public.events ATTACH PARTITION public.events_2026' +
+        " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+  assert.ok(!build.includes('PARTITION OF'), 'no typed column list precedes PARTITION OF');
 });
 
 test('ATTACH PARTITION renders each bound kind verbatim', () => {
