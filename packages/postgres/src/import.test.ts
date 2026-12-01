@@ -590,6 +590,13 @@ test('marks LIKE and INHERITS tables as unsupported forms with exact diagnostics
       },
     },
   ]);
+
+  // The emitted flag must report the same location-derived position as the marker, not the
+  // statement start: both are resolved once by `refuseForm` from the parent's `location`.
+  const inheritsDiagnostic = diagnostics.find(
+    (diagnostic) => diagnostic.kind === 'flag' && diagnostic.object === 'app.child',
+  );
+  assert.deepEqual(inheritsDiagnostic?.position, child.unsupportedForms[0]?.position);
 });
 
 test('records only stated referential actions and flags foreign-key extras', async () => {
@@ -3651,7 +3658,10 @@ test('DETACH PARTITION clears partitionOf, and concurrent/finalize record the ca
   }
 });
 
-test('refuses ALTER TABLE PARTITION BY by name with its exact detail and position', () => {
+// Defensive unit test only, not end-to-end proof: `libpg-query` 18.1.5's grammar has no
+// `AT_Partition` command, so the command below is synthesized with a cast. The branch in
+// `import.ts` is a forward-compatibility seam; no parser fixture can reach it today.
+test('defensively refuses a synthetic AT_Partition command by name with its exact detail and position', () => {
   const sql = `ALTER TABLE public.t PARTITION BY RANGE (id);`;
   const statement = {
     sql,

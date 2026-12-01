@@ -27,7 +27,11 @@ slice. This slice is that later slice.
 
 2. `LIKE`, `INHERITS`, and `ALTER TABLE ... PARTITION BY` are refused **by name**:
    the importer emits an exact diagnostic and a marker on the table rather than
-   partially importing them. A refused form is never silently dropped.
+   partially importing them. A refused form is never silently dropped. The
+   `ALTER TABLE ... PARTITION BY` form is absent from the installed
+   `libpg-query` 18.1.5 grammar, so its `AT_Partition` branch is a defensive
+   forward-compatibility seam verified by a synthetic unit test, not behavior
+   derived from a parsed statement.
 
 3. These refusals reuse the existing, family-independent `render-refusal` hazard.
    No new hazard family is introduced. Per ADR 0007,

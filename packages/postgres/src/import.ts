@@ -1173,10 +1173,11 @@ function refuseForm(
   location?: number,
   diagnostics?: PositionedDiagnostic[],
 ): void {
+  const position = sourcePosition(statement, location);
   (draft.unsupportedForms ??= []).push({
     form,
     detail,
-    position: sourcePosition(statement, location),
+    position,
   });
   if (diagnostics !== undefined) {
     diagnostics.push({
@@ -1186,7 +1187,7 @@ function refuseForm(
         code: 'unsupported-attribute',
         object: identity,
         message: detail,
-        position: statement.start,
+        position,
       },
     });
   }
@@ -3695,8 +3696,10 @@ export function translateAlterTableCommand(
     return;
   }
 
-  // PostgreSQL's grammar has no `ALTER TABLE … PARTITION BY`, but a future parser may still
-  // surface the command; refuse it by name rather than silently skipping the action.
+  // Forward-compatibility seam, not parser-derived behavior: the installed grammar
+  // (libpg-query 18.1.5) has no `AT_Partition` command, so this branch cannot be reached
+  // from a parsed statement today. It names the form in case a future parser surfaces it,
+  // rather than silently skipping the action; the unit test for it is synthetic.
   if (command.subtype === ('AT_Partition' as string)) {
     refuseForm(
       statement,
