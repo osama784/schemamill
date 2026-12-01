@@ -5818,7 +5818,8 @@ const partitionRoundTripScene = (): LiveScene => {
       {
         description: 'the children are partitions',
         sql:
-          "select string_agg(relispartition::text, ',' order by relname) from pg_class" +
+          "select string_agg(case when relispartition then 't' else 'f' end, ',' order by relname)" +
+          ' from pg_class' +
           " where oid in ('public.events_2026'::regclass, 'public.events_rest'::regclass," +
           " 'public.events_direct'::regclass)",
         expected: 't,t,t',
