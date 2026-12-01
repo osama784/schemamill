@@ -16,9 +16,13 @@
  *   schema-qualified identity replaces the table wholesale, clearing its foreign keys, unique
  *   constraints, check constraints, indexes, and comment. `IF NOT EXISTS` is flagged and
  *   dropped — one `dropped IF NOT EXISTS from <schema.table>` flag — and the table still
- *   imports; a repeated create flags per statement even though the last definition wins. A
- *   `PARTITION OF` child reports only its partition skip, never the clause flag; a partitioned
- *   parent still imports, with the `partitioning clauses` flag then the clause flag.
+ *   imports; a repeated create flags per statement even though the last definition wins.
+ *   `PARTITION BY` becomes the table's `partition`, and `PARTITION OF` becomes the child's
+ *   `partitionOf` with a qualified parent and tagged bound; both children and parents import.
+ *   `ATTACH PARTITION` binds the named child; `DETACH PARTITION` clears that binding, and a
+ *   concurrent or finalized detach also records a `partitionDetach` carrier. A `LIKE` clause,
+ *   `INHERITS`, or `ALTER TABLE … PARTITION BY` is refused by name onto the table's
+ *   `unsupportedForms` instead of being partially modeled or silently dropped.
  * - `ALTER TABLE` imports `ADD COLUMN` (including inline identity), `ADD GENERATED … AS
  *   IDENTITY`, `SET GENERATED`/`SET <option>` identity clauses, and `DROP IDENTITY`, in the
  *   order the statement lists them; `ALTER COLUMN … SET STORAGE` and `SET COMPRESSION` apply
@@ -112,7 +116,7 @@
  *   and named.
  *
  * Boundary for `CREATE TABLE` extras: what the model cannot represent becomes a flag on the
- * imported table — inheritance, partitioning clauses, typed-table definitions, `ON COMMIT`
+ * imported table — typed-table definitions, `ON COMMIT`
  * behaviour, tablespace, access method, storage parameters, and temporary persistence. What
  * the model does carry reads instead: a column's `COLLATE` as the written,
  * whitespace-normalized name, its inline `STORAGE` and `COMPRESSION` qualifiers as the
@@ -147,6 +151,7 @@
  */
 
 import type {
+  BoundValue,
   CheckConstraint,
   Column,
   ColumnCompression,
@@ -167,6 +172,7 @@ import type {
   Index,
   IndexElement,
   Model,
+  PartitionDetach,
   Policy,
   PolicyCommand,
   PrimaryKey,
@@ -183,6 +189,7 @@ import type {
   Table,
   TableIdentity,
   TablePersistence,
+  UnsupportedForm,
   UniqueConstraint,
   View,
   ViewCheckOption,
@@ -276,6 +283,14 @@ interface TableDraft {
   persistence?: TablePersistence;
   /** Storage options from `WITH` and `ALTER … SET (…)`; absent means none. */
   storageParameters?: Readonly<Record<string, string>>;
+  /** `PARTITION BY` strategy and key, absent when the table is not partitioned. */
+  partition?: NonNullable<Table['partition']>;
+  /** `PARTITION OF` / `ATTACH PARTITION` parent and bound, absent when not a partition. */
+  partitionOf?: NonNullable<Table['partitionOf']>;
+  /** A non-transactional `DETACH PARTITION` recorded for a later standalone step. */
+  partitionDetach?: PartitionDetach;
+  /** Named source forms refused rather than partially modeled; absent when none. */
+  unsupportedForms?: UnsupportedForm[];
   /** Source positions of generated columns, for the post-passes that flag illegal shapes. */
   readonly generatedPositions: Map<string, SourcePosition>;
   /** The table's comment; a repeated `CREATE TABLE` replaces it wholesale. */
@@ -1018,6 +1033,162 @@ function translateStatement(
   diagnostics.push(skipStatement(statement, description, object));
 }
 
+/** The model's strategy word for the parser's `PARTITION_STRATEGY_*` enum. */
+function partitionStrategy(
+  strategy: string | undefined,
+): NonNullable<Table['partition']>['strategy'] | undefined {
+  switch (strategy) {
+    case 'PARTITION_STRATEGY_RANGE':
+      return 'range';
+    case 'PARTITION_STRATEGY_LIST':
+      return 'list';
+    case 'PARTITION_STRATEGY_HASH':
+      return 'hash';
+    default:
+      return undefined;
+  }
+}
+
+/** A partition key's column names: each `PartitionElem` name, or a bare expression's column. */
+function partitionKey(params: readonly Node[] | undefined): readonly string[] {
+  const key: string[] = [];
+  for (const node of params ?? []) {
+    if (!('PartitionElem' in node)) continue;
+    const element = node.PartitionElem;
+    if (element.name !== undefined) {
+      key.push(element.name);
+    } else if (element.expr !== undefined) {
+      const columns: string[] = [];
+      collectPartitionColumns(element.expr, columns);
+      key.push(...columns);
+    }
+  }
+  return key;
+}
+
+/** Column names named anywhere inside a partition-key expression, in source order. */
+function collectPartitionColumns(value: unknown, found: string[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectPartitionColumns(item, found);
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  if ('ColumnRef' in value) {
+    const names = stringList((value as { ColumnRef: { fields?: Node[] } }).ColumnRef.fields);
+    const column = names[names.length - 1];
+    if (column !== undefined) found.push(column);
+    return;
+  }
+  for (const child of Object.values(value)) collectPartitionColumns(child, found);
+}
+
+/** One bound value: a literal as written, or one of PostgreSQL's three bound markers. */
+function boundValue(node: Node): BoundValue | undefined {
+  if ('A_Const' in node) {
+    if (node.A_Const.isnull === true) return { kind: 'null' };
+    const text = constantText(node);
+    return text === undefined ? undefined : { kind: 'literal', text };
+  }
+  if ('ColumnRef' in node) {
+    const names = stringList(node.ColumnRef.fields);
+    if (names.length === 1) {
+      const word = names[0]?.toLowerCase();
+      if (word === 'minvalue') return { kind: 'minvalue' };
+      if (word === 'maxvalue') return { kind: 'maxvalue' };
+    }
+  }
+  return undefined;
+}
+
+/** The bound values a range/list datum list carries, in source order. */
+function boundValues(nodes: readonly Node[] | undefined): readonly BoundValue[] {
+  const values: BoundValue[] = [];
+  for (const node of nodes ?? []) {
+    const value = boundValue(node);
+    if (value !== undefined) {
+      values.push(value);
+      continue;
+    }
+    const text = constantText(node);
+    if (text !== undefined) values.push({ kind: 'literal', text });
+  }
+  return values;
+}
+
+/** The tagged bound a `PARTITION OF` / `ATTACH PARTITION` carries. */
+function partitionBound(
+  bound: NonNullable<CreateStmt['partbound']>,
+): NonNullable<Table['partitionOf']>['bound'] | undefined {
+  if (bound.is_default === true) return { kind: 'default' };
+  switch (bound.strategy) {
+    case 'r':
+      return {
+        kind: 'range',
+        lower: boundValues(bound.lowerdatums),
+        upper: boundValues(bound.upperdatums),
+      };
+    case 'l':
+      return { kind: 'list', values: boundValues(bound.listdatums) };
+    case 'h':
+      return { kind: 'hash', modulus: bound.modulus ?? 0, remainder: bound.remainder ?? 0 };
+    default:
+      return undefined;
+  }
+}
+
+/** A qualified parent identity; an unqualified name resolves against the importer's `public`. */
+function parentIdentity(relation: RangeVar | undefined): TableIdentity {
+  return { schema: relation?.schemaname ?? 'public', name: relation?.relname ?? '' };
+}
+
+/** A structured source position: a byte `location` within this statement's SQL, else its start. */
+function sourcePosition(statement: ParsedStatement, location?: number): SourcePosition {
+  if (location === undefined || location < 0) return statement.start;
+  const index = byteOffsetToUtf16(statement.sql, location);
+  let line = statement.start.line;
+  let lineStart = 0;
+  for (let cursor = 0; cursor < index; cursor += 1) {
+    if (statement.sql[cursor] === '\n') {
+      line += 1;
+      lineStart = cursor + 1;
+    }
+  }
+  const column = line === statement.start.line ? statement.start.column + index : index - lineStart + 1;
+  return { offset: statement.start.offset + index, line, column };
+}
+
+/**
+ * Marks a named table with a source form the model cannot carry. The exact diagnostic wording
+ * travels on the table, and the same wording is reported as a flag so the import stays loud.
+ */
+function refuseForm(
+  statement: ParsedStatement,
+  draft: TableDraft,
+  identity: string,
+  form: UnsupportedForm['form'],
+  detail: string,
+  location?: number,
+  diagnostics?: PositionedDiagnostic[],
+): void {
+  (draft.unsupportedForms ??= []).push({
+    form,
+    detail,
+    position: sourcePosition(statement, location),
+  });
+  if (diagnostics !== undefined) {
+    diagnostics.push({
+      offset: statement.start.offset,
+      diagnostic: {
+        kind: 'flag',
+        code: 'unsupported-attribute',
+        object: identity,
+        message: detail,
+        position: statement.start,
+      },
+    });
+  }
+}
+
 function translateCreateTable(
   statement: ParsedStatement,
   create: CreateStmt,
@@ -1028,18 +1199,6 @@ function translateCreateTable(
   const schema = create.relation?.schemaname ?? 'public';
   const name = create.relation?.relname ?? '';
   const identity = tableIdentityName({ schema, name });
-
-  // A partition's rows belong to its parent; a plain table would be the wrong object.
-  if (create.partbound !== undefined) {
-    diagnostics.push(
-      skipStatement(
-        statement,
-        `partition ${identity} (a partition is not a plain table)`,
-        identity,
-      ),
-    );
-    return;
-  }
 
   // The owner post-pass treats a partitioned parent as unread, like the catalog reader; a
   // repeated CREATE TABLE replaces the draft, so a table that stops being partitioned must
@@ -1066,6 +1225,10 @@ function translateCreateTable(
   draft.exclusionBackingNames.clear();
   draft.persistence = undefined;
   draft.storageParameters = undefined;
+  draft.partition = undefined;
+  draft.partitionOf = undefined;
+  draft.partitionDetach = undefined;
+  draft.unsupportedForms = undefined;
   draft.generatedPositions.clear();
   delete draft.comment;
   // The draft sees the columns as they are collected, so a table-level not-null constraint —
@@ -1105,7 +1268,15 @@ function translateCreateTable(
       continue;
     }
     if ('TableLikeClause' in element) {
-      diagnostics.push(flagAttribute(statement, identity, 'LIKE clause'));
+      refuseForm(
+        statement,
+        draft,
+        identity,
+        'like',
+        `LIKE clause on ${identity} is not represented yet; the table is marked unsupported`,
+        undefined,
+        diagnostics,
+      );
       continue;
     }
     diagnostics.push(
@@ -1801,8 +1972,33 @@ function translateCreateTableExtras(
     diagnostics.push(flagAttribute(statement, identity, description));
   };
 
-  if ((create.inhRelations ?? []).length > 0) flag('inheritance');
-  if (create.partspec !== undefined) flag('partitioning clauses');
+  if (create.inhRelations !== undefined && create.inhRelations.length > 0) {
+    // `PARTITION OF` also puts its parent in `inhRelations`; that parent is modeled as
+    // `partitionOf` below, not refused as an inheritance form.
+    if (create.partbound === undefined) {
+      refuseForm(
+        statement,
+        draft,
+        identity,
+        'inherits',
+        `inheritance on ${identity} is not represented yet; the table is marked unsupported`,
+        'RangeVar' in create.inhRelations[0]!
+          ? create.inhRelations[0]!.RangeVar.location
+          : undefined,
+        diagnostics,
+      );
+    } else {
+      const parent = parentIdentity(
+        create.inhRelations[0] !== undefined && 'RangeVar' in create.inhRelations[0]
+          ? create.inhRelations[0].RangeVar
+          : undefined,
+      );
+      const bound = partitionBound(create.partbound);
+      if (bound !== undefined) draft.partitionOf = { parent, bound };
+    }
+  }
+  const strategy = partitionStrategy(create.partspec?.strategy);
+  if (strategy !== undefined) draft.partition = { strategy, key: partitionKey(create.partspec?.partParams) };
   if (create.ofTypename !== undefined) {
     const typeName = typeNameText(create.ofTypename);
     flag(`typed-table definition OF ${typeName}`);
@@ -3298,6 +3494,7 @@ function translateAlterTable(
       command.AlterTableCmd,
       identity,
       tableDraft,
+      tables,
       diagnostics,
       context,
       alter.objtype,
@@ -3305,11 +3502,12 @@ function translateAlterTable(
   }
 }
 
-function translateAlterTableCommand(
+export function translateAlterTableCommand(
   statement: ParsedStatement,
   command: AlterTableCmd,
   identity: string,
   draft: TableDraft,
+  tables: Map<string, TableDraft>,
   diagnostics: PositionedDiagnostic[],
   context: AlterTableContext,
   objectType: string | undefined,
@@ -3490,6 +3688,58 @@ function translateAlterTableCommand(
 
   if (command.subtype === 'AT_SetStatistics') {
     applyStatisticsTarget(statement, command, identity, draft, diagnostics);
+    return;
+  }
+
+  // PostgreSQL's grammar has no `ALTER TABLE … PARTITION BY`, but a future parser may still
+  // surface the command; refuse it by name rather than silently skipping the action.
+  if (command.subtype === ('AT_Partition' as string)) {
+    refuseForm(
+      statement,
+      draft,
+      identity,
+      'alter-partition-by',
+      `ALTER TABLE PARTITION BY on ${identity} is not represented yet; the table is marked unsupported`,
+      undefined,
+      diagnostics,
+    );
+    return;
+  }
+
+  if (
+    (command.subtype === 'AT_AttachPartition' ||
+      command.subtype === 'AT_DetachPartition' ||
+      command.subtype === 'AT_DetachPartitionFinalize') &&
+    command.def !== undefined &&
+    'PartitionCmd' in command.def
+  ) {
+    const partitionCommand = command.def.PartitionCmd;
+    const child = parentIdentity(partitionCommand.name);
+    const partition = tables.get(tableKey(child.schema, child.name));
+    if (partition === undefined) {
+      diagnostics.push(
+        skipStatement(statement, alterTableActionDescription(command.subtype, identity), identity),
+      );
+      return;
+    }
+    if (command.subtype === 'AT_AttachPartition') {
+      const bound =
+        partitionCommand.bound === undefined
+          ? undefined
+          : partitionBound(partitionCommand.bound);
+      if (bound !== undefined) {
+        partition.partitionOf = { parent: { schema: draft.schema, name: draft.name }, bound };
+      }
+      return;
+    }
+    partition.partitionOf = undefined;
+    const finalize = command.subtype === 'AT_DetachPartitionFinalize';
+    if (finalize || partitionCommand.concurrent === true) {
+      partition.partitionDetach = {
+        parent: { schema: draft.schema, name: draft.name },
+        mode: finalize ? 'finalize' : 'concurrently',
+      };
+    }
     return;
   }
 
@@ -6187,6 +6437,12 @@ function finalizeTable(draft: TableDraft): Table {
   if (rowLevelSecurity !== undefined) table.rowLevelSecurity = rowLevelSecurity;
   if (draft.persistence !== undefined) table.persistence = draft.persistence;
   if (draft.storageParameters !== undefined) table.storageParameters = draft.storageParameters;
+  if (draft.partition !== undefined) table.partition = draft.partition;
+  if (draft.partitionOf !== undefined) table.partitionOf = draft.partitionOf;
+  if (draft.partitionDetach !== undefined) table.partitionDetach = draft.partitionDetach;
+  if (draft.unsupportedForms !== undefined && draft.unsupportedForms.length > 0) {
+    table.unsupportedForms = draft.unsupportedForms;
+  }
   if (draft.owner !== undefined) table.owner = draft.owner;
   if (draft.privileges.length > 0) table.privileges = canonicalGrants(draft.privileges);
   if (draft.comment !== undefined) table.comment = draft.comment;

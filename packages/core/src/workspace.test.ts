@@ -3851,6 +3851,7 @@ function partitionModel(
   partition: Table['partition'],
   partitionOf: Table['partitionOf'],
   unsupportedForms: Table['unsupportedForms'],
+  partitionDetach: Table['partitionDetach'] = undefined,
 ): Model {
   return {
     tables: [
@@ -3865,6 +3866,7 @@ function partitionModel(
         policies: [],
         ...(partition === undefined ? {} : { partition }),
         ...(partitionOf === undefined ? {} : { partitionOf }),
+        ...(partitionDetach === undefined ? {} : { partitionDetach }),
         ...(unsupportedForms === undefined ? {} : { unsupportedForms }),
       },
     ],
@@ -3896,6 +3898,7 @@ test('serializeModel round-trips a partition strategy and key through resolveWor
   const bytes = serializeModel(bare);
   assert.equal(bytes.includes('"partition"'), false);
   assert.equal(bytes.includes('"partitionOf"'), false);
+  assert.equal(bytes.includes('"partitionDetach"'), false);
   assert.equal(bytes.includes('"unsupportedForms"'), false);
 });
 
@@ -3927,6 +3930,19 @@ test('serializeModel round-trips every partition bound and bound-value variant',
     const bytes = serializeModel(model);
     const payload = JSON.parse(bytes) as { tables: Array<{ partitionOf?: unknown }> };
     assert.deepStrictEqual(payload.tables[0]!.partitionOf, { parent, bound });
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, bytes);
+    assert.deepStrictEqual((await resolveOk(dir)).model, model);
+  }
+});
+
+test('serializeModel round-trips a non-transactional partitionDetach carrier', async (t) => {
+  for (const mode of ['concurrently', 'finalize'] as const) {
+    const detach = { parent: { schema: 'public', name: 'events' }, mode };
+    const model = partitionModel(undefined, undefined, undefined, detach);
+    const bytes = serializeModel(model);
+    const payload = JSON.parse(bytes) as { tables: Array<{ partitionDetach?: unknown }> };
+    assert.deepStrictEqual(payload.tables[0]!.partitionDetach, detach);
     const dir = await fixtureDir(t);
     await writeWorkspace(dir, bytes);
     assert.deepStrictEqual((await resolveOk(dir)).model, model);

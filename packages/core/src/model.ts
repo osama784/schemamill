@@ -176,6 +176,16 @@ export type PartitionBound =
   | { kind: 'hash'; modulus: number; remainder: number };
 
 /**
+ * A `DETACH PARTITION … CONCURRENTLY` or `… FINALIZE` the importer cannot run inside a migration
+ * transaction. `parent` is the table the partition was detached from; `mode` is the SQL form
+ * that made the detach non-transactional. WS3 turns this carrier into a standalone step.
+ */
+export interface PartitionDetach {
+  readonly parent: TableIdentity;
+  readonly mode: 'concurrently' | 'finalize';
+}
+
+/**
  * One source form the importer refused by name rather than partially modeling. `form` names
  * the refused DDL form, `detail` is its exact diagnostic wording, and `position` points at the
  * source. Refused forms ride on the family-independent `render-refusal` hazard.
@@ -231,6 +241,11 @@ export interface Table extends TableIdentity {
    * table is not a partition. The parent is a table identity, not a separately modeled object.
    */
   readonly partitionOf?: { parent: TableIdentity; bound: PartitionBound };
+  /**
+   * A non-transactional partition detach recorded for a later plan step; absent means the table
+   * has no such detach. The partition itself keeps no `partitionOf` after the detach.
+   */
+  readonly partitionDetach?: PartitionDetach;
   /**
    * Source DDL forms the importer refused by name rather than partially modeling — `LIKE`,
    * `INHERITS`, and `ALTER TABLE … PARTITION BY`. Each carries its exact diagnostic and source

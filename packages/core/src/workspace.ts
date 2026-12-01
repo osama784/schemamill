@@ -23,6 +23,7 @@ import type {
   IndexElement,
   Model,
   PartitionBound,
+  PartitionDetach,
   Policy,
   PolicyCommand,
   PrimaryKey,
@@ -646,6 +647,10 @@ function serializePartitionOf(partitionOf: NonNullable<Table['partitionOf']>): o
   };
 }
 
+function serializePartitionDetach(detach: PartitionDetach): object {
+  return { parent: serializeName(detach.parent), mode: detach.mode };
+}
+
 function serializeUnsupportedForm(form: UnsupportedForm): object {
   return {
     form: form.form,
@@ -680,6 +685,9 @@ function serializeTable(table: Table): object {
     ...(table.partitionOf === undefined
       ? {}
       : { partitionOf: serializePartitionOf(table.partitionOf) }),
+    ...(table.partitionDetach === undefined
+      ? {}
+      : { partitionDetach: serializePartitionDetach(table.partitionDetach) }),
     ...(table.unsupportedForms === undefined
       ? {}
       : { unsupportedForms: table.unsupportedForms.map(serializeUnsupportedForm) }),
@@ -943,6 +951,7 @@ const TABLE_KEYS = [
   'storageParameters',
   'partition',
   'partitionOf',
+  'partitionDetach',
   'unsupportedForms',
   'owner',
   'privileges',
@@ -970,6 +979,7 @@ const COLUMN_KEYS = [
 const GENERATED_KEYS = ['expression', 'stored'] as const;
 const PARTITION_KEYS = ['strategy', 'key'] as const;
 const PARTITION_OF_KEYS = ['parent', 'bound'] as const;
+const PARTITION_DETACH_KEYS = ['parent', 'mode'] as const;
 const BOUND_VALUE_UNION_KEYS = ['kind', 'text'] as const;
 const BOUND_VALUE_MARKER_KEYS = ['kind'] as const;
 const PARTITION_BOUND_UNION_KEYS = [
@@ -1088,6 +1098,7 @@ const PARTITION_BOUND_KINDS: readonly PartitionBound['kind'][] = [
   'list',
   'hash',
 ];
+const PARTITION_DETACH_MODES: readonly PartitionDetach['mode'][] = ['concurrently', 'finalize'];
 const UNSUPPORTED_FORM_FORMS: readonly UnsupportedForm['form'][] = [
   'like',
   'inherits',
@@ -1408,6 +1419,12 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
       parsePartitionOf,
     );
     if (!partitionOf.ok) return partitionOf;
+    const partitionDetach = parseOptional(
+      object.partitionDetach,
+      fieldPath(path, 'partitionDetach'),
+      parsePartitionDetach,
+    );
+    if (!partitionDetach.ok) return partitionDetach;
     const unsupportedForms = parseOptional(
       object.unsupportedForms,
       fieldPath(path, 'unsupportedForms'),
@@ -1444,6 +1461,9 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
         : { storageParameters: storageParameters.value }),
       ...(partition.value === undefined ? {} : { partition: partition.value }),
       ...(partitionOf.value === undefined ? {} : { partitionOf: partitionOf.value }),
+      ...(partitionDetach.value === undefined
+        ? {}
+        : { partitionDetach: partitionDetach.value }),
       ...(unsupportedForms.value === undefined
         ? {}
         : { unsupportedForms: unsupportedForms.value }),
@@ -1730,6 +1750,32 @@ function parsePartitionOf(value: unknown, path: string): Parsed<NonNullable<Tabl
     const bound = parsePartitionBound(object.bound, fieldPath(path, 'bound'));
     if (!bound.ok) return bound;
     return parsed({ parent: parent.value, bound: bound.value });
+  });
+}
+
+/** A non-transactional detach carrier: the parent identity and the SQL mode. */
+function parsePartitionDetach(value: unknown, path: string): Parsed<PartitionDetach> {
+  return parseObject(value, path, PARTITION_DETACH_KEYS, (object) => {
+    const parent = parseObject(
+      object.parent,
+      fieldPath(path, 'parent'),
+      NAME_KEYS,
+      (parentObject, at) => {
+        const schema = parseNonEmptyString(parentObject.schema, fieldPath(at, 'schema'));
+        if (!schema.ok) return schema;
+        const name = parseNonEmptyString(parentObject.name, fieldPath(at, 'name'));
+        return name.ok ? parsed<TableIdentity>({ schema: schema.value, name: name.value }) : name;
+      },
+    );
+    if (!parent.ok) return parent;
+    const mode = parseEnum(
+      object.mode,
+      fieldPath(path, 'mode'),
+      PARTITION_DETACH_MODES,
+      'partition detach mode',
+    );
+    if (!mode.ok) return mode;
+    return parsed({ parent: parent.value, mode: mode.value });
   });
 }
 
