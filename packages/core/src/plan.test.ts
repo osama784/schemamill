@@ -9798,6 +9798,26 @@ test('a partitioning change becomes an alter-partitioning step after persistence
       partition: { strategy: 'hash', key: ['id'] },
     },
   ]);
+
+  // Adding a strategy to a plain table keeps the same one step in the same transactional group;
+  // the renderer refuses it because PostgreSQL has no ALTER TABLE ... PARTITION BY form.
+  const plain = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const partitioned = model(
+    table('t', {
+      columns: [column('id', { type: 'integer' })],
+      partition: { strategy: 'range', key: ['id'] },
+    }),
+  );
+  const added = plan(plain, partitioned);
+  assert.deepStrictEqual(added.steps, [
+    {
+      kind: 'alter-partitioning',
+      table: identity('t'),
+      partition: { strategy: 'range', key: ['id'] },
+    },
+  ]);
+  assert.equal(added.groups.length, 1);
+  assert.equal(added.groups[0]?.transactional, true);
 });
 
 test('an added child carries its bound in an attach-partition step', () => {

@@ -5585,6 +5585,20 @@ test('a partitioned table renders PARTITION BY in the create suffix and attaches
     ].join('\n'),
   );
   assert.ok(!build.includes('PARTITION OF'), 'no typed column list precedes PARTITION OF');
+
+  // An existing table cannot gain a strategy: PostgreSQL has no ALTER TABLE ... PARTITION BY,
+  // so the modeled change refuses by name while the create suffix above stays unchanged.
+  const plain = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const partitioned = model(
+    table('t', {
+      columns: [column('id', { type: 'integer' })],
+      partition: { strategy: 'range', key: ['id'] },
+    }),
+  );
+  assertRefusal(
+    () => renderSql(plan(plain, partitioned), { baseline: plain, targetModel: partitioned }),
+    'refusing to render: alter-partitioning on public.t cannot add partitioning to an existing table; PostgreSQL has no ALTER TABLE ... PARTITION BY form',
+  );
 });
 
 test('ATTACH PARTITION renders each bound kind verbatim', () => {

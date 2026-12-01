@@ -1137,7 +1137,14 @@ function renderStep(step: Step, targetVersion: number, detectedMajor?: number): 
       if (step.partition === undefined) {
         throw new RenderRefusalError(`cannot remove partitioning from ${renderTable(step.table)}`);
       }
-      return `ALTER TABLE ${renderTable(step.table)} ${renderPartitionBy(step.partition)};`;
+      // PostgreSQL has no `ALTER TABLE ... PARTITION BY`: a strategy is only legal on CREATE.
+      // The step still models the change for review, but rendering must refuse rather than emit
+      // SQL the server rejects. CREATE's `PARTITION BY` suffix and ATTACH/DETACH are unaffected.
+      throw new RenderRefusalError(
+        `refusing to render: alter-partitioning on ${renderTable(
+          step.table,
+        )} cannot add partitioning to an existing table; PostgreSQL has no ALTER TABLE ... PARTITION BY form`,
+      );
     case 'refuse-unsupported-form':
       throw new RenderRefusalError(unsupportedMemberMessage(step.identity));
     case 'add-identity':

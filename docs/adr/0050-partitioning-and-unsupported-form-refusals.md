@@ -38,7 +38,10 @@ slice. This slice is that later slice.
    `ALTER TABLE ... PARTITION BY` form is absent from the installed
    `libpg-query` 18.1.5 grammar, so its `AT_Partition` branch is a defensive
    forward-compatibility seam verified by a synthetic unit test, not behavior
-   derived from a parsed statement.
+   derived from a parsed statement. Adding a partition strategy to an existing table is
+   likewise refused at render time: PostgreSQL has no `ALTER TABLE ... PARTITION BY` form,
+   so a strategy is legal only on `CREATE TABLE`, while `alter-partitioning` still models
+   the change for review and `ATTACH PARTITION` / `DETACH PARTITION` stay valid.
 
 3. These refusals reuse the existing, family-independent `render-refusal` hazard.
    No new hazard family is introduced. Per ADR 0007,

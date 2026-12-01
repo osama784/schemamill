@@ -5672,15 +5672,16 @@ const partitionChildGuardsScene = (): LiveScene => ({
 });
 
 /**
- * The partition round trip: a plain parent and two plain children become a range-partitioned
- * parent with one range child and one DEFAULT child. The plan check pins the migration SQL —
- * `ALTER TABLE … PARTITION BY RANGE` before the two `ATTACH PARTITION` statements — and the
- * build check pins the `PARTITION BY` create suffix. A `PARTITION OF` child is created on both
- * databases after the build (through `probes` on the applied side and `targetExtraSql` on the
- * target side), so the applied and target dumps both carry that server form and the round trip
- * proves both attach spellings import to the same `partitionOf` model. PostgreSQL's `PARTITION OF`
- * takes no typed column list — the child takes the parent's columns — so the raw statement must
- * name only the parent and the bound.
+ * The partition round trip: the baseline already has a range-partitioned parent and one range
+ * child; the migration adds a DEFAULT child through a valid `CREATE TABLE` plus `ATTACH
+ * PARTITION` pair. The plan check pins that SQL, and the build check pins the `PARTITION BY`
+ * create suffix on a new parent. A `PARTITION OF` child is created on both databases after the
+ * build (through `probes` on the applied side and `targetExtraSql` on the target side), so the
+ * applied and target dumps both carry that server form and the round trip proves both attach
+ * spellings import to the same `partitionOf` model. PostgreSQL's `PARTITION OF` takes no typed
+ * column list — the child takes the parent's columns — so the raw statement must name only the
+ * parent and the bound. Adding a partition strategy to an existing table is refused instead:
+ * PostgreSQL has no `ALTER TABLE ... PARTITION BY` form.
  */
 const partitionRoundTripScene = (): LiveScene => {
   const eventColumns = () => [
@@ -5688,16 +5689,12 @@ const partitionRoundTripScene = (): LiveScene => {
     column('region', { type: 'text' }),
     column('occurred', { type: 'date' }),
   ];
-  const baseline = model(
-    table('events', { columns: eventColumns() }),
-    table('events_2026', { columns: eventColumns() }),
-    table('events_rest', { columns: eventColumns() }),
-  );
-  const target = model(
+  const parent = () =>
     table('events', {
       columns: eventColumns(),
       partition: { strategy: 'range', key: ['occurred'] },
-    }),
+    });
+  const firstChild = () =>
     table('events_2026', {
       columns: eventColumns(),
       partitionOf: {
@@ -5708,7 +5705,11 @@ const partitionRoundTripScene = (): LiveScene => {
           upper: [{ kind: 'literal', text: "'2027-01-01'" }],
         },
       },
-    }),
+    });
+  const baseline = model(parent(), firstChild());
+  const target = model(
+    parent(),
+    firstChild(),
     table('events_rest', {
       columns: eventColumns(),
       partitionOf: { parent: identity('events'), bound: { kind: 'default' } },
@@ -5726,10 +5727,10 @@ const partitionRoundTripScene = (): LiveScene => {
     probes: [directChild],
     planChecks: [
       {
-        description: 'the migration partitions the parent and attaches both children in order',
+        description: 'the migration creates a DEFAULT child and attaches it to the parent',
         failure: (steps, migration, serverMajor, options) => {
           const kinds = steps.map((step) => step.kind).join(',');
-          if (kinds !== 'alter-partitioning,attach-partition,attach-partition') {
+          if (kinds !== 'create-table,attach-partition') {
             return `unexpected steps: ${kinds}`;
           }
           if (migration.groups.length !== 1 || migration.groups[0]?.transactional !== true) {
@@ -5743,9 +5744,11 @@ const partitionRoundTripScene = (): LiveScene => {
           });
           const expected = [
             'BEGIN;',
-            'ALTER TABLE public.events PARTITION BY RANGE (occurred);',
-            'ALTER TABLE public.events ATTACH PARTITION public.events_2026' +
-              " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+            'CREATE TABLE public.events_rest (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ');',
             'ALTER TABLE public.events ATTACH PARTITION public.events_rest DEFAULT;',
             'COMMIT;',
             '',
@@ -5787,6 +5790,23 @@ const partitionRoundTripScene = (): LiveScene => {
           ].join('\n');
           return sql === expected ? undefined : `sql: ${JSON.stringify(sql)}`;
         },
+      },
+    ],
+    baselineChecks: [
+      {
+        description: 'the baseline parent is already partitioned',
+        sql: relKindOf('events'),
+        expected: 'p',
+      },
+      {
+        description: 'the baseline parent partition key',
+        sql: "select pg_get_partkeydef('public.events'::regclass)",
+        expected: 'RANGE (occurred)',
+      },
+      {
+        description: 'the baseline parent has its range child attached',
+        sql: "select count(*) from pg_inherits where inhparent = 'public.events'::regclass",
+        expected: '1',
       },
     ],
     checks: [
