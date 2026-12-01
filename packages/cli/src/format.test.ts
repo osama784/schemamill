@@ -2181,6 +2181,10 @@ const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
   rowLevelSecurity: true,
   persistence: true,
   storageParameters: true,
+  partition: true,
+  partitionOf: true,
+  partitionDetach: true,
+  unsupportedForms: true,
   owner: true,
   privileges: true,
   comment: true,
@@ -2207,6 +2211,23 @@ test('formatTable has an explicit fixture covering every Table field', () => {
     rowLevelSecurity: { enabled: false, forced: true },
     persistence: 'unlogged',
     storageParameters: undefined,
+    partition: { strategy: 'range', key: ['id'] },
+    partitionOf: {
+      parent: { schema: 'app', name: 'parents' },
+      bound: {
+        kind: 'range',
+        lower: [{ kind: 'literal', text: '0' }],
+        upper: [{ kind: 'maxvalue' }],
+      },
+    },
+    partitionDetach: { parent: { schema: 'app', name: 'parents' }, mode: 'concurrently' },
+    unsupportedForms: [
+      {
+        form: 'like',
+        detail: 'LIKE is not modeled',
+        position: { offset: 0, line: 1, column: 1 },
+      },
+    ],
     owner: 'app_owner',
     privileges: [{ grantee: 'reader', privileges: ['SELECT'] }],
     comment: 'not a table member line',
@@ -2226,8 +2247,118 @@ test('formatTable has an explicit fixture covering every Table field', () => {
       '    index widgets_id_idx (id)',
       `    ${POLICY_line(READ_POLICY)}`,
       '    row-level security enabled false, forced true',
+      '    partition range (id)',
+      '    partition of app.parents FROM (0) TO (MAXVALUE)',
+      '    detach from app.parents (concurrently)',
+      '    refused LIKE at line 1: LIKE is not modeled',
       '    owner app_owner',
       '    grant reader: SELECT',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('partition and refused-form changes print in the diff vocabulary', () => {
+  const changes: TableChange[] = [
+    {
+      kind: 'partition-changed',
+      before: { strategy: 'range', key: ['id'] },
+      after: { strategy: 'hash', key: ['id'] },
+    },
+    {
+      kind: 'partition-membership-changed',
+      before: {
+        parent: { schema: 'app', name: 'parent' },
+        bound: { kind: 'default' },
+      },
+    },
+    { kind: 'partition-detach', parent: { schema: 'app', name: 'parent' }, mode: 'concurrently' },
+    {
+      kind: 'unsupported-form',
+      form: 'like',
+      detail: 'LIKE is not modeled',
+      position: { offset: 0, line: 2, column: 1 },
+    },
+  ];
+  assert.equal(
+    formatChanges([{ kind: 'table-changed', table: { schema: 'app', name: 'child' }, changes }]),
+    [
+      '~ table app.child',
+      '    partitioning range (id) → hash (id)',
+      '    partition of app.parent DEFAULT → none',
+      '    detach from app.parent (concurrently)',
+      '    refused LIKE at line 2: LIKE is not modeled',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('partition steps and refusal markers print their identity and mode', () => {
+  const marker = {
+    identity: { schema: 'app', name: 'child' },
+    form: 'inherits' as const,
+    detail: 'INHERITS is not modeled',
+    position: { offset: 3, line: 1, column: 4 },
+  };
+  const steps: Step[] = [
+    {
+      kind: 'attach-partition',
+      table: { schema: 'app', name: 'child' },
+      parent: { schema: 'app', name: 'parent' },
+      bound: { kind: 'default' },
+    },
+    {
+      kind: 'detach-partition',
+      table: { schema: 'app', name: 'child' },
+      parent: { schema: 'app', name: 'parent' },
+      mode: 'finalize',
+    },
+    { kind: 'alter-partitioning', table: { schema: 'app', name: 'parent' } },
+    { kind: 'refuse-unsupported-form', ...marker },
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+  assert.equal(
+    formatPlan({ steps, groups: [{ start: 0, end: steps.length, transactional: true }] }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ` 1. ${'attach-partition'.padEnd(width)}  app.child: attach to app.parent DEFAULT`,
+      ` 2. ${'detach-partition'.padEnd(width)}  app.child: detach from app.parent (finalize)`,
+      ` 3. ${'alter-partitioning'.padEnd(width)}  app.parent: partitioning none`,
+      ` 4. ${'refuse-unsupported-form'.padEnd(width)}  app.child: refused INHERITS at line 1: INHERITS is not modeled`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('partition refusals print the marker detail and the standalone detach mode', () => {
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: {
+        kind: 'refused-form',
+        table: { schema: 'app', name: 'child' },
+        form: 'alter-partition-by',
+        detail: 'ALTER TABLE … PARTITION BY is not modeled',
+        position: { offset: 0, line: 1, column: 1 },
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'partition-detach',
+        table: { schema: 'app', name: 'child' },
+        mode: 'concurrently',
+      },
+    },
+  ];
+  assert.equal(
+    formatHazards(hazards),
+    [
+      'Hazards:',
+      '  step 1 render-refusal app.child: refused ALTER TABLE … PARTITION BY: ALTER TABLE … PARTITION BY is not modeled — rendering refuses this plan.',
+      '  step 2 render-refusal app.child: DETACH PARTITION concurrently cannot run inside a transaction — this step stands alone.',
       '',
     ].join('\n'),
   );

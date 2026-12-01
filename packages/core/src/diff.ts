@@ -1,3 +1,4 @@
+import type { SourcePosition } from './diagnostic.ts';
 import { compareIndexElements, indexElementsKey, sameIndexElements } from './index-elements.ts';
 import { canonicalIntType } from './identity.ts';
 import type { Identity, IdentityGeneration } from './identity.ts';
@@ -101,6 +102,13 @@ import { sameViewColumns, viewColumnIncompatibility } from './view-columns.ts';
  * bound equal to the old type's bound becomes the new type's bound, so the conversion is
  * applied first and `minValue`/`maxValue` are reported against its result.
  *
+ * A table's partitioning and membership are compared as opaque canonical structures: a strategy
+ * or key difference, or a parent or bound difference, is one finding carrying both sides.
+ * Detach intent comes from the target's recorded `partitionDetach` (a non-transactional form)
+ * or, when none is recorded, a baseline membership the target no longer states (plain detach).
+ * Refused source forms are not structural attributes to converge: each target marker is
+ * reported as its own finding, verbatim, so an unchanged table can still refuse a plan.
+ *
  * A column's identity — its `GENERATED … AS IDENTITY` descriptor — is a column property, not
  * a sequence entity, and compares as the `identity` part of the column's change, alongside
  * the scalar fields `type`, `notNull`, `notNullName`, `default`, `collation`, `storage`,
@@ -145,10 +153,12 @@ import { sameViewColumns, viewColumnIncompatibility } from './view-columns.ts';
  *    then check constraints removed, added, and changed, each sorted in the model's
  *    check-constraint order (expression, then name, absent first); then indexes removed,
  *    added, and changed, each sorted by name, absent first; then the table's
- *    `persistence-changed` entry when the two sides' persistence differs, then `owner-changed`
- *    and `privileges-changed` when the role owner or canonical grant list differs. Changed pairs are
+ *    `persistence-changed` entry when the two sides' persistence differs, followed by
+ *    `partition-changed`, `partition-membership-changed`, `partition-detach`, and one
+ *    `unsupported-form` per target marker, in that fixed order; then `owner-changed` and
+ *    `privileges-changed` when the role owner or canonical grant list differs. Changed pairs are
  *    ordered by their baseline member in that member's order, then by their target member the
- *    same way.
+ *    same way. A marker on an otherwise unchanged table still produces its finding.
  * 3. Columns are never sorted: column entries keep the stored source order of the side they
  *    come from, as point 2 describes, and no entry states a column's position. A table with no
  *    reported changes is therefore not necessarily structurally identical to its counterpart:
@@ -363,6 +373,44 @@ export type TableChange =
    * the default, and is omitted.
    */
   | { kind: 'persistence-changed'; before?: TablePersistence; after?: TablePersistence }
+  /**
+   * A table's partitioning descriptor differs. Both sides are carried when both state one;
+   * an absent side means the table is not partitioned on that side.
+   */
+  | {
+      kind: 'partition-changed';
+      before?: NonNullable<Table['partition']>;
+      after?: NonNullable<Table['partition']>;
+    }
+  /**
+   * A table's partition membership differs: its parent and/or bound. Both sides are carried
+   * when both state one; an absent side means the table is not a partition on that side.
+   */
+  | {
+      kind: 'partition-membership-changed';
+      before?: NonNullable<Table['partitionOf']>;
+      after?: NonNullable<Table['partitionOf']>;
+    }
+  /**
+   * A table is detached from its parent. `mode` is absent for a plain `DETACH PARTITION`,
+   * which is transactional, and states the non-transactional form the importer recorded.
+   */
+  | {
+      kind: 'partition-detach';
+      parent: TableIdentity;
+      mode?: 'concurrently' | 'finalize';
+    }
+  /**
+   * One source form the importer refused by name. The marker rides on the target table even
+   * when the table is otherwise unchanged, so the plan can refuse it rather than model it
+   * wrongly. Its exact detail and source position are carried verbatim.
+   */
+  | {
+      kind: 'unsupported-form';
+      form: NonNullable<Table['unsupportedForms']>[number]['form'];
+      detail: string;
+      position: SourcePosition;
+    }
   /** A table's role owner differs; a side that states none is omitted. */
   | { kind: 'owner-changed'; before?: string; after?: string }
   /** A table's canonical grant list differs; each side's list is an independent copy. */
@@ -1304,8 +1352,86 @@ function copyTable(table: Table): Table {
     ...(table.storageParameters === undefined
       ? {}
       : { storageParameters: canonicalStorageParameters(table.storageParameters) }),
+    ...(table.partition === undefined
+      ? {}
+      : { partition: { strategy: table.partition.strategy, key: [...table.partition.key] } }),
+    ...(table.partitionOf === undefined
+      ? {}
+      : {
+          partitionOf: {
+            parent: copyTableIdentity(table.partitionOf.parent),
+            bound: copyBound(table.partitionOf.bound),
+          },
+        }),
+    ...(table.partitionDetach === undefined
+      ? {}
+      : {
+          partitionDetach: {
+            parent: copyTableIdentity(table.partitionDetach.parent),
+            mode: table.partitionDetach.mode,
+          },
+        }),
+    ...(table.unsupportedForms === undefined
+      ? {}
+      : { unsupportedForms: table.unsupportedForms.map(copyUnsupportedForm) }),
     ...(table.privileges === undefined ? {} : { privileges: canonicalGrants(table.privileges) }),
   };
+}
+
+/** An independent copy of a partition bound, including every nested value. */
+function copyBound(
+  bound: NonNullable<Table['partitionOf']>['bound'],
+): NonNullable<Table['partitionOf']>['bound'] {
+  switch (bound.kind) {
+    case 'default':
+      return { kind: 'default' };
+    case 'range':
+      return {
+        kind: 'range',
+        lower: bound.lower.map((value) => ({ ...value })),
+        upper: bound.upper.map((value) => ({ ...value })),
+      };
+    case 'list':
+      return { kind: 'list', values: bound.values.map((value) => ({ ...value })) };
+    case 'hash':
+      return { kind: 'hash', modulus: bound.modulus, remainder: bound.remainder };
+  }
+}
+
+/** An independent copy of a refused-form marker and its source position. */
+function copyUnsupportedForm(
+  form: NonNullable<Table['unsupportedForms']>[number],
+): NonNullable<Table['unsupportedForms']>[number] {
+  return { ...form, position: { ...form.position } };
+}
+
+/** A table identity independent of the caller's model. */
+function copyTableIdentity(identity: TableIdentity): TableIdentity {
+  return { schema: identity.schema, name: identity.name };
+}
+
+/** Whether two partitioning descriptors state the same strategy and key list. */
+function samePartition(
+  before: NonNullable<Table['partition']> | undefined,
+  after: NonNullable<Table['partition']> | undefined,
+): boolean {
+  if (before === undefined || after === undefined) return before === after;
+  return (
+    before.strategy === after.strategy && JSON.stringify(before.key) === JSON.stringify(after.key)
+  );
+}
+
+/** Whether two membership descriptors state the same parent and bound. */
+function sameMembership(
+  before: NonNullable<Table['partitionOf']> | undefined,
+  after: NonNullable<Table['partitionOf']> | undefined,
+): boolean {
+  if (before === undefined || after === undefined) return before === after;
+  return (
+    before.parent.schema === after.parent.schema &&
+    before.parent.name === after.parent.name &&
+    JSON.stringify(before.bound) === JSON.stringify(after.bound)
+  );
 }
 
 /** One matched foreign-key pair, remembered with both sides for a change entry. */
@@ -1396,6 +1522,63 @@ function diffTable(
       ...(baseline.persistence === undefined ? {} : { before: baseline.persistence }),
       ...(target.persistence === undefined ? {} : { after: target.persistence }),
     });
+  }
+  if (!samePartition(baseline.partition, target.partition)) {
+    changes.push({
+      kind: 'partition-changed',
+      ...(baseline.partition === undefined
+        ? {}
+        : {
+            before: {
+              strategy: baseline.partition.strategy,
+              key: [...baseline.partition.key],
+            },
+          }),
+      ...(target.partition === undefined
+        ? {}
+        : { after: { strategy: target.partition.strategy, key: [...target.partition.key] } }),
+    });
+  }
+  // A removal of the baseline membership is always owned by the detach finding, whether the
+  // target records a non-transactional form or falls back to a plain detach: reporting the
+  // membership removal separately would emit a second detach for the same table.
+  const detachOwnsMembership =
+    baseline.partitionOf !== undefined && target.partitionOf === undefined;
+  if (!detachOwnsMembership && !sameMembership(baseline.partitionOf, target.partitionOf)) {
+    changes.push({
+      kind: 'partition-membership-changed',
+      ...(baseline.partitionOf === undefined
+        ? {}
+        : {
+            before: {
+              parent: copyTableIdentity(baseline.partitionOf.parent),
+              bound: copyBound(baseline.partitionOf.bound),
+            },
+          }),
+      ...(target.partitionOf === undefined
+        ? {}
+        : {
+            after: {
+              parent: copyTableIdentity(target.partitionOf.parent),
+              bound: copyBound(target.partitionOf.bound),
+            },
+          }),
+    });
+  }
+  if (target.partitionDetach !== undefined) {
+    changes.push({
+      kind: 'partition-detach',
+      parent: copyTableIdentity(target.partitionDetach.parent),
+      mode: target.partitionDetach.mode,
+    });
+  } else if (baseline.partitionOf !== undefined && target.partitionOf === undefined) {
+    changes.push({
+      kind: 'partition-detach',
+      parent: copyTableIdentity(baseline.partitionOf.parent),
+    });
+  }
+  for (const form of target.unsupportedForms ?? []) {
+    changes.push({ kind: 'unsupported-form', ...copyUnsupportedForm(form) });
   }
   if (baseline.owner !== target.owner) {
     changes.push({

@@ -1,5 +1,6 @@
 import { canonicalDefaultPrivileges } from '@schemamill/core';
 import type {
+  BoundValue,
   CheckConstraint,
   Column,
   DefaultPrivilege,
@@ -270,6 +271,26 @@ function renderDefaultPrivilege(privilege: DefaultPrivilege): string {
   );
 }
 
+/** A partition bound as compact code-spelled text. */
+function renderBound(bound: NonNullable<Table['partitionOf']>['bound']): string {
+  const value = (entry: BoundValue): string =>
+    entry.kind === 'literal' ? codeSpan(entry.text) : codeSpan(entry.kind.toUpperCase());
+  switch (bound.kind) {
+    case 'default':
+      return codeSpan('DEFAULT');
+    case 'range':
+      return `${codeSpan('FROM')} (${bound.lower.map(value).join(', ')}) ${codeSpan('TO')} (${bound.upper
+        .map(value)
+        .join(', ')})`;
+    case 'list':
+      return `${codeSpan('IN')} (${bound.values.map(value).join(', ')})`;
+    case 'hash':
+      return `${codeSpan('WITH')} (${codeSpan('MODULUS')} ${codeSpan(String(bound.modulus))}, ${codeSpan(
+        'REMAINDER',
+      )} ${codeSpan(String(bound.remainder))})`;
+  }
+}
+
 function renderTable(out: MarkdownBuilder, table: Table): void {
   out.heading(3, `Table ${qualified(table.schema, table.name)}`);
   if (table.comment !== undefined) out.bullet(`Comment: ${fmt(table.comment)}`);
@@ -280,6 +301,31 @@ function renderTable(out: MarkdownBuilder, table: Table): void {
       .map((key) => `${codeSpan(key)} = ${codeSpan(table.storageParameters![key]!)}`)
       .join(', ');
     out.bullet(`Storage parameters: ${parameters}`);
+  }
+  if (table.partition !== undefined) {
+    out.bullet(
+      `Partitioning: ${fmt(table.partition.strategy)} by ${table.partition.key
+        .map(codeSpan)
+        .join(', ')}`,
+    );
+  }
+  if (table.partitionOf !== undefined) {
+    out.bullet(
+      `Partition of: ${qualified(table.partitionOf.parent.schema, table.partitionOf.parent.name)} ${renderBound(table.partitionOf.bound)}`,
+    );
+  }
+  if (table.partitionDetach !== undefined) {
+    out.bullet(
+      `Partition detach: ${qualified(
+        table.partitionDetach.parent.schema,
+        table.partitionDetach.parent.name,
+      )} (${fmt(table.partitionDetach.mode)})`,
+    );
+  }
+  for (const form of table.unsupportedForms ?? []) {
+    out.bullet(
+      `Refused form: ${fmt(form.form)} at line ${form.position.line}: ${fmt(form.detail)}`,
+    );
   }
   if (table.owner !== undefined) out.bullet(`Owner: ${fmt(table.owner)}`);
   if (table.privileges !== undefined && table.privileges.length > 0) {

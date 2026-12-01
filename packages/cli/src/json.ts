@@ -483,6 +483,21 @@ function mapTable(table: Table): object {
     ...(table.storageParameters === undefined
       ? {}
       : { storageParameters: { ...table.storageParameters } }),
+    ...(table.partition === undefined
+      ? {}
+      : { partition: { strategy: table.partition.strategy, key: [...table.partition.key] } }),
+    ...(table.partitionOf === undefined ? {} : { partitionOf: structuredClone(table.partitionOf) }),
+    ...(table.partitionDetach === undefined
+      ? {}
+      : { partitionDetach: structuredClone(table.partitionDetach) }),
+    ...(table.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: table.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: table.privileges.map(mapGrant) }),
     ...(table.comment === undefined ? {} : { comment: table.comment }),
@@ -702,6 +717,20 @@ function mapHazardEntity(entity: HazardEntity): object {
         declaration: entity.declaration,
         targetVersion: entity.targetVersion,
         floor: entity.floor,
+      };
+    case 'refused-form':
+      return {
+        kind: 'refused-form',
+        table: mapTableIdentity(entity.table),
+        form: entity.form,
+        detail: entity.detail,
+        position: { ...entity.position },
+      };
+    case 'partition-detach':
+      return {
+        kind: 'partition-detach',
+        table: mapTableIdentity(entity.table),
+        mode: entity.mode,
       };
     default:
       return assertNever(entity, 'HazardEntity');
@@ -929,6 +958,35 @@ function mapTableChange(change: TableChange): object {
         ...(change.before === undefined ? {} : { before: change.before }),
         ...(change.after === undefined ? {} : { after: change.after }),
       };
+    case 'partition-changed':
+      return {
+        kind: 'partition-changed',
+        ...(change.before === undefined
+          ? {}
+          : { before: { strategy: change.before.strategy, key: [...change.before.key] } }),
+        ...(change.after === undefined
+          ? {}
+          : { after: { strategy: change.after.strategy, key: [...change.after.key] } }),
+      };
+    case 'partition-membership-changed':
+      return {
+        kind: 'partition-membership-changed',
+        ...(change.before === undefined ? {} : { before: structuredClone(change.before) }),
+        ...(change.after === undefined ? {} : { after: structuredClone(change.after) }),
+      };
+    case 'partition-detach':
+      return {
+        kind: 'partition-detach',
+        parent: mapTableIdentity(change.parent),
+        ...(change.mode === undefined ? {} : { mode: change.mode }),
+      };
+    case 'unsupported-form':
+      return {
+        kind: 'unsupported-form',
+        form: change.form,
+        detail: change.detail,
+        position: { ...change.position },
+      };
     case 'owner-changed':
       return {
         kind: 'owner-changed',
@@ -1024,6 +1082,41 @@ function mapStep(step: Step): object {
         kind: 'alter-persistence',
         table: mapTableIdentity(step.table),
         ...(step.persistence === undefined ? {} : { persistence: step.persistence }),
+      };
+    case 'attach-partition':
+      return {
+        kind: 'attach-partition',
+        table: mapTableIdentity(step.table),
+        parent: mapTableIdentity(step.parent),
+        bound: structuredClone(step.bound),
+      };
+    case 'detach-partition':
+      return {
+        kind: 'detach-partition',
+        table: mapTableIdentity(step.table),
+        parent: mapTableIdentity(step.parent),
+        mode: step.mode,
+      };
+    case 'alter-partitioning':
+      return {
+        kind: 'alter-partitioning',
+        table: mapTableIdentity(step.table),
+        ...(step.partition === undefined
+          ? {}
+          : {
+              partition: {
+                strategy: step.partition.strategy,
+                key: [...step.partition.key],
+              },
+            }),
+      };
+    case 'refuse-unsupported-form':
+      return {
+        kind: 'refuse-unsupported-form',
+        identity: mapTableIdentity(step.identity),
+        form: step.form,
+        detail: step.detail,
+        position: { ...step.position },
       };
     case 'add-identity':
       return {

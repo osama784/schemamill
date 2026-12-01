@@ -147,6 +147,19 @@ const TABLE: Table = {
   rowLevelSecurity: { enabled: true, forced: false },
   persistence: 'unlogged',
   storageParameters: { fillfactor: '80', autovacuum_enabled: 'false' },
+  partition: { strategy: 'range', key: ['id'] },
+  partitionOf: {
+    parent: { schema: 'app', name: 'parents' },
+    bound: { kind: 'list', values: [{ kind: 'literal', text: '1' }] },
+  },
+  partitionDetach: { parent: { schema: 'app', name: 'parents' }, mode: 'finalize' },
+  unsupportedForms: [
+    {
+      form: 'inherits',
+      detail: 'INHERITS is not modeled',
+      position: { offset: 12, line: 3, column: 4 },
+    },
+  ],
   owner: 'postgres',
   privileges: [GRANT],
   comment: 'a widget',
@@ -230,6 +243,22 @@ const TABLE_CHANGES: readonly TableChange[] = [
     after: { beta: '2' },
   },
   { kind: 'persistence-changed', before: 'unlogged' },
+  {
+    kind: 'partition-changed',
+    before: { strategy: 'range', key: ['id'] },
+    after: { strategy: 'hash', key: ['id'] },
+  },
+  {
+    kind: 'partition-membership-changed',
+    before: { parent: TABLE_ID, bound: { kind: 'default' } },
+  },
+  { kind: 'partition-detach', parent: TABLE_ID, mode: 'concurrently' },
+  {
+    kind: 'unsupported-form',
+    form: 'like',
+    detail: 'LIKE is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  },
   { kind: 'owner-changed', before: 'postgres', after: 'app' },
   { kind: 'privileges-changed', before: [GRANT], after: [GRANT] },
 ];
@@ -303,6 +332,21 @@ const STEPS: readonly Step[] = [
   { kind: 'add-not-null', table: TABLE_ID, column: 'id' },
   { kind: 'alter-storage-parameters', table: TABLE_ID, set: { alpha: '1' }, reset: ['beta'] },
   { kind: 'alter-persistence', table: TABLE_ID, persistence: 'unlogged' },
+  {
+    kind: 'attach-partition',
+    table: TABLE_ID,
+    parent: TABLE_ID,
+    bound: { kind: 'default' },
+  },
+  { kind: 'detach-partition', table: TABLE_ID, parent: TABLE_ID, mode: 'finalize' },
+  { kind: 'alter-partitioning', table: TABLE_ID, partition: { strategy: 'range', key: ['id'] } },
+  {
+    kind: 'refuse-unsupported-form',
+    identity: TABLE_ID,
+    form: 'like',
+    detail: 'LIKE is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  },
   { kind: 'add-identity', table: TABLE_ID, name: 'id', identity: IDENTITY },
   { kind: 'drop-identity', table: TABLE_ID, name: 'id' },
   {
@@ -393,6 +437,18 @@ const DECLARATION_ENTITY: HazardEntity = {
   targetVersion: 13,
   floor: 18,
 };
+const REFUSED_FORM_ENTITY: HazardEntity = {
+  kind: 'refused-form',
+  table: TABLE_ID,
+  form: 'like',
+  detail: 'LIKE is not modeled',
+  position: { offset: 0, line: 1, column: 1 },
+};
+const PARTITION_DETACH_ENTITY: HazardEntity = {
+  kind: 'partition-detach',
+  table: TABLE_ID,
+  mode: 'concurrently',
+};
 
 /** One instance of every `Hazard` kind, spanning every `HazardEntity` kind. */
 const HAZARDS: readonly Hazard[] = [
@@ -428,6 +484,8 @@ const HAZARDS: readonly Hazard[] = [
   { kind: 'render-refusal', step: 8, entity: INDEX_COLLISION_ENTITY },
   { kind: 'render-refusal', step: 9, entity: CONSTRAINT_COLLISION_ENTITY },
   { kind: 'render-refusal', step: 10, entity: DECLARATION_ENTITY },
+  { kind: 'render-refusal', step: 11, entity: REFUSED_FORM_ENTITY },
+  { kind: 'render-refusal', step: 12, entity: PARTITION_DETACH_ENTITY },
 ];
 
 const GROUPS: readonly TransactionGroup[] = [
@@ -572,6 +630,10 @@ const TABLE_CHANGE_KEYS: Record<TableChange['kind'], readonly string[]> = {
   'row-level-security-changed': ['kind', 'before?', 'after?'],
   'storage-parameters-changed': ['kind', 'before', 'after'],
   'persistence-changed': ['kind', 'before?', 'after?'],
+  'partition-changed': ['kind', 'before?', 'after?'],
+  'partition-membership-changed': ['kind', 'before?', 'after?'],
+  'partition-detach': ['kind', 'parent', 'mode?'],
+  'unsupported-form': ['kind', 'form', 'detail', 'position'],
   'owner-changed': ['kind', 'before?', 'after?'],
   'privileges-changed': ['kind', 'before?', 'after?'],
 };
@@ -587,6 +649,10 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   'add-not-null': ['kind', 'table', 'column', 'name?'],
   'alter-storage-parameters': ['kind', 'table', 'set', 'reset'],
   'alter-persistence': ['kind', 'table', 'persistence?'],
+  'attach-partition': ['kind', 'table', 'parent', 'bound'],
+  'detach-partition': ['kind', 'table', 'parent', 'mode'],
+  'alter-partitioning': ['kind', 'table', 'partition?'],
+  'refuse-unsupported-form': ['kind', 'identity', 'form', 'detail', 'position'],
   'add-identity': ['kind', 'table', 'name', 'identity'],
   'drop-identity': ['kind', 'table', 'name'],
   'alter-identity': ['kind', 'table', 'name', 'fields'],
@@ -674,6 +740,10 @@ const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
   rowLevelSecurity: true,
   persistence: true,
   storageParameters: true,
+  partition: true,
+  partitionOf: true,
+  partitionDetach: true,
+  unsupportedForms: true,
   owner: true,
   privileges: true,
   comment: true,
@@ -728,6 +798,8 @@ const HAZARD_ENTITY_KEYS: Record<HazardEntity['kind'], readonly string[]> = {
   table: ['kind', 'table'],
   'name-collision': ['kind', 'scope', 'schema', 'table?', 'names'],
   'unsupported-declaration': ['kind', 'schema', 'table?', 'declaration', 'targetVersion', 'floor'],
+  'refused-form': ['kind', 'table', 'form', 'detail', 'position'],
+  'partition-detach': ['kind', 'table', 'mode'],
 };
 
 const INDEX_OWNER_KEYS: Record<IndexOwner['kind'], readonly string[]> = {
@@ -835,6 +907,23 @@ const ALLOWED_KEYS = new Set<string>([
   'indexes',
   'persistence',
   'storageParameters',
+  'partition',
+  'partitionOf',
+  'partitionDetach',
+  'unsupportedForms',
+  'bound',
+  'parent',
+  'mode',
+  'form',
+  'detail',
+  'strategy',
+  'key',
+  'values',
+  'lower',
+  'upper',
+  'modulus',
+  'remainder',
+  'kind',
   'comment',
   'type',
   'notNull',
@@ -1093,6 +1182,10 @@ test('policies and row-level security map with exact recursive keys on a table p
     'rowLevelSecurity',
     'persistence',
     'storageParameters',
+    'partition',
+    'partitionOf',
+    'partitionDetach',
+    'unsupportedForms',
     'owner',
     'privileges',
     'comment',
@@ -1182,6 +1275,10 @@ test('a generated column and storage parameters map with exact recursive keys on
       'rowLevelSecurity',
       'persistence',
       'storageParameters',
+      'partition',
+      'partitionOf',
+      'partitionDetach',
+      'unsupportedForms',
       'owner',
       'privileges',
       'comment',
@@ -1563,4 +1660,73 @@ test('the JSON mapper carries expression elements, INCLUDE, and the partial WHER
     include: ['c'],
     where: 'a > 0',
   });
+});
+
+test('partition findings, steps, and refusal hazards map with exact DTO keys', () => {
+  const marker = {
+    form: 'like' as const,
+    detail: 'LIKE is not modeled',
+    position: { offset: 4, line: 2, column: 5 },
+  };
+  const changes: TableChange[] = [
+    {
+      kind: 'partition-changed',
+      before: { strategy: 'range', key: ['id'] },
+      after: { strategy: 'hash', key: ['id'] },
+    },
+    { kind: 'partition-detach', parent: TABLE_ID, mode: 'concurrently' },
+    { kind: 'unsupported-form', ...marker },
+  ];
+  const compare = buildJsonDocument(
+    compareInput([{ kind: 'table-changed', table: TABLE_ID, changes }]),
+  ) as Extract<JsonDocument, { command: 'compare' }>;
+  const mappedChanges = (compare.result.changes[0] as { changes: object[] }).changes;
+  assert.deepEqual(mappedChanges[0], {
+    kind: 'partition-changed',
+    before: { strategy: 'range', key: ['id'] },
+    after: { strategy: 'hash', key: ['id'] },
+  });
+  assert.deepEqual(mappedChanges[1], {
+    kind: 'partition-detach',
+    parent: TABLE_ID,
+    mode: 'concurrently',
+  });
+  assert.deepEqual(mappedChanges[2], { kind: 'unsupported-form', ...marker });
+
+  const steps: Step[] = [
+    { kind: 'detach-partition', table: TABLE_ID, parent: TABLE_ID, mode: 'finalize' },
+    { kind: 'refuse-unsupported-form', identity: TABLE_ID, ...marker },
+  ];
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'partition-detach', table: TABLE_ID, mode: 'finalize' },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', table: TABLE_ID, ...marker },
+    },
+  ];
+  const planned = buildJsonDocument(planInput(steps, hazards)) as Extract<
+    JsonDocument,
+    { command: 'plan' }
+  >;
+  assert.deepEqual(planned.result.steps[0], {
+    kind: 'detach-partition',
+    table: TABLE_ID,
+    parent: TABLE_ID,
+    mode: 'finalize',
+  });
+  assert.deepEqual(planned.result.steps[1], {
+    kind: 'refuse-unsupported-form',
+    identity: TABLE_ID,
+    ...marker,
+  });
+  assert.deepEqual(
+    planned.result.hazards,
+    hazards.map((hazard) => ({ ...hazard })),
+  );
+  assert.deepEqual(assertNoInternalKeys(planned), []);
 });

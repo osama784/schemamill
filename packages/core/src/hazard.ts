@@ -1,3 +1,4 @@
+import type { SourcePosition } from './diagnostic.ts';
 import type {
   SequenceDataType,
   SequenceIdentity,
@@ -17,14 +18,17 @@ import type {
  * may-fail) — plus two family-independent kinds with no family assignment,
  * `generated-column-rewrite` (a destructive rewrite that loses stored rows) and `render-refusal`.
  * `render-refusal` is a render-guard refusal surfaced as a hazard kind, not a fourth family: it
- * covers both a `name-collision` (two claims occupy one index or constraint name) and an
+ * covers a `name-collision` (two claims occupy one index or constraint name), an
  * `unsupported-declaration` (a declaration form newer than the declared target's PostgreSQL
- * floor), and the renderer refuses before emitting SQL. The canonical enumeration is in
+ * floor), a `refused-form` (a partition or inheritance DDL form the importer refused by name),
+ * and a `partition-detach` whose `CONCURRENTLY` or `FINALIZE` mode makes it non-transactional;
+ * the renderer refuses a refused form before emitting SQL and runs a non-transactional detach
+ * outside a wrapper. The canonical enumeration is in
  * [docs/plans/hazards.md](../../../docs/plans/hazards.md).
  *
  * Every hazard carries `step`: the index into `Plan.steps` of the step that carries it, and
- * `entity`: the sequence, identity column, generated column, table, name collision, or unsupported
- * declaration the hazard belongs to.
+ * `entity`: the sequence, identity column, generated column, table, name collision, unsupported
+ * declaration, refused form, or non-transactional detach the hazard belongs to.
  */
 export type Hazard =
   /** The target's `INCREMENT BY 0` — PostgreSQL rejects it at apply (`INCREMENT must not be zero`). */
@@ -101,18 +105,23 @@ export type Hazard =
       readonly entity: Extract<HazardEntity, { readonly kind: 'generated-column' }>;
     }
   /**
-   * The plan's name claims collide in a render guard namespace, or one of its step-backed
-   * declarations needs a newer PostgreSQL than the declared target, so `renderSql` refuses it
-   * before emitting SQL. A name collision carries the later colliding step and both claimants'
-   * names; an unsupported declaration carries the step that declares it, the declaration form,
-   * and the target and floor majors. `compare` can report either fact without rendering.
+   * The plan's name claims collide in a render guard namespace, one of its step-backed
+   * declarations needs a newer PostgreSQL than the declared target, a source form was refused by
+   * name, or a detach must run outside a transaction. A name collision carries the later
+   * colliding step and both claimants' names; an unsupported declaration carries the step that
+   * declares it, the declaration form, and the target and floor majors; a refused form carries
+   * the marker verbatim; a non-transactional detach carries its mode. `compare` can report any of
+   * these facts without rendering.
    */
   | {
       readonly kind: 'render-refusal';
       readonly step: number;
       readonly entity: Extract<
         HazardEntity,
-        { readonly kind: 'name-collision' | 'unsupported-declaration' }
+        {
+          readonly kind:
+            'name-collision' | 'unsupported-declaration' | 'refused-form' | 'partition-detach';
+        }
       >;
     };
 
@@ -132,10 +141,11 @@ export type UnsupportedDeclarationForm =
  * The model entity a hazard belongs to: a sequence, identified by schema and name; an identity
  * column, identified by its table and column name; a table, identified by schema and name; a name
  * collision, identified by its guard scope (schema-wide index or table-scoped constraint), the
- * schema, an optional table, and the two clashing claims' names in earlier-then-later order; or an
+ * schema, an optional table, and the two clashing claims' names in earlier-then-later order; an
  * unsupported declaration, identified by its schema, optional table, form, declared target major,
- * and the major its form first needs. Structured rather than a display label so identities
- * carrying dots or other punctuation stay unambiguous.
+ * and the major its form first needs; a refused form, identified by its table, form, exact detail,
+ * and source position; or a non-transactional detach, identified by its table and mode. Structured
+ * rather than a display label so identities carrying dots or other punctuation stay unambiguous.
  */
 export type HazardEntity =
   | { readonly kind: 'sequence'; readonly sequence: SequenceIdentity }
@@ -156,4 +166,16 @@ export type HazardEntity =
       readonly declaration: UnsupportedDeclarationForm;
       readonly targetVersion: number;
       readonly floor: number;
+    }
+  | {
+      readonly kind: 'refused-form';
+      readonly table: TableIdentity;
+      readonly form: 'like' | 'inherits' | 'alter-partition-by';
+      readonly detail: string;
+      readonly position: SourcePosition;
+    }
+  | {
+      readonly kind: 'partition-detach';
+      readonly table: TableIdentity;
+      readonly mode: 'concurrently' | 'finalize';
     };

@@ -1044,6 +1044,7 @@ function partitionStrategy(
       return 'list';
     case 'PARTITION_STRATEGY_HASH':
       return 'hash';
+    case undefined:
     default:
       return undefined;
   }
@@ -1131,6 +1132,7 @@ function partitionBound(
       return { kind: 'list', values: boundValues(bound.listdatums) };
     case 'h':
       return { kind: 'hash', modulus: bound.modulus ?? 0, remainder: bound.remainder ?? 0 };
+    case undefined:
     default:
       return undefined;
   }
@@ -1153,7 +1155,8 @@ function sourcePosition(statement: ParsedStatement, location?: number): SourcePo
       lineStart = cursor + 1;
     }
   }
-  const column = line === statement.start.line ? statement.start.column + index : index - lineStart + 1;
+  const column =
+    line === statement.start.line ? statement.start.column + index : index - lineStart + 1;
   return { offset: statement.start.offset + index, line, column };
 }
 
@@ -1983,7 +1986,7 @@ function translateCreateTableExtras(
         'inherits',
         `inheritance on ${identity} is not represented yet; the table is marked unsupported`,
         'RangeVar' in create.inhRelations[0]!
-          ? create.inhRelations[0]!.RangeVar.location
+          ? create.inhRelations[0].RangeVar.location
           : undefined,
         diagnostics,
       );
@@ -1998,7 +2001,8 @@ function translateCreateTableExtras(
     }
   }
   const strategy = partitionStrategy(create.partspec?.strategy);
-  if (strategy !== undefined) draft.partition = { strategy, key: partitionKey(create.partspec?.partParams) };
+  if (strategy !== undefined)
+    draft.partition = { strategy, key: partitionKey(create.partspec?.partParams) };
   if (create.ofTypename !== undefined) {
     const typeName = typeNameText(create.ofTypename);
     flag(`typed-table definition OF ${typeName}`);
@@ -3724,9 +3728,7 @@ export function translateAlterTableCommand(
     }
     if (command.subtype === 'AT_AttachPartition') {
       const bound =
-        partitionCommand.bound === undefined
-          ? undefined
-          : partitionBound(partitionCommand.bound);
+        partitionCommand.bound === undefined ? undefined : partitionBound(partitionCommand.bound);
       if (bound !== undefined) {
         partition.partitionOf = { parent: { schema: draft.schema, name: draft.name }, bound };
       }

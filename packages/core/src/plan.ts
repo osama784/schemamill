@@ -6,6 +6,7 @@ import type {
   IdentityFieldChange,
   SequenceFieldChange,
 } from './diff.ts';
+import type { SourcePosition } from './diagnostic.ts';
 import type { Identity } from './identity.ts';
 import { canonicalGrants, compareDefaultPrivileges, compareGrants } from './privileges.ts';
 import { canonicalPolicies, canonicalRowLevelSecurity } from './workspace.ts';
@@ -50,7 +51,7 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * partitions its steps into transaction groups, telling a renderer what applies as one unit;
  * hazards are a separate analysis.
  *
- * A step is one of forty-three kinds. A schema the target's objects use but the baseline's do
+ * A step is one of forty-eight kinds. A schema the target's objects use but the baseline's do
  * not becomes a create-schema step. A table addition becomes a create-table step carrying
  * the table's columns and primary key as they are, plus one add-foreign-key step per foreign
  * key, one add-unique-constraint step per unique constraint, one add-check-constraint step per
@@ -87,10 +88,12 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * removing an object suppresses its revokes because a removed object emits no table change.
  * A changed sequence's role owner and grants take the same steps with a sequence identity.
  *
- * The concurrent index kinds are the plan's only non-transactional steps. A create step is
- * `create-index-concurrently` exactly when the target index states `concurrently: true`; a
- * drop step is `drop-index-concurrently` exactly when the baseline index does. The flag never
- * reaches the diff's equality, so a flag-only difference produces no step at all.
+ * The concurrent index kinds and the non-plain detach modes are the plan's non-transactional
+ * steps. A create step is `create-index-concurrently` exactly when the target index states
+ * `concurrently: true`; a drop step is `drop-index-concurrently` exactly when the baseline index
+ * does. The flag never reaches the diff's equality, so a flag-only difference produces no step at
+ * all. A `detach-partition` with `mode: 'concurrently'` or `'finalize'` stands alone outside a
+ * transaction; the plain mode joins the surrounding transaction group.
  *
  * Identity is never inlined into create-table or add-column: an added table or column whose
  * column carries an identity contributes its own add-identity step, and a column-changed entry
@@ -268,6 +271,13 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * 18b. grant, then alter-owner — one grant per grant only in the target and one role-owner alter
  *     per changed table or sequence, after every add-foreign-key so the object and its grants
  *     exist before the privileges are asserted.
+ *
+ * Partition work brackets the table work: `detach-partition` steps run just before the drops,
+ * `alter-partitioning` just after the phase-13 persistence alters, and `attach-partition` after
+ * the partitioning alters and before the primary-key adds. A target-created table carries its
+ * `PARTITION BY` in the create-table payload, so it needs no separate partitioning alter. One
+ * `refuse-unsupported-form` step is emitted per refused source form — including forms on
+ * otherwise unchanged tables — in the terminal refusal phase after the comments.
  *
  * Within a phase, steps keep the relative order the diff produced: table and sequence changes
  * in identity order, and inside a changed table the diff's documented member order. A table
@@ -480,6 +490,46 @@ export type Step =
    * states the `LOGGED` default (`SET LOGGED`).
    */
   | { kind: 'alter-persistence'; table: TableIdentity; persistence?: TablePersistence }
+  /**
+   * A table becomes a partition of `parent`: `ALTER TABLE parent ATTACH PARTITION table …`.
+   * `bound` is the target's bound as stored.
+   */
+  | {
+      kind: 'attach-partition';
+      table: TableIdentity;
+      parent: TableIdentity;
+      bound: NonNullable<Table['partitionOf']>['bound'];
+    }
+  /**
+   * A table stops being a partition of `parent`. `plain` is transactional; `concurrently` and
+   * `finalize` stand alone outside any transaction (ADR 0007).
+   */
+  | {
+      kind: 'detach-partition';
+      table: TableIdentity;
+      parent: TableIdentity;
+      mode: 'plain' | 'concurrently' | 'finalize';
+    }
+  /**
+   * The target's partitioning descriptor. An absent `partition` states that the table is no
+   * longer partitioned; the renderer refuses that form rather than inventing SQL for it.
+   */
+  | {
+      kind: 'alter-partitioning';
+      table: TableIdentity;
+      partition?: NonNullable<Table['partition']>;
+    }
+  /**
+   * A source form the importer refused by name. The marker rides on the step itself, verbatim,
+   * so neither diffing nor rendering can silently drop it.
+   */
+  | {
+      kind: 'refuse-unsupported-form';
+      identity: TableIdentity;
+      form: NonNullable<Table['unsupportedForms']>[number]['form'];
+      detail: string;
+      position: SourcePosition;
+    }
   /** The target has an identity on a column the baseline does not; the full effective descriptor. */
   | { kind: 'add-identity'; table: TableIdentity; name: string; identity: Identity }
   /** The baseline has an identity on a column the target does not. */
@@ -606,9 +656,11 @@ export function assertNever(value: never, context: string): never {
 
 /**
  * Whether each step kind may run inside a transaction. Every kind but the two concurrent index
- * kinds is transactional; the `Record` is compile-time exhaustive over `Step['kind']`, so a
- * future kind must be classified before the package compiles. A `false` kind makes `groupSteps`
- * stand its step alone, outside any wrapper.
+ * kinds is transactional at the kind level; a `detach-partition` is classified per step by
+ * `stepIsTransactional`, because only its `concurrently` and `finalize` modes are standalone.
+ * The `Record` is compile-time exhaustive over `Step['kind']`, so a future kind must be classified
+ * before the package compiles. A `false` kind makes `groupSteps` stand its step alone, outside any
+ * wrapper.
  */
 export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
   'create-schema': true,
@@ -621,6 +673,10 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
   'add-not-null': true,
   'alter-storage-parameters': true,
   'alter-persistence': true,
+  'attach-partition': true,
+  'detach-partition': true,
+  'alter-partitioning': true,
+  'refuse-unsupported-form': true,
   'add-identity': true,
   'drop-identity': true,
   'alter-identity': true,
@@ -658,6 +714,16 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
 };
 
 /**
+ * Whether one step may run inside a transaction. A `detach-partition` is transactional only in
+ * its plain mode: `CONCURRENTLY` and `FINALIZE` are standalone statements (ADR 0007). Every
+ * other kind follows `TRANSACTIONAL`.
+ */
+export function stepIsTransactional(step: Step): boolean {
+  if (step.kind === 'detach-partition' && step.mode !== 'plain') return false;
+  return TRANSACTIONAL[step.kind];
+}
+
+/**
  * Partitions `steps` into transaction groups: consecutive steps `isTransactional` classifies as
  * transactional coalesce into one group; a step it classifies as non-transactional becomes a
  * group of its own, even beside another non-transactional step. Groups are non-empty and tile
@@ -667,7 +733,7 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
  */
 export function groupSteps(
   steps: readonly Step[],
-  isTransactional: (step: Step) => boolean = (step) => TRANSACTIONAL[step.kind],
+  isTransactional: (step: Step) => boolean = stepIsTransactional,
 ): readonly TransactionGroup[] {
   const groups: TransactionGroup[] = [];
   let open: { start: number; transactional: boolean } | undefined;
@@ -1422,6 +1488,7 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.checkConstraintDrops,
     ...application.exclusionConstraintDrops,
     ...application.revokeSteps,
+    ...application.partitionDetaches,
     ...application.uniqueConstraintDrops,
     ...tableDrops,
     ...application.primaryKeyDrops,
@@ -1433,6 +1500,8 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.notNullAdds,
     ...application.storageParameterAlters,
     ...application.persistenceAlters,
+    ...application.partitionAlters,
+    ...application.partitionAttaches,
     ...application.primaryKeyAdds,
     ...application.uniqueConstraintAdds,
     ...application.checkConstraintAdds,
@@ -1453,6 +1522,7 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.identityAlters,
     ...policyPhases.late,
     ...commentPhase(application.comments),
+    ...application.refusals,
     ...application.extensionAlters,
     ...application.extensionDrops,
   ];
@@ -1508,6 +1578,14 @@ export interface ChangeApplication {
   readonly storageParameterAlters: Step[];
   /** The persistence alters, after the not-null adds and before the primary-key adds. */
   readonly persistenceAlters: Step[];
+  /** Plain and non-transactional detaches, before the table drops. */
+  readonly partitionDetaches: Step[];
+  /** Partitioning descriptor alters, after the persistence alters. */
+  readonly partitionAlters: Step[];
+  /** Attachments of tables to their parents, after the partitioning alters. */
+  readonly partitionAttaches: Step[];
+  /** Verbatim refused-form markers, including those on otherwise unchanged tables. */
+  readonly refusals: Step[];
   readonly primaryKeyAdds: Step[];
   readonly foreignKeyAdds: Step[];
   readonly uniqueConstraintDrops: Step[];
@@ -1584,6 +1662,10 @@ export function emptyChangeApplication(): ChangeApplication {
     notNullAdds: [],
     storageParameterAlters: [],
     persistenceAlters: [],
+    partitionDetaches: [],
+    partitionAlters: [],
+    partitionAttaches: [],
+    refusals: [],
     primaryKeyAdds: [],
     foreignKeyAdds: [],
     uniqueConstraintDrops: [],
@@ -1832,6 +1914,10 @@ export function applyChange(
           identity: copyColumnIdentity(column.identity),
         });
       }
+      if (change.table.partitionOf !== undefined) {
+        application.partitionAttaches.push(attachStep(change.table, change.table.partitionOf));
+      }
+      application.refusals.push(...refusalSteps(change.table));
       // A created table has no baseline policies or flags, so every carried declaration needs
       // its own step. The phases are assigned later, once the plan knows the whole diff.
       for (const policy of canonicalPolicies(change.table.policies)) {
@@ -2287,6 +2373,49 @@ export function applyChange(
             });
             break;
           }
+          case 'partition-changed': {
+            application.partitionAlters.push({
+              kind: 'alter-partitioning',
+              table: copyIdentity(change.table),
+              ...(tableChange.after === undefined
+                ? {}
+                : { partition: copyStepPayload(tableChange.after) }),
+            });
+            break;
+          }
+          case 'partition-membership-changed': {
+            if (tableChange.before !== undefined) {
+              application.partitionDetaches.push({
+                kind: 'detach-partition',
+                table: copyIdentity(change.table),
+                parent: copyIdentity(tableChange.before.parent),
+                mode: 'plain',
+              });
+            }
+            if (tableChange.after !== undefined) {
+              application.partitionAttaches.push(attachStep(change.table, tableChange.after));
+            }
+            break;
+          }
+          case 'partition-detach': {
+            application.partitionDetaches.push({
+              kind: 'detach-partition',
+              table: copyIdentity(change.table),
+              parent: copyIdentity(tableChange.parent),
+              mode: tableChange.mode ?? 'plain',
+            });
+            break;
+          }
+          case 'unsupported-form': {
+            application.refusals.push({
+              kind: 'refuse-unsupported-form',
+              identity: copyIdentity(change.table),
+              form: tableChange.form,
+              detail: tableChange.detail,
+              position: copyStepPayload(tableChange.position),
+            });
+            break;
+          }
           case 'owner-changed': {
             addOwnerStep(application, { kind: 'table', table: change.table }, tableChange.after);
             break;
@@ -2633,6 +2762,27 @@ function compareStrings(left: string, right: string): number {
 /** A copy of `identity`, independent of the caller's model. */
 function copyIdentity(identity: TableIdentity): TableIdentity {
   return { schema: identity.schema, name: identity.name };
+}
+
+/** One refusal step per marker on `table`, each carrying the marker verbatim. */
+function refusalSteps(table: Table): Step[] {
+  return (table.unsupportedForms ?? []).map((form) => ({
+    kind: 'refuse-unsupported-form',
+    identity: copyIdentity(table),
+    form: form.form,
+    detail: form.detail,
+    position: copyStepPayload(form.position),
+  }));
+}
+
+/** The attachment step for a table whose target states a parent and bound. */
+function attachStep(table: TableIdentity, membership: NonNullable<Table['partitionOf']>): Step {
+  return {
+    kind: 'attach-partition',
+    table: copyIdentity(table),
+    parent: copyIdentity(membership.parent),
+    bound: copyStepPayload(membership.bound),
+  };
 }
 
 /** A copy of `column`, independent of the caller's model, nested descriptors included. */
@@ -2997,9 +3147,11 @@ function copyTable(table: Table): Table {
 }
 
 /**
- * A copy of `table` for a create-table step: columns and primary key as they are, and empty
- * foreign keys, unique constraints, check constraints, exclusion constraints, and indexes, each
- * of which attaches with its own step.
+ * A copy of `table` for a create-table step: columns, primary key, partitioning, membership,
+ * detach carrier, and refused-form markers as they are, and empty foreign keys, unique
+ * constraints, check constraints, exclusion constraints, and indexes, each of which attaches with
+ * its own step. The markers must survive even when the table is otherwise unchanged: they are the
+ * only evidence a renderer has that the source form was refused rather than modeled.
  */
 function copyTableForCreate(table: Table): Table {
   const rowLevelSecurity = canonicalRowLevelSecurity(table.rowLevelSecurity);
@@ -3014,6 +3166,16 @@ function copyTableForCreate(table: Table): Table {
     ...(table.storageParameters === undefined
       ? {}
       : { storageParameters: { ...table.storageParameters } }),
+    ...(table.partition === undefined
+      ? {}
+      : { partition: { strategy: table.partition.strategy, key: [...table.partition.key] } }),
+    ...(table.partitionOf === undefined ? {} : { partitionOf: copyStepPayload(table.partitionOf) }),
+    ...(table.partitionDetach === undefined
+      ? {}
+      : { partitionDetach: copyStepPayload(table.partitionDetach) }),
+    ...(table.unsupportedForms === undefined
+      ? {}
+      : { unsupportedForms: copyStepPayload(table.unsupportedForms) }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined ? {} : { privileges: canonicalGrants(table.privileges) }),
     ...(table.comment === undefined ? {} : { comment: table.comment }),
