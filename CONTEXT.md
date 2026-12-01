@@ -22,6 +22,22 @@ _Avoid_: relation, entity
 A table's attribute, named as PostgreSQL names it. Tables have columns.
 _Avoid_: field, attribute
 
+**Partition**:
+A table split into child tables by a declared strategy and key. The parent carries `partition` (a `range`, `list`, or `hash` strategy and its key); each child carries `partitionOf` naming its parent and its bound. Partitioning travels the model end-to-end: import, diff, `alter-partitioning`/`attach-partition`/`detach-partition` steps, and rendered `PARTITION BY`/`ATTACH PARTITION`/`DETACH PARTITION` SQL.
+_Avoid_: sharded table, partition set
+
+**Partition bound**:
+The rule that assigns rows to one partition child: a tagged `range` lower/upper pair, a `list` value set, a `hash` modulus/remainder, or `default`. Bound values are tagged literals, `minvalue`, `maxvalue`, or `null`, so a server sentinel never masquerades as a quoted literal.
+_Avoid_: partition range, partition condition
+
+**Inheritance**:
+PostgreSQL's old-style parent/child table relation declared with `INHERITS`. It is not partitioning and is not modeled: `INHERITS` is refused by name onto the child's **unsupported form** with an exact diagnostic and a refusal step.
+_Avoid_: parent table relation, table inheritance model
+
+**Unsupported form**:
+A source DDL form the model deliberately refuses rather than partially importing: `LIKE`, `INHERITS`, or `ALTER TABLE … PARTITION BY`. The importer attaches the exact diagnostic and source position to the named table's `unsupportedForms`, and diff, plan, and render carry a `refuse-unsupported-form` step so the refusal is visible end-to-end. Never called a "parse error" or a "skip".
+_Avoid_: skipped clause, unsupported statement, parse error
+
 **Primary key**:
 A table's row identifier: an ordered list of its columns, named in the source or left unnamed. A table has at most one. On import, a primary key whose name is exactly PostgreSQL's generated name for it (`<table>_pkey`) is canonicalized back to unnamed, so a dump of a model-declared unnamed primary key round-trips.
 _Avoid_: pk, key
@@ -298,7 +314,7 @@ A v1-scoped refusal: schemas are modeled as themselves, no ORM schemas, runtime 
 _Avoid_: ORM schema, runtime library, framework integration
 
 **Hazard**:
-A risk annotation on a migration plan, produced before rendering and attached to a step. A definite hazard is a self-inconsistent target PostgreSQL rejects at apply, regardless of stored state; a state-dependent hazard — a bound the plan tightens — may fail depending on the sequence's stored value, which is not modeled. A certain-cost hazard — a persistence flip — rewrites the table under an ACCESS EXCLUSIVE lock at apply. A pre-render name-collision fact — two claims sharing a guard namespace, or a create against occupied baseline state — is a `render-refusal` hazard: the same fact the render guard refuses, reported so `plan` and human `compare` can show it without rendering. A hazard annotates; it never changes a step. The `render-refusal` kind is a render-guard refusal surfaced as a hazard kind, not a fourth family. The canonical enumeration of hazard kinds lives in [the hazards plan](docs/plans/hazards.md). See Guard, Refusal, Migration plan. See Definite hazard, State-dependent hazard, Certain-cost hazard.
+A risk annotation on a migration plan, produced before rendering and attached to a step. A definite hazard is a self-inconsistent target PostgreSQL rejects at apply, regardless of stored state; a state-dependent hazard — a bound the plan tightens — may fail depending on the sequence's stored value, which is not modeled. A certain-cost hazard — a persistence flip — rewrites the table under an ACCESS EXCLUSIVE lock at apply. A pre-render name-collision fact — two claims sharing a guard namespace, a create against occupied baseline state, or a refused source form carried on a `refuse-unsupported-form` step — is a `render-refusal` hazard: the same fact the render guard refuses, reported so `plan` and human `compare` can show it without rendering. A hazard annotates; it never changes a step. The `render-refusal` kind is a render-guard refusal surfaced as a hazard kind, not a fourth family. The canonical enumeration of hazard kinds lives in [the hazards plan](docs/plans/hazards.md). See Guard, Refusal, Migration plan. See Definite hazard, State-dependent hazard, Certain-cost hazard.
 _Avoid_: warning, danger
 
 **Definite hazard**:

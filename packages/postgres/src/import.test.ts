@@ -3598,11 +3598,7 @@ test('imports DEFAULT, LIST, HASH, and MINVALUE/MAXVALUE partition bounds', asyn
   assert.deepEqual(boundOf('p_default'), { kind: 'default' });
   assert.deepEqual(boundOf('l_values'), {
     kind: 'list',
-    values: [
-      { kind: 'literal', text: '1' },
-      { kind: 'literal', text: '2' },
-      { kind: 'null' },
-    ],
+    values: [{ kind: 'literal', text: '1' }, { kind: 'literal', text: '2' }, { kind: 'null' }],
   });
   assert.deepEqual(boundOf('h_bucket'), { kind: 'hash', modulus: 4, remainder: 1 });
   assert.deepEqual(boundOf('p_ends'), {

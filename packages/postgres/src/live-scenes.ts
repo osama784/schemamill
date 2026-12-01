@@ -244,6 +244,10 @@ interface TableParts {
   storageParameters?: Readonly<Record<string, string>>;
   owner?: string;
   privileges?: readonly Grant[];
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
 }
 
 /** A table with the given identity: empty unless parts are supplied. */
@@ -266,6 +270,10 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   ...(parts.storageParameters === undefined ? {} : { storageParameters: parts.storageParameters }),
   ...(parts.owner === undefined ? {} : { owner: parts.owner }),
   ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
 });
 
 /** A foreign key on `columns`: unnamed with no referenced columns unless overridden. */
@@ -5645,6 +5653,453 @@ const partitionChildGuardsScene = (): LiveScene => ({
 });
 
 /**
+ * The partition round trip: a plain parent and two plain children become a range-partitioned
+ * parent with one range child and one DEFAULT child. The plan check pins the migration SQL —
+ * `ALTER TABLE … PARTITION BY RANGE` before the two `ATTACH PARTITION` statements — and the
+ * build check pins the `PARTITION BY` create suffix. A `PARTITION OF` child is created on both
+ * databases after the build (through `probes` on the applied side and `targetExtraSql` on the
+ * target side), so the applied and target dumps both carry that server form and the round trip
+ * proves both attach spellings import to the same `partitionOf` model.
+ */
+const partitionRoundTripScene = (): LiveScene => {
+  const eventColumns = () => [
+    column('id', { type: 'integer' }),
+    column('region', { type: 'text' }),
+    column('occurred', { type: 'date' }),
+  ];
+  const baseline = model(
+    table('events', { columns: eventColumns() }),
+    table('events_2026', { columns: eventColumns() }),
+    table('events_rest', { columns: eventColumns() }),
+  );
+  const target = model(
+    table('events', {
+      columns: eventColumns(),
+      partition: { strategy: 'range', key: ['occurred'] },
+    }),
+    table('events_2026', {
+      columns: eventColumns(),
+      partitionOf: {
+        parent: identity('events'),
+        bound: {
+          kind: 'range',
+          lower: [{ kind: 'literal', text: "'2026-01-01'" }],
+          upper: [{ kind: 'literal', text: "'2027-01-01'" }],
+        },
+      },
+    }),
+    table('events_rest', {
+      columns: eventColumns(),
+      partitionOf: { parent: identity('events'), bound: { kind: 'default' } },
+    }),
+  );
+  const directChild =
+    'CREATE TABLE public.events_direct (id integer, region text, occurred date)' +
+    " PARTITION OF public.events FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');";
+
+  return {
+    name: 'partition-round-trip',
+    baseline,
+    target,
+    targetExtraSql: directChild,
+    probes: [directChild],
+    planChecks: [
+      {
+        description: 'the migration partitions the parent and attaches both children in order',
+        failure: (steps, migration, serverMajor, options) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'alter-partitioning,attach-partition,attach-partition') {
+            return `unexpected steps: ${kinds}`;
+          }
+          if (migration.groups.length !== 1 || migration.groups[0]?.transactional !== true) {
+            return 'the partition migration must be one transactional group';
+          }
+          const sql = renderSql(migration, {
+            ...options,
+            baseline,
+            targetModel: target,
+            targetVersion: serverMajor,
+          });
+          const expected = [
+            'BEGIN;',
+            'ALTER TABLE public.events PARTITION BY RANGE (occurred);',
+            'ALTER TABLE public.events ATTACH PARTITION public.events_2026' +
+              " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+            'ALTER TABLE public.events ATTACH PARTITION public.events_rest DEFAULT;',
+            'COMMIT;',
+            '',
+          ].join('\n');
+          return sql === expected ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'the build renders the PARTITION BY suffix on the parent create',
+        failure: (_steps, _migration, serverMajor) => {
+          const empty: Model = { tables: [], sequences: [], views: [], extensions: [] };
+          const sql = renderSql(plan(empty, target), {
+            baseline: empty,
+            targetModel: target,
+            targetVersion: serverMajor,
+          });
+          const expected = [
+            'BEGIN;',
+            'CREATE TABLE public.events (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ') PARTITION BY RANGE (occurred);',
+            'CREATE TABLE public.events_2026 (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ');',
+            'CREATE TABLE public.events_rest (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ');',
+            'ALTER TABLE public.events ATTACH PARTITION public.events_2026' +
+              " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+            'ALTER TABLE public.events ATTACH PARTITION public.events_rest DEFAULT;',
+            'COMMIT;',
+            '',
+          ].join('\n');
+          return sql === expected ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the parent is a partitioned relation',
+        sql: relKindOf('events'),
+        expected: 'p',
+      },
+      {
+        description: 'the children are partitions',
+        sql:
+          "select string_agg(relispartition::text, ',' order by relname) from pg_class" +
+          " where oid in ('public.events_2026'::regclass, 'public.events_rest'::regclass," +
+          " 'public.events_direct'::regclass)",
+        expected: 't,t,t',
+      },
+      {
+        description: 'the parent partition key',
+        sql: "select pg_get_partkeydef('public.events'::regclass)",
+        expected: 'RANGE (occurred)',
+      },
+      {
+        description: 'the parent has three attached partitions',
+        sql: "select count(*) from pg_inherits where inhparent = 'public.events'::regclass",
+        expected: '3',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'every dump carries the parent strategy and all three bounds',
+        failure: (imported, source) => {
+          const events = imported.model.tables.find((candidate) => candidate.name === 'events');
+          if (
+            events?.partition?.strategy !== 'range' ||
+            events.partition.key.join(',') !== 'occurred'
+          ) {
+            return `${source}: parent partition: ${JSON.stringify(events?.partition)}`;
+          }
+          const bounds = imported.model.tables
+            .filter((candidate) => candidate.name.startsWith('events_'))
+            .map((candidate) => {
+              const bound = candidate.partitionOf?.bound;
+              return bound === undefined
+                ? `${candidate.name}:<none>`
+                : `${candidate.name}:${JSON.stringify(bound)}`;
+            })
+            .sort()
+            .join('; ');
+          const expected = [
+            'events_2026:{"kind":"range","lower":[{"kind":"literal","text":"\'2026-01-01\'"}],"upper":[{"kind":"literal","text":"\'2027-01-01\'"}]}',
+            'events_direct:{"kind":"range","lower":[{"kind":"literal","text":"\'2027-01-01\'"}],"upper":[{"kind":"literal","text":"\'2028-01-01\'"}]}',
+            'events_rest:{"kind":"default"}',
+          ]
+            .sort()
+            .join('; ');
+          return bounds === expected ? undefined : `${source}: bounds: ${bounds}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * The LIKE refusal scene: raw setup SQL builds a LIKE table on both databases, and its catalog
+ * facts pin that the copied columns physically exist. `pg_dump` expands `LIKE` into explicit
+ * columns, so the refusal evidence is the plan fact: a twin model carrying the LIKE marker —
+ * the exact diagnostic the importer attaches — produces a `refuse-unsupported-form` step and
+ * refuses rendering by name. The exact import diagnostic is pinned by a locally runnable test
+ * against a crafted dump, since a live dump cannot carry the clause.
+ */
+const likeRefusalScene = (): LiveScene => {
+  const plain = model(table('plain_probe', { columns: [column('id', { type: 'integer' })] }));
+  const detail =
+    'LIKE clause on public.like_copy is not represented yet; the table is marked unsupported';
+  const marked = model(
+    table('like_copy', {
+      columns: [column('id', { type: 'integer' })],
+      unsupportedForms: [{ form: 'like', detail, position: { offset: 0, line: 1, column: 1 } }],
+    }),
+  );
+
+  return {
+    name: 'like-refusal',
+    setupSql: [
+      'CREATE TABLE public.like_source (id integer, label text);',
+      'CREATE TABLE public.like_copy (LIKE public.like_source);',
+    ].join('\n'),
+    baseline: plain,
+    target: plain,
+    planChecks: [
+      {
+        description: 'a LIKE marker plans a refusal step with the exact import diagnostic',
+        failure: () => {
+          const refusalPlan = plan(plain, marked);
+          const steps = refusalPlan.steps;
+          const step = steps.find((candidate) => candidate.kind === 'refuse-unsupported-form');
+          if (step === undefined || step.kind !== 'refuse-unsupported-form') {
+            return `no refuse-unsupported-form step: ${steps.map((candidate) => candidate.kind).join(',')}`;
+          }
+          if (
+            step.form !== 'like' ||
+            step.detail !== detail ||
+            step.identity.schema !== 'public' ||
+            step.identity.name !== 'like_copy' ||
+            step.position.line !== 1 ||
+            step.position.column !== 1
+          ) {
+            return `refusal step: ${JSON.stringify(step)}`;
+          }
+          if (refusalPlan.groups.length !== 1 || refusalPlan.groups[0]?.transactional !== true) {
+            return 'the refusal step must be one transactional group';
+          }
+          return undefined;
+        },
+      },
+      {
+        description: 'the LIKE marker refuses rendering with the pinned message',
+        failure: (_steps, _plan, serverMajor, options) => {
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(plain, marked), {
+              ...options,
+              baseline: plain,
+              targetModel: marked,
+              targetVersion: serverMajor,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected = 'unsupported member on public.like_copy cannot be planned or rendered';
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the LIKE table physically carries both copied columns',
+        sql: columnsByPosition('like_copy'),
+        expected: 'id,label',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'the dump imports the copied columns without a LIKE marker',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === 'like_copy');
+          const columns = entry?.columns.map((candidate) => candidate.name).join(',');
+          if (columns !== 'id,label') return `${source}: like_copy columns: ${String(columns)}`;
+          if (entry?.unsupportedForms !== undefined) {
+            return `${source}: the dump carries a LIKE marker: ${JSON.stringify(entry.unsupportedForms)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * The INHERITS refusal scene: raw setup SQL builds an old-style inheritance child, and its
+ * catalog facts pin the `pg_inherits` row and the inherited-first column order. A twin model
+ * carrying the inheritance marker — the exact diagnostic the importer attaches — plans a
+ * `refuse-unsupported-form` step and refuses rendering by name. The exact import diagnostic is
+ * pinned by a locally runnable test so the scene does not depend on a server's dump spelling.
+ */
+const inheritsRefusalScene = (): LiveScene => {
+  const plain = model(table('plain_probe', { columns: [column('id', { type: 'integer' })] }));
+  const detail =
+    'inheritance on public.inh_child is not represented yet; the table is marked unsupported';
+  const marked = model(
+    table('inh_child', {
+      columns: [column('id', { type: 'integer' }), column('payload', { type: 'text' })],
+      unsupportedForms: [{ form: 'inherits', detail, position: { offset: 0, line: 1, column: 1 } }],
+    }),
+  );
+
+  return {
+    name: 'inherits-refusal',
+    setupSql: [
+      'CREATE TABLE public.inh_parent (id integer);',
+      'CREATE TABLE public.inh_child (payload text) INHERITS (public.inh_parent);',
+    ].join('\n'),
+    baseline: plain,
+    target: plain,
+    planChecks: [
+      {
+        description: 'an inheritance marker plans a refusal step with the exact import diagnostic',
+        failure: () => {
+          const refusalPlan = plan(plain, marked);
+          const steps = refusalPlan.steps;
+          const step = steps.find((candidate) => candidate.kind === 'refuse-unsupported-form');
+          if (step === undefined || step.kind !== 'refuse-unsupported-form') {
+            return `no refuse-unsupported-form step: ${steps.map((candidate) => candidate.kind).join(',')}`;
+          }
+          if (
+            step.form !== 'inherits' ||
+            step.detail !== detail ||
+            step.identity.schema !== 'public' ||
+            step.identity.name !== 'inh_child'
+          ) {
+            return `refusal step: ${JSON.stringify(step)}`;
+          }
+          if (refusalPlan.groups.length !== 1 || refusalPlan.groups[0]?.transactional !== true) {
+            return 'the refusal step must be one transactional group';
+          }
+          return undefined;
+        },
+      },
+      {
+        description: 'the inheritance marker refuses rendering with the pinned message',
+        failure: (_steps, _plan, serverMajor, options) => {
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(plain, marked), {
+              ...options,
+              baseline: plain,
+              targetModel: marked,
+              targetVersion: serverMajor,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected = 'unsupported member on public.inh_child cannot be planned or rendered';
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the child inherits from the parent',
+        sql:
+          'select count(*) from pg_inherits where inhrelid = ' +
+          "'public.inh_child'::regclass and inhparent = 'public.inh_parent'::regclass",
+        expected: '1',
+      },
+      {
+        description: 'the inherited column comes first in the child',
+        sql: columnsByPosition('inh_child'),
+        expected: 'id,payload',
+      },
+    ],
+  };
+};
+
+/**
+ * The plan/render refusal scene: all three refused source forms — `like`, `inherits`, and
+ * `alter-partition-by` — carry the exact import diagnostic on a `refuse-unsupported-form` step,
+ * including when the marker sits on an unchanged table, and each refuses rendering with one
+ * message. A clean control plan emits no refusal step, so the guard cannot be firing on every
+ * table. No `minServerMajor` floor: every form is refused on PostgreSQL 13 and 18 alike.
+ */
+const planRenderRefusalScene = (): LiveScene => {
+  const baseline = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const forms = [
+    {
+      form: 'like' as const,
+      detail: 'LIKE clause on public.t is not represented yet; the table is marked unsupported',
+    },
+    {
+      form: 'inherits' as const,
+      detail: 'inheritance on public.t is not represented yet; the table is marked unsupported',
+    },
+    {
+      form: 'alter-partition-by' as const,
+      detail:
+        'ALTER TABLE PARTITION BY on public.t is not represented yet; the table is marked unsupported',
+    },
+  ];
+  const marked = (form: (typeof forms)[number]): Model =>
+    model(
+      table('t', {
+        columns: [column('id', { type: 'integer' })],
+        unsupportedForms: [
+          { form: form.form, detail: form.detail, position: { offset: 0, line: 1, column: 1 } },
+        ],
+      }),
+    );
+
+  return {
+    name: 'plan-render-refusal',
+    baseline,
+    target: baseline,
+    planChecks: [
+      {
+        description: 'a clean plan carries no refusal step',
+        failure: (steps) =>
+          steps.some((step) => step.kind === 'refuse-unsupported-form')
+            ? 'a clean plan must not refuse'
+            : undefined,
+      },
+      ...forms.map((form): ScenePlanCheck => ({
+        description: `${form.form} refuses in the plan and at render, changed and unchanged`,
+        failure: (_steps, _plan, serverMajor, options) => {
+          const target = marked(form);
+          const added = plan(baseline, target);
+          const unchanged = plan(target, target);
+          for (const candidate of [added, unchanged]) {
+            const step = candidate.steps[0];
+            if (
+              step?.kind !== 'refuse-unsupported-form' ||
+              step.form !== form.form ||
+              step.detail !== form.detail ||
+              step.identity.schema !== 'public' ||
+              step.identity.name !== 't' ||
+              step.position.line !== 1 ||
+              step.position.column !== 1
+            ) {
+              return `${form.form}: bad refusal step: ${JSON.stringify(candidate.steps)}`;
+            }
+          }
+          let refusal: string | undefined;
+          try {
+            renderSql(added, {
+              ...options,
+              baseline,
+              targetModel: target,
+              targetVersion: serverMajor,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected = 'unsupported member on public.t cannot be planned or rendered';
+          return refusal === expected ? undefined : `${form.form}: refusal: ${String(refusal)}`;
+        },
+      })),
+    ],
+    checks: [{ description: 'the probe table exists', sql: tableExists('t'), expected: 't|1' }],
+  };
+};
+
+/**
  * The constraint-backed index comment parity scene: the model has no slot for a comment on a
  * primary-key or unique constraint's backing index, so both read paths must drop it and flag
  * it in the same grammar. Raw setup SQL creates two unmodeled tables on both databases. `cbi`
@@ -8900,6 +9355,10 @@ export const scenes: readonly LiveScene[] = [
   introspectionFlagsConstraints15Scene(),
   introspectionFlagsConstraints18Scene(),
   partitionChildGuardsScene(),
+  partitionRoundTripScene(),
+  likeRefusalScene(),
+  inheritsRefusalScene(),
+  planRenderRefusalScene(),
   constraintBackedIndexCommentsScene(),
   truncatedNameRoundTripScene(),
   unnamedFkRoundTripScene(),

@@ -305,6 +305,88 @@ test('the persistence-attributes scene pins catalog facts and omits catalog intr
   );
 });
 
+/**
+ * The refused-form diagnostics are import facts, and `pg_dump` cannot carry `LIKE` (it expands
+ * the copied columns) or guarantee an `INHERITS` spelling, so a live dump cannot prove them.
+ * This crafted-dump test runs on every `pnpm test` run and pins the exact brief wording beside
+ * the structured marker the importer attaches to each named table.
+ */
+test('the refused forms import with the exact diagnostics and markers', async () => {
+  const dump = [
+    'CREATE TABLE app.src (id integer);',
+    'CREATE TABLE app.like (LIKE app.src);',
+    'CREATE TABLE app.parent (id integer);',
+    'CREATE TABLE app.child (b integer) INHERITS (app.parent);',
+  ].join('\n');
+
+  const { model: imported, diagnostics } = await importDump(dump);
+  const expected = [
+    'LIKE clause on app.like is not represented yet; the table is marked unsupported',
+    'inheritance on app.child is not represented yet; the table is marked unsupported',
+  ];
+  assert.deepEqual(
+    diagnostics
+      .filter((diagnostic) => diagnostic.kind === 'flag')
+      .map((diagnostic) => diagnostic.message),
+    expected,
+  );
+  for (const [name, detail, form] of [
+    ['like', expected[0], 'like'],
+    ['child', expected[1], 'inherits'],
+  ] as const) {
+    const entry = imported.tables.find(
+      (candidate) => candidate.schema === 'app' && candidate.name === name,
+    );
+    assert.ok(entry, `app.${name} is imported`);
+    assert.deepEqual(
+      entry.unsupportedForms?.map((marker) => ({ form: marker.form, detail: marker.detail })),
+      [{ form, detail }],
+    );
+    assert.ok(
+      entry.unsupportedForms?.[0]?.position !== undefined,
+      `app.${name} has a source position`,
+    );
+  }
+});
+
+/**
+ * The partition and refusal scenes' plan facts are checkable without a server. Calling the
+ * scenes' own checks here keeps the emitted partition SQL and every refusal message honest on
+ * a local run, where the gated live scenes skip; the live leg still applies the SQL and proves
+ * the catalog facts.
+ */
+test('the partition and refused-form scenes pin their plan facts without a server', () => {
+  for (const name of [
+    'partition-round-trip',
+    'like-refusal',
+    'inherits-refusal',
+    'plan-render-refusal',
+  ]) {
+    const scene = scenes.find((candidate) => candidate.name === name);
+    assert.ok(scene !== undefined, `${name} is part of the live corpus`);
+    assert.equal(scene.minServerMajor, undefined, `${name} has no PostgreSQL 18 floor`);
+    const migration = plan(scene.baseline, scene.target);
+    for (const check of scene.planChecks ?? []) {
+      const failure = check.failure(migration.steps, migration, 13, {
+        baseline: scene.baseline,
+        targetModel: scene.target,
+        targetVersion: 13,
+      });
+      assert.ok(failure === undefined, `${name}: ${check.description}: ${String(failure)}`);
+    }
+  }
+
+  const partition = scenes.find((candidate) => candidate.name === 'partition-round-trip');
+  assert.deepEqual(partition?.target.tables[0]?.partition, {
+    strategy: 'range',
+    key: ['occurred'],
+  });
+  assert.deepEqual(
+    partition?.target.tables.map((entry) => entry.name),
+    ['events', 'events_2026', 'events_rest'],
+  );
+});
+
 /** The base URI, checked to be a `postgresql:` URI that names a database. */
 function validateBaseUrl(raw: string): string {
   let parsed: URL;

@@ -3907,10 +3907,7 @@ test('serializeModel round-trips every partition bound and bound-value variant',
     { kind: 'default' },
     {
       kind: 'range',
-      lower: [
-        { kind: 'literal', text: "'2026-01-01'" },
-        { kind: 'minvalue' },
-      ],
+      lower: [{ kind: 'literal', text: "'2026-01-01'" }, { kind: 'minvalue' }],
       upper: [{ kind: 'maxvalue' }, { kind: 'null' }],
     },
     {

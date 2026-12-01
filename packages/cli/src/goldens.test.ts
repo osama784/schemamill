@@ -49,6 +49,7 @@ const SCENES: readonly GoldenScene[] = [
   { name: 'name-collision', planCode: 1 },
   { name: 'not-null-comments', planArgs: ['--target-version', '18'] },
   { name: 'object-privileges' },
+  { name: 'partition' },
   { name: 'row-level-security' },
   { name: 'schema-edges' },
   { name: 'sequences' },

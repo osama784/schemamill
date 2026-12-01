@@ -1,0 +1,11 @@
+~ table public.events
+    partitioning none → range (occurred)
+
+~ table public.events_2026
+    - column id integer NOT NULL
+    - column region text
+    - column occurred date NOT NULL
+    partition of none → public.events FROM ('2026-01-01') TO ('2027-01-01')
+
+~ table public.events_rest
+    partition of none → public.events DEFAULT

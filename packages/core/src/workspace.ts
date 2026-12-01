@@ -1461,12 +1461,8 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
         : { storageParameters: storageParameters.value }),
       ...(partition.value === undefined ? {} : { partition: partition.value }),
       ...(partitionOf.value === undefined ? {} : { partitionOf: partitionOf.value }),
-      ...(partitionDetach.value === undefined
-        ? {}
-        : { partitionDetach: partitionDetach.value }),
-      ...(unsupportedForms.value === undefined
-        ? {}
-        : { unsupportedForms: unsupportedForms.value }),
+      ...(partitionDetach.value === undefined ? {} : { partitionDetach: partitionDetach.value }),
+      ...(unsupportedForms.value === undefined ? {} : { unsupportedForms: unsupportedForms.value }),
       ...(owner.value === undefined ? {} : { owner: owner.value }),
       ...(privileges.value === undefined ? {} : { privileges: canonicalGrants(privileges.value) }),
       ...(comment.value === undefined ? {} : { comment: comment.value }),
