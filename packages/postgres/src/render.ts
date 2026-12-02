@@ -1,5 +1,6 @@
 import { assertNever } from '@schemamill/core';
 import type {
+  BoundValue,
   CheckConstraint,
   Column,
   ColumnAttributes,
@@ -386,6 +387,27 @@ export class RenderRefusalError extends Error {
   }
 }
 
+/** The pinned message for a source form the importer refused by name. */
+function unsupportedMemberMessage(table: TableIdentity): string {
+  return `unsupported member on ${renderTable(table)} cannot be planned or rendered`;
+}
+
+/** Refuses a plan that still carries any refused source form, from steps or from the target. */
+function assertUnsupportedFormsSupported(plan: Plan, targetModel: Model | undefined): void {
+  for (const step of plan.steps) {
+    if (step.kind === 'refuse-unsupported-form')
+      throw new RenderRefusalError(unsupportedMemberMessage(step.identity));
+    if (step.kind === 'create-table' && (step.table.unsupportedForms ?? []).length > 0) {
+      throw new RenderRefusalError(unsupportedMemberMessage(step.table));
+    }
+  }
+  for (const table of targetModel?.tables ?? []) {
+    if ((table.unsupportedForms ?? []).length > 0) {
+      throw new RenderRefusalError(unsupportedMemberMessage(table));
+    }
+  }
+}
+
 /**
  * Refuses the first declaration the declared major cannot express. The facts arrive in the pure
  * collector's deterministic order — model order, then step index, then fact order — so callers
@@ -470,6 +492,9 @@ export function renderSql(plan: Plan, options?: RenderOptions): string {
     targetVersion,
   );
   assertNamesUnique(plan, options?.baseline, targetVersion);
+  // A refused source form is never a partial model. Refuse before emitting anything, whether the
+  // marker rides on a step, on a create-table payload, or on a step-free target model.
+  assertUnsupportedFormsSupported(plan, options?.targetModel);
   // A generated rewrite drops its column outright. With both models in hand the shared collector
   // says which modeled dependents would be lost without the plan re-creating them; refuse before
   // emitting any statement rather than ship SQL that leaves the database unlike the target.
@@ -948,6 +973,9 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'add-not-null':
     case 'alter-storage-parameters':
     case 'alter-persistence':
+    case 'attach-partition':
+    case 'detach-partition':
+    case 'alter-partitioning':
     case 'add-identity':
     case 'drop-identity':
     case 'alter-identity':
@@ -973,6 +1001,8 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
       return step.object.kind === 'table' ? step.object.table : undefined;
     case 'alter-default-privileges':
       return undefined;
+    case 'refuse-unsupported-form':
+      return step.identity;
     case 'create-policy':
     case 'drop-policy':
     case 'alter-row-level-security':
@@ -1094,6 +1124,29 @@ function renderStep(step: Step, targetVersion: number, detectedMajor?: number): 
       return step.persistence === undefined
         ? `ALTER TABLE ${renderTable(step.table)} SET LOGGED;`
         : `ALTER TABLE ${renderTable(step.table)} SET UNLOGGED;`;
+    case 'attach-partition':
+      return `ALTER TABLE ${renderTable(step.parent)} ATTACH PARTITION ${renderTable(
+        step.table,
+      )} ${renderPartitionBoundClause(step.bound)};`;
+    case 'detach-partition':
+      return (
+        `ALTER TABLE ${renderTable(step.parent)} DETACH PARTITION ${renderTable(step.table)}` +
+        `${step.mode === 'plain' ? '' : ` ${step.mode.toUpperCase()}`};`
+      );
+    case 'alter-partitioning':
+      if (step.partition === undefined) {
+        throw new RenderRefusalError(`cannot remove partitioning from ${renderTable(step.table)}`);
+      }
+      // PostgreSQL has no `ALTER TABLE ... PARTITION BY`: a strategy is only legal on CREATE.
+      // The step still models the change for review, but rendering must refuse rather than emit
+      // SQL the server rejects. CREATE's `PARTITION BY` suffix and ATTACH/DETACH are unaffected.
+      throw new RenderRefusalError(
+        `refusing to render: alter-partitioning on ${renderTable(
+          step.table,
+        )} cannot add partitioning to an existing table; PostgreSQL has no ALTER TABLE ... PARTITION BY form`,
+      );
+    case 'refuse-unsupported-form':
+      throw new RenderRefusalError(unsupportedMemberMessage(step.identity));
     case 'add-identity':
       return renderAddIdentity(step.table, step.name, step.identity);
     case 'drop-identity':
@@ -1379,13 +1432,54 @@ function renderStorageParameterAlter(
   return statements.join('\n');
 }
 
+/** One bound value in the source's spelling: opaque literal text or a PostgreSQL bound marker. */
+function renderBoundValue(value: BoundValue): string {
+  switch (value.kind) {
+    case 'literal':
+      return value.text;
+    case 'minvalue':
+      return 'MINVALUE';
+    case 'maxvalue':
+      return 'MAXVALUE';
+    case 'null':
+      return 'NULL';
+  }
+}
+
+/** The `FOR VALUES …` / `DEFAULT` clause that attaches a table with `bound`. */
+function renderPartitionBoundClause(bound: NonNullable<Table['partitionOf']>['bound']): string {
+  switch (bound.kind) {
+    case 'default':
+      return 'DEFAULT';
+    case 'range':
+      return `FOR VALUES FROM (${bound.lower
+        .map(renderBoundValue)
+        .join(', ')}) TO (${bound.upper.map(renderBoundValue).join(', ')})`;
+    case 'list':
+      return `FOR VALUES IN (${bound.values.map(renderBoundValue).join(', ')})`;
+    case 'hash':
+      return `FOR VALUES WITH (MODULUS ${bound.modulus}, REMAINDER ${bound.remainder})`;
+  }
+}
+
+/** The `PARTITION BY` suffix of a create or alter statement; no `INHERITS` form is modeled. */
+function renderPartitionBy(partition: NonNullable<Table['partition']>): string {
+  return `PARTITION BY ${partition.strategy.toUpperCase()} (${partition.key
+    .map((key) => quoteIdentifier(key))
+    .join(', ')})`;
+}
+
 /**
  * `CREATE [UNLOGGED] TABLE` for `table`, one column per line and the primary key trailing.
  * An explicit storage or compression cannot render inline in the create statement, so each
  * such column's post-data `ALTER TABLE ONLY` statements follow it, storage before compression,
- * in column order. An `unlogged` table states `UNLOGGED`.
+ * in column order. An `unlogged` table states `UNLOGGED`. A partitioned table states its
+ * `PARTITION BY` in the suffix; a child is attached by its own step, not by `INHERITS`.
  */
 function renderCreateTable(table: Table, targetVersion: number): string {
+  if ((table.unsupportedForms ?? []).length > 0) {
+    throw new RenderRefusalError(unsupportedMemberMessage(table));
+  }
   const persistence = table.persistence === 'unlogged' ? 'UNLOGGED ' : '';
   const lines = table.columns.map((column) => `    ${renderColumn(table, column, targetVersion)}`);
   if (table.primaryKey !== undefined) lines.push(`    ${renderPrimaryKey(table.primaryKey)}`);
@@ -1393,7 +1487,11 @@ function renderCreateTable(table: Table, targetVersion: number): string {
     .map((line, index) => (index === lines.length - 1 ? line : `${line},`))
     .join('\n');
   const withClause = renderStorageParameterWith(table.storageParameters);
-  const suffix = withClause === '' ? '' : ` ${withClause}`;
+  const clauses = [
+    ...(withClause === '' ? [] : [withClause]),
+    ...(table.partition === undefined ? [] : [renderPartitionBy(table.partition)]),
+  ];
+  const suffix = clauses.length === 0 ? '' : ` ${clauses.join(' ')}`;
   const statements = [
     lines.length === 0
       ? `CREATE ${persistence}TABLE ${renderTable(table)} () ${suffix}`.trimEnd() + ';'

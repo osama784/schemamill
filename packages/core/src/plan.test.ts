@@ -103,6 +103,10 @@ interface TableParts {
   policies?: readonly Policy[];
   rowLevelSecurity?: RowLevelSecurity;
   persistence?: TablePersistence;
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
   comment?: string;
 }
 
@@ -122,6 +126,10 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   policies: parts.policies ?? [],
   ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
 
@@ -1349,8 +1357,12 @@ const applyStep = (state: SimulatedState, step: Step): void => {
     case 'create-policy':
     case 'drop-policy':
     case 'alter-row-level-security':
-      // The dependency simulator models structural state only; policies and RLS flags are
-      // tracked by their own tests, not by this structural invariant check.
+    case 'attach-partition':
+    case 'detach-partition':
+    case 'alter-partitioning':
+    case 'refuse-unsupported-form':
+      // The dependency simulator models structural state only; policies, RLS flags, partition
+      // membership, and refusal markers are tracked by their own tests.
       return;
     default:
       // Exhaustiveness guard: deleting a case or this clause must fail typecheck/tests (#36).
@@ -2419,7 +2431,7 @@ test('an empty step list has no transaction groups', () => {
   );
 });
 
-test('every current step kind is classified, and only the concurrent kinds stand alone', () => {
+test('every current step kind is classified, and only the concurrent index kinds stand alone', () => {
   const kinds: readonly Step['kind'][] = [
     'create-schema',
     'create-table',
@@ -2431,6 +2443,10 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'add-not-null',
     'alter-storage-parameters',
     'alter-persistence',
+    'attach-partition',
+    'detach-partition',
+    'alter-partitioning',
+    'refuse-unsupported-form',
     'add-identity',
     'drop-identity',
     'alter-identity',
@@ -2467,11 +2483,17 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'comment',
   ];
 
-  assert.equal(kinds.length, 44);
+  assert.equal(kinds.length, 48);
   assert.deepStrictEqual(Object.keys(TRANSACTIONAL).sort(), [...kinds].sort());
+  assert.equal(
+    kinds.filter((kind) => TRANSACTIONAL[kind]).length,
+    46,
+    '46 kinds are transactional at the kind level',
+  );
   assert.equal(TRANSACTIONAL['create-policy'], true);
   assert.equal(TRANSACTIONAL['drop-policy'], true);
   assert.equal(TRANSACTIONAL['alter-row-level-security'], true);
+  assert.equal(TRANSACTIONAL['detach-partition'], true, 'a plain detach is transactional');
   for (const kind of kinds) {
     const standalone = kind === 'create-index-concurrently' || kind === 'drop-index-concurrently';
     assert.equal(TRANSACTIONAL[kind], !standalone, kind);
@@ -6589,6 +6611,10 @@ const applicationArrays = [
   'columnAlters',
   'storageParameterAlters',
   'persistenceAlters',
+  'partitionDetaches',
+  'partitionAlters',
+  'partitionAttaches',
+  'refusals',
   'primaryKeyAdds',
   'foreignKeyAdds',
   'uniqueConstraintDrops',
@@ -6648,6 +6674,10 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
     columnAlters: 0,
     storageParameterAlters: 0,
     persistenceAlters: 0,
+    partitionDetaches: 0,
+    partitionAlters: 0,
+    partitionAttaches: 0,
+    refusals: 0,
     primaryKeyAdds: 0,
     foreignKeyAdds: 0,
     uniqueConstraintDrops: 0,
@@ -6700,6 +6730,8 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
         counts.identityAdds += change.table.columns.filter(
           (column) => column.identity !== undefined,
         ).length;
+        if (change.table.partitionOf !== undefined) count('partitionAttaches');
+        counts.refusals += change.table.unsupportedForms?.length ?? 0;
         break;
       case 'table-changed':
         for (const tableChange of change.changes) {
@@ -6812,6 +6844,19 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
             }
             case 'persistence-changed':
               count('persistenceAlters');
+              break;
+            case 'partition-changed':
+              count('partitionAlters');
+              break;
+            case 'partition-membership-changed':
+              if (tableChange.before !== undefined) count('partitionDetaches');
+              if (tableChange.after !== undefined) count('partitionAttaches');
+              break;
+            case 'partition-detach':
+              count('partitionDetaches');
+              break;
+            case 'unsupported-form':
+              count('refusals');
               break;
             case 'owner-changed':
               if (tableChange.after !== undefined) count('ownerAlters');
@@ -7037,14 +7082,20 @@ test('seeded diffs are consumed exactly once by the change application', () => {
 test('randomized step-kind sequences partition into transaction groups', () => {
   const random = randomOf(GROUP_SEED);
   const kinds = Object.keys(TRANSACTIONAL) as Step['kind'][];
-  assert.equal(kinds.length, 44, 'every step kind must be classified');
+  assert.equal(kinds.length, 48, 'every step kind must be classified');
   const seen = new Set<Step['kind']>();
   for (let round = 0; round < PROPERTY_ROUNDS; round += 1) {
     const length = round === 0 ? 0 : Math.floor(random.next() * 13);
     const sequence: Step['kind'][] = [];
     for (let index = 0; index < length; index += 1) sequence.push(random.pick(kinds));
     for (const kind of sequence) seen.add(kind);
-    const steps = sequence.map((kind) => ({ kind }) as unknown as Step);
+    // A detach step's transaction flag depends on its mode; the kind-level map classifies the
+    // plain form, so fabricated steps state it explicitly. Non-plain modes are covered by the
+    // dedicated detach-mode test.
+    const steps = sequence.map(
+      (kind) =>
+        (kind === 'detach-partition' ? { kind, mode: 'plain' } : { kind }) as unknown as Step,
+    );
     try {
       const groups = groupSteps(steps);
       let cursor = 0;
@@ -9730,4 +9781,120 @@ test('policy and row-level-security steps are suppressed for a removed table', (
 
   const { steps } = plan(baseline, model());
   assert.deepStrictEqual(steps, [{ kind: 'drop-table', table: identity('gone') }]);
+});
+
+test('a partitioning change becomes an alter-partitioning step after persistence', () => {
+  const baseline = model(
+    table('t', { partition: { strategy: 'range', key: ['id'] }, persistence: 'unlogged' }),
+  );
+  const target = model(
+    table('t', { partition: { strategy: 'hash', key: ['id'] }, persistence: 'unlogged' }),
+  );
+  const { steps } = plan(baseline, target);
+  assert.deepStrictEqual(steps, [
+    {
+      kind: 'alter-partitioning',
+      table: identity('t'),
+      partition: { strategy: 'hash', key: ['id'] },
+    },
+  ]);
+
+  // Adding a strategy to a plain table keeps the same one step in the same transactional group;
+  // the renderer refuses it because PostgreSQL has no ALTER TABLE ... PARTITION BY form.
+  const plain = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const partitioned = model(
+    table('t', {
+      columns: [column('id', { type: 'integer' })],
+      partition: { strategy: 'range', key: ['id'] },
+    }),
+  );
+  const added = plan(plain, partitioned);
+  assert.deepStrictEqual(added.steps, [
+    {
+      kind: 'alter-partitioning',
+      table: identity('t'),
+      partition: { strategy: 'range', key: ['id'] },
+    },
+  ]);
+  assert.equal(added.groups.length, 1);
+  assert.equal(added.groups[0]?.transactional, true);
+});
+
+test('an added child carries its bound in an attach-partition step', () => {
+  const parent = table('parent', { partition: { strategy: 'range', key: ['id'] } });
+  const child = table('child', {
+    partitionOf: {
+      parent: identity('parent'),
+      bound: { kind: 'list', values: [{ kind: 'literal', text: '1' }] },
+    },
+  });
+  const { steps } = plan(model(parent), model(parent, child));
+  assert.deepStrictEqual(
+    steps.find((step) => step.kind === 'attach-partition'),
+    {
+      kind: 'attach-partition',
+      table: identity('child'),
+      parent: identity('parent'),
+      bound: { kind: 'list', values: [{ kind: 'literal', text: '1' }] },
+    },
+  );
+  const created = steps.find((step) => step.kind === 'create-table' && step.table.name === 'child');
+  assert.ok(created !== undefined && created.kind === 'create-table');
+  assert.deepStrictEqual(created.table.partitionOf, child.partitionOf);
+});
+
+test('detach modes control transaction grouping: plain joins, concurrently and finalize stand alone', () => {
+  const attached = table('child', {
+    partitionOf: { parent: identity('parent'), bound: { kind: 'default' } },
+  });
+  const modes = [
+    { mode: 'plain' as const, target: table('child') },
+    {
+      mode: 'concurrently' as const,
+      target: table('child', {
+        partitionDetach: { parent: identity('parent'), mode: 'concurrently' },
+      }),
+    },
+    {
+      mode: 'finalize' as const,
+      target: table('child', {
+        partitionDetach: { parent: identity('parent'), mode: 'finalize' },
+      }),
+    },
+  ];
+  for (const { mode, target } of modes) {
+    const result = plan(model(attached), model(target));
+    const index = result.steps.findIndex((step) => step.kind === 'detach-partition');
+    assert.notEqual(index, -1, `${mode}: a detach step is emitted`);
+    assert.deepStrictEqual(result.steps[index], {
+      kind: 'detach-partition',
+      table: identity('child'),
+      parent: identity('parent'),
+      mode,
+    });
+    const group = result.groups.find(
+      (candidate) => index >= candidate.start && index < candidate.end,
+    );
+    assert.ok(group !== undefined, `${mode}: a group owns the step`);
+    assert.equal(
+      group.transactional,
+      mode === 'plain',
+      `${mode}: the mode decides the transaction grouping`,
+    );
+    assert.equal(group.end - group.start, 1, `${mode}: a standalone group holds only the step`);
+  }
+});
+
+test('a refused form on an unchanged table carries its marker on the refusal step', () => {
+  const marker = {
+    form: 'inherits' as const,
+    detail: 'INHERITS is not modeled',
+    position: { offset: 9, line: 2, column: 5 },
+  };
+  const unchanged = table('t', { unsupportedForms: [marker] });
+  const { steps, groups } = plan(model(unchanged), model(unchanged));
+  assert.deepStrictEqual(steps, [
+    { kind: 'refuse-unsupported-form', identity: identity('t'), ...marker },
+  ]);
+  assert.deepStrictEqual(groups, [{ start: 0, end: 1, transactional: true }]);
 });

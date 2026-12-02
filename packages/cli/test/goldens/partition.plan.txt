@@ -1,0 +1,8 @@
+6 steps in one transaction:
+ 1. drop-column         public.events_2026.id integer NOT NULL
+ 2. drop-column         public.events_2026.region text
+ 3. drop-column         public.events_2026.occurred date NOT NULL
+ 4. alter-partitioning  public.events: partitioning range (occurred)
+ 5. attach-partition    public.events_2026: attach to public.events FROM ('2026-01-01') TO ('2027-01-01')
+ 6. attach-partition    public.events_rest: attach to public.events DEFAULT
+

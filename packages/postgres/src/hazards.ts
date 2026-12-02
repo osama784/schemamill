@@ -78,7 +78,10 @@ import { MIN_TARGET_VERSION } from './render.ts';
  * supplies the same step-backed facts the renderer gates on; only facts below their floor report,
  * against the step that declares them. A model-carried declaration on a step-free table still
  * refuses in `plan`/`export`, but has no step to attach to and therefore no hazard — the named
- * asymmetry of this surface, never a sentinel step.
+ * asymmetry of this surface, never a sentinel step. The same family-independent kind also carries
+ * the partition facts the renderer acts on: a refused form's verbatim marker on its
+ * `refuse-unsupported-form` step and a non-plain detach's mode on its `detach-partition` step.
+ * Neither adds a hazard family or a tenth hazard kind.
  *
  * A target-only sequence attaches to its `create-sequence` step; a matched one to the first
  * `alter-sequence` step carrying an option (any field but `ownedBy`), because that is the step
@@ -145,6 +148,7 @@ export function analyzeHazards(
   }
   hazards.push(...renderRefusalHazards(baseline, plan, options));
   hazards.push(...declarationHazards(target, plan, targetVersion));
+  hazards.push(...partitionRefusalHazards(plan));
   // The generated rewrite is destructive even when every modeled dependent is re-created, so
   // the hazard is reported from the same collector that drives the render refusal.
   for (const fact of collectGeneratedRewriteFacts(baseline, target, plan)) {
@@ -245,6 +249,37 @@ function declarationHazards(target: Model, plan: Plan, targetVersion: number): r
         floor: fact.floor,
       },
     }));
+}
+
+/**
+ * The partition-family facts the renderer acts on: a refused source form rides through as a
+ * `refuse-unsupported-form` step, and a `CONCURRENTLY`/`FINALIZE` detach as a standalone step.
+ */
+function partitionRefusalHazards(plan: Plan): readonly Hazard[] {
+  const hazards: Hazard[] = [];
+  for (const [index, step] of plan.steps.entries()) {
+    if (step.kind === 'refuse-unsupported-form') {
+      hazards.push({
+        kind: 'render-refusal',
+        step: index,
+        entity: {
+          kind: 'refused-form',
+          table: step.identity,
+          form: step.form,
+          detail: step.detail,
+          position: step.position,
+        },
+      });
+    }
+    if (step.kind === 'detach-partition' && step.mode !== 'plain') {
+      hazards.push({
+        kind: 'render-refusal',
+        step: index,
+        entity: { kind: 'partition-detach', table: step.table, mode: step.mode },
+      });
+    }
+  }
+  return hazards;
 }
 
 /** The as-written name when stated, otherwise the conventional prediction the guard compared. */
@@ -523,6 +558,10 @@ function findIdentityStep(
       case 'add-not-null':
       case 'alter-storage-parameters':
       case 'alter-persistence':
+      case 'attach-partition':
+      case 'detach-partition':
+      case 'alter-partitioning':
+      case 'refuse-unsupported-form':
       case 'drop-identity':
       case 'add-primary-key':
       case 'drop-primary-key':

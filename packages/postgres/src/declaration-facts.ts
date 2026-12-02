@@ -286,6 +286,10 @@ function collectStepFacts(facts: DeclarationFact[], step: number, planStep: Step
     case 'drop-column':
     case 'alter-storage-parameters':
     case 'alter-persistence':
+    case 'attach-partition':
+    case 'detach-partition':
+    case 'alter-partitioning':
+    case 'refuse-unsupported-form':
     case 'add-identity':
     case 'drop-identity':
     case 'alter-identity':

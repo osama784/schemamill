@@ -19,6 +19,7 @@ import type {
   Sequence,
   SequenceIdentity,
   SequenceOwner,
+  Table,
   View,
 } from '@schemamill/core';
 
@@ -31,6 +32,7 @@ import {
 } from './index.ts';
 import { baselineOccupancyRefusedTarget, scenes } from './live-scenes.ts';
 import type {
+  ExpectedUnsupportedForm,
   IntrospectionIgnore,
   LiveScene,
   SceneCheck,
@@ -305,6 +307,112 @@ test('the persistence-attributes scene pins catalog facts and omits catalog intr
   );
 });
 
+/**
+ * The refused-form diagnostics are import facts, and `pg_dump` cannot carry `LIKE` (it expands
+ * the copied columns) or guarantee an `INHERITS` spelling, so a live dump cannot prove them.
+ * This crafted-dump test runs on every `pnpm test` run and pins the exact brief wording beside
+ * the structured marker the importer attaches to each named table.
+ */
+test('the refused forms import with the exact diagnostics and markers', async () => {
+  const dump = [
+    'CREATE TABLE app.src (id integer);',
+    'CREATE TABLE app.like (LIKE app.src);',
+    'CREATE TABLE app.parent (id integer);',
+    'CREATE TABLE app.child (b integer) INHERITS (app.parent);',
+  ].join('\n');
+
+  const { model: imported, diagnostics } = await importDump(dump);
+  const expected = [
+    'LIKE clause on app.like is not represented yet; the table is marked unsupported',
+    'inheritance on app.child is not represented yet; the table is marked unsupported',
+  ];
+  assert.deepEqual(
+    diagnostics
+      .filter((diagnostic) => diagnostic.kind === 'flag')
+      .map((diagnostic) => diagnostic.message),
+    expected,
+  );
+  for (const [name, detail, form] of [
+    ['like', expected[0], 'like'],
+    ['child', expected[1], 'inherits'],
+  ] as const) {
+    const entry = imported.tables.find(
+      (candidate) => candidate.schema === 'app' && candidate.name === name,
+    );
+    assert.ok(entry, `app.${name} is imported`);
+    assert.deepEqual(
+      entry.unsupportedForms?.map((marker) => ({ form: marker.form, detail: marker.detail })),
+      [{ form, detail }],
+    );
+    assert.ok(
+      entry.unsupportedForms?.[0]?.position !== undefined,
+      `app.${name} has a source position`,
+    );
+  }
+});
+
+/**
+ * The partition and refusal scenes' plan facts are checkable without a server. Calling the
+ * scenes' own checks here keeps the emitted partition SQL and every refusal message honest on
+ * a local run, where the gated live scenes skip; the live leg still applies the SQL and proves
+ * the catalog facts.
+ */
+test('the partition and refused-form scenes pin their plan and import facts without a server', async () => {
+  for (const name of [
+    'partition-round-trip',
+    'like-refusal',
+    'inherits-refusal',
+    'plan-render-refusal',
+  ]) {
+    const scene = scenes.find((candidate) => candidate.name === name);
+    assert.ok(scene !== undefined, `${name} is part of the live corpus`);
+    assert.equal(scene.minServerMajor, undefined, `${name} has no PostgreSQL 18 floor`);
+    const migration = plan(scene.baseline, scene.target);
+    for (const check of scene.planChecks ?? []) {
+      const failure = check.failure(migration.steps, migration, 13, {
+        baseline: scene.baseline,
+        targetModel: scene.target,
+        targetVersion: 13,
+      });
+      assert.ok(failure === undefined, `${name}: ${check.description}: ${String(failure)}`);
+    }
+  }
+
+  const partition = scenes.find((candidate) => candidate.name === 'partition-round-trip');
+  assert.deepEqual(partition?.target.tables[0]?.partition, {
+    strategy: 'range',
+    key: ['occurred'],
+  });
+  assert.deepEqual(
+    partition?.target.tables.map((entry) => entry.name),
+    ['events', 'events_2026', 'events_rest'],
+  );
+
+  // The raw `PARTITION OF` child appended to both live databases is grammar, not model: a typed
+  // column list there is a syntax error, so an omitted list must import as the same tagged bound
+  // with no inheritance refusal. The live leg still proves the statement applies on the server.
+  const directChild = partition?.targetExtraSql;
+  assert.ok(directChild !== undefined, 'the partition scene declares a direct PARTITION OF child');
+  const { model: imported, diagnostics } = await importDump(
+    [
+      'CREATE TABLE public.events (id integer, region text, occurred date) PARTITION BY RANGE (occurred);',
+      directChild,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, [], 'the direct child imports without findings');
+  const child = imported.tables.find((candidate) => candidate.name === 'events_direct');
+  assert.ok(child !== undefined, 'public.events_direct is imported');
+  assert.deepEqual(child.partitionOf, {
+    parent: { schema: 'public', name: 'events' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: "'2027-01-01'" }],
+      upper: [{ kind: 'literal', text: "'2028-01-01'" }],
+    },
+  });
+  assert.equal(child.unsupportedForms, undefined, 'the child is not refused as inheritance');
+});
+
 /** The base URI, checked to be a `postgresql:` URI that names a database. */
 function validateBaseUrl(raw: string): string {
   let parsed: URL;
@@ -472,8 +580,22 @@ async function runScene(
     );
     assertCrossImportChecks(scene, applied, expected);
 
+    const expectedForms = scene.expectedUnsupportedForms ?? [];
+    for (const [side, result] of [
+      ['applied', applied],
+      ['target', expected],
+    ] as const) {
+      assertExpectedUnsupportedForms(
+        `${scene.name}: the ${side} import`,
+        expectedForms,
+        result.model,
+      );
+    }
     assert.deepEqual(
-      diff(applied.model, expected.model),
+      diff(
+        withoutExpectedUnsupportedForms(applied.model, expectedForms),
+        withoutExpectedUnsupportedForms(expected.model, expectedForms),
+      ),
       [],
       `${scene.name}: the migrated database does not match the database built from the target model`,
     );
@@ -1016,6 +1138,55 @@ function assertCrossImportChecks(
       `${scene.name}: ${check.description}${failure === undefined ? '' : `: ${failure}`}`,
     );
   }
+}
+
+/**
+ * Pins every refusal marker the scene declares on one dump's import. Form and detail are exact,
+ * and a source position must exist, but its values are deliberately not compared: `pg_dump`
+ * deparses the same clause at a different line and offset on each server major. The refusal
+ * itself is never softened — only the final diff omits an identical marker on both sides.
+ */
+function assertExpectedUnsupportedForms(
+  what: string,
+  expectedForms: readonly ExpectedUnsupportedForm[],
+  imported: Model,
+): void {
+  for (const expected of expectedForms) {
+    const entry = imported.tables.find(
+      (candidate) => `${candidate.schema}.${candidate.name}` === expected.table,
+    );
+    assert.ok(entry !== undefined, `${what}: ${expected.table} is imported`);
+    assert.deepEqual(
+      entry.unsupportedForms?.map((marker) => ({ form: marker.form, detail: marker.detail })),
+      [{ form: expected.form, detail: expected.detail }],
+      `${what}: ${expected.table} carries the expected refusal`,
+    );
+    assert.ok(
+      entry.unsupportedForms?.[0]?.position !== undefined,
+      `${what}: ${expected.table} marker carries a source position`,
+    );
+  }
+}
+
+/**
+ * A copy of `model` with the scene's declared refusal markers removed, so the final round-trip
+ * diff compares everything except evidence that is identical on both sides by construction.
+ */
+function withoutExpectedUnsupportedForms(
+  model: Model,
+  expectedForms: readonly ExpectedUnsupportedForm[],
+): Model {
+  if (expectedForms.length === 0) return model;
+  const tables = new Set(expectedForms.map((form) => form.table));
+  return {
+    ...model,
+    tables: model.tables.map((table) => {
+      if (!tables.has(`${table.schema}.${table.name}`)) return table;
+      const normalized = { ...table } as { -readonly [K in keyof Table]: Table[K] };
+      delete normalized.unsupportedForms;
+      return normalized;
+    }),
+  };
 }
 
 /**

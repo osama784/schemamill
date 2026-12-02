@@ -65,6 +65,10 @@ interface TableParts {
   policies?: readonly Policy[];
   rowLevelSecurity?: RowLevelSecurity;
   persistence?: TablePersistence;
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
   comment?: string;
 }
 
@@ -84,6 +88,10 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   policies: parts.policies ?? [],
   ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
 
@@ -5704,4 +5712,113 @@ test('a policy-only change never recreates the table or changes other member equ
       ],
     },
   ]);
+});
+
+test('a partitioning descriptor change is one partition-changed carrying both sides', () => {
+  const before = table('t', {
+    columns: [column('id', { type: 'integer' })],
+    partition: { strategy: 'range', key: ['id'] },
+  });
+  const after = table('t', {
+    columns: [column('id', { type: 'integer' })],
+    partition: { strategy: 'list', key: ['id'] },
+  });
+  assert.deepStrictEqual(diff(model(before), model(after)), [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'partition-changed',
+          before: { strategy: 'range', key: ['id'] },
+          after: { strategy: 'list', key: ['id'] },
+        },
+      ],
+    },
+  ]);
+
+  const removed = diff(
+    model(before),
+    model(table('t', { columns: [column('id', { type: 'integer' })] })),
+  );
+  assert.deepStrictEqual(removed[0], {
+    kind: 'table-changed',
+    table: identity('t'),
+    changes: [{ kind: 'partition-changed', before: { strategy: 'range', key: ['id'] } }],
+  });
+});
+
+test('a membership change carries both parent-and-bound sides', () => {
+  const bound = (upper: string) => ({
+    kind: 'range' as const,
+    lower: [{ kind: 'literal' as const, text: '0' }],
+    upper: [{ kind: 'literal' as const, text: upper }],
+  });
+  const before = table('child', {
+    partitionOf: { parent: identity('parent'), bound: bound('10') },
+  });
+  const after = table('child', {
+    partitionOf: { parent: identity('parent'), bound: bound('20') },
+  });
+  assert.deepStrictEqual(diff(model(before), model(after)), [
+    {
+      kind: 'table-changed',
+      table: identity('child'),
+      changes: [
+        {
+          kind: 'partition-membership-changed',
+          before: { parent: identity('parent'), bound: bound('10') },
+          after: { parent: identity('parent'), bound: bound('20') },
+        },
+      ],
+    },
+  ]);
+});
+
+test('detach intent and a plain membership removal each produce one detach finding', () => {
+  const attached = table('child', {
+    partitionOf: {
+      parent: identity('parent'),
+      bound: { kind: 'default' },
+    },
+  });
+  const detached = table('child', {
+    partitionDetach: { parent: identity('parent'), mode: 'concurrently' },
+  });
+  assert.deepStrictEqual(diff(model(attached), model(detached)), [
+    {
+      kind: 'table-changed',
+      table: identity('child'),
+      changes: [{ kind: 'partition-detach', parent: identity('parent'), mode: 'concurrently' }],
+    },
+  ]);
+
+  assert.deepStrictEqual(diff(model(attached), model(table('child'))), [
+    {
+      kind: 'table-changed',
+      table: identity('child'),
+      changes: [{ kind: 'partition-detach', parent: identity('parent') }],
+    },
+  ]);
+});
+
+test('a refused form on an otherwise unchanged table still produces its finding', () => {
+  const marker = {
+    form: 'like' as const,
+    detail: 'LIKE is not modeled',
+    position: { offset: 4, line: 2, column: 3 },
+  };
+  const before = table('t', { unsupportedForms: [marker] });
+  const after = table('t', { unsupportedForms: [marker] });
+  assert.deepStrictEqual(diff(model(before), model(after)), [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'unsupported-form', ...marker }],
+    },
+  ]);
+
+  const added = diff(model(), model(after));
+  assert.deepStrictEqual(added, [{ kind: 'table-added', table: after }]);
+  assert.deepStrictEqual((added[0] as { table: Table }).table.unsupportedForms, [marker]);
 });

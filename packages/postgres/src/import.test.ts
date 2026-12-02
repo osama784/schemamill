@@ -12,6 +12,7 @@ import {
   relOptionSpelling,
   relOptionValueText,
   storeComment,
+  translateAlterTableCommand,
 } from './import.ts';
 import { ddlImporter, importDump, renderSql } from './index.ts';
 import { parseDump, type ParsedStatement } from './parse.ts';
@@ -375,13 +376,13 @@ const LONG_TAIL_DIAGNOSTICS = [
     kind: 'flag',
     code: 'unsupported-attribute',
     object: 'app.like',
-    message: 'dropped LIKE clause from app.like',
+    message: 'LIKE clause on app.like is not represented yet; the table is marked unsupported',
   },
   {
     kind: 'flag',
     code: 'unsupported-attribute',
     object: 'app.child',
-    message: 'dropped inheritance from app.child',
+    message: 'inheritance on app.child is not represented yet; the table is marked unsupported',
   },
 ] as const;
 
@@ -535,9 +536,17 @@ test('names every long-tail family in dump order', async () => {
   assert.deepEqual(rlsTable.policies, []);
 });
 
-test('imports LIKE and INHERITS tables partially, flagging the dropped clauses', async () => {
+test('marks LIKE and INHERITS tables as unsupported forms with exact diagnostics', async () => {
   const { model, diagnostics } = await importDump(LONG_TAIL_DUMP);
 
+  const at = (needle: string) => {
+    const offset = LONG_TAIL_DUMP.indexOf(needle);
+    return { offset, line: LONG_TAIL_DUMP.slice(0, offset).split('\n').length, column: 1 };
+  };
+  const likeDetail =
+    'LIKE clause on app.like is not represented yet; the table is marked unsupported';
+  const inheritsDetail =
+    'inheritance on app.child is not represented yet; the table is marked unsupported';
   assert.deepEqual(
     diagnostics.filter((diagnostic) => diagnostic.kind === 'flag').map(describeDiagnostic),
     [
@@ -545,13 +554,13 @@ test('imports LIKE and INHERITS tables partially, flagging the dropped clauses',
         kind: 'flag',
         code: 'unsupported-attribute',
         object: 'app.like',
-        message: 'dropped LIKE clause from app.like',
+        message: likeDetail,
       },
       {
         kind: 'flag',
         code: 'unsupported-attribute',
         object: 'app.child',
-        message: 'dropped inheritance from app.child',
+        message: inheritsDetail,
       },
     ],
   );
@@ -559,6 +568,9 @@ test('imports LIKE and INHERITS tables partially, flagging the dropped clauses',
   const like = model.tables.find((table) => table.schema === 'app' && table.name === 'like');
   assert.ok(like, 'the LIKE table imports');
   assert.deepEqual(like.columns, []);
+  assert.deepEqual(like.unsupportedForms, [
+    { form: 'like', detail: likeDetail, position: at('CREATE TABLE app.like') },
+  ]);
 
   const child = model.tables.find((table) => table.schema === 'app' && table.name === 'child');
   assert.ok(child, 'the INHERITS table imports');
@@ -566,6 +578,25 @@ test('imports LIKE and INHERITS tables partially, flagging the dropped clauses',
     child.columns.map((column) => column.name),
     ['b'],
   );
+  const parentPosition = at('app.parent');
+  assert.deepEqual(child.unsupportedForms, [
+    {
+      form: 'inherits',
+      detail: inheritsDetail,
+      position: {
+        offset: parentPosition.offset,
+        line: parentPosition.line,
+        column: parentPosition.column + 'CREATE TABLE app.child (b integer) INHERITS ('.length,
+      },
+    },
+  ]);
+
+  // The emitted flag must report the same location-derived position as the marker, not the
+  // statement start: both are resolved once by `refuseForm` from the parent's `location`.
+  const inheritsDiagnostic = diagnostics.find(
+    (diagnostic) => diagnostic.kind === 'flag' && diagnostic.object === 'app.child',
+  );
+  assert.deepEqual(inheritsDiagnostic?.position, child.unsupportedForms[0]?.position);
 });
 
 test('records only stated referential actions and flags foreign-key extras', async () => {
@@ -3277,7 +3308,7 @@ test('extracts spans around comments and preserves quoted text', async () => {
   assert.equal(columnsOf('x').b?.type, 'numeric(12,2)');
 });
 
-test('skips a partition and flags a partitioned table', async () => {
+test('imports PARTITION BY RANGE and a child PARTITION OF with a range bound', async () => {
   const dump = [
     `CREATE TABLE app.events (id bigint, happened_on date) PARTITION BY RANGE (happened_on);`,
     `CREATE TABLE app.events_2026 PARTITION OF app.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
@@ -3287,21 +3318,27 @@ test('skips a partition and flags a partitioned table', async () => {
 
   assert.deepEqual(
     model.tables.map((table) => `${table.schema}.${table.name}`),
-    ['app.events'],
+    ['app.events', 'app.events_2026'],
   );
+  assert.deepEqual(diagnostics, []);
+  const parent = model.tables.find((table) => table.name === 'events');
+  assert.deepEqual(parent?.partition, { strategy: 'range', key: ['happened_on'] });
   assert.deepEqual(
-    model.tables[0]?.columns.map((column) => column.name),
+    parent?.columns.map((column) => column.name),
     ['id', 'happened_on'],
   );
-  assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'flag', code: 'unsupported-attribute', object: 'app.events' },
-    { kind: 'skip', code: 'unsupported-statement', object: 'app.events_2026' },
-  ]);
-  assert.match(diagnostics[0]?.message ?? '', /partitioning clauses/);
-  assert.match(diagnostics[1]?.message ?? '', /partition app\.events_2026/);
+  const child = model.tables.find((table) => table.name === 'events_2026');
+  assert.deepEqual(child?.partitionOf, {
+    parent: { schema: 'app', name: 'events' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: "'2026-01-01'" }],
+      upper: [{ kind: 'literal', text: "'2027-01-01'" }],
+    },
+  });
 });
 
-test('skips the parent-named ATTACH PARTITION on a pg_dump-form partition child', async () => {
+test('models ATTACH PARTITION on the named child, not on the ALTER parent', async () => {
   const dump = [
     `CREATE TABLE public.parent (id integer) PARTITION BY RANGE (id);`,
     `CREATE TABLE public.child (id integer);`,
@@ -3314,26 +3351,24 @@ test('skips the parent-named ATTACH PARTITION on a pg_dump-form partition child'
     model.tables.map((table) => `${table.schema}.${table.name}`),
     ['public.child', 'public.parent'],
   );
+  assert.deepEqual(diagnostics, []);
+  const parent = model.tables.find((table) => table.name === 'parent');
+  assert.deepEqual(parent?.partition, { strategy: 'range', key: ['id'] });
+  assert.equal(parent?.partitionOf, undefined);
   const child = model.tables.find((table) => table.name === 'child');
   assert.ok(child, 'the partition child is imported');
   assert.deepEqual(
     child.columns.map((column) => column.name),
     ['id'],
   );
-  assert.deepEqual(diagnostics.map(describeDiagnostic), [
-    {
-      kind: 'flag',
-      code: 'unsupported-attribute',
-      object: 'public.parent',
-      message: 'dropped partitioning clauses from public.parent',
+  assert.deepEqual(child.partitionOf, {
+    parent: { schema: 'public', name: 'parent' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: '0' }],
+      upper: [{ kind: 'literal', text: '10' }],
     },
-    {
-      kind: 'skip',
-      code: 'unsupported-statement',
-      object: 'public.parent',
-      message: 'skipped ALTER TABLE action AT_AttachPartition on public.parent',
-    },
-  ]);
+  });
 });
 
 test('imports AT_SetStatistics as a column statistics target', async () => {
@@ -3505,7 +3540,7 @@ test('flags IF NOT EXISTS on every repeated CREATE TABLE and keeps the last draf
   ]);
 });
 
-test('flags IF NOT EXISTS on a partitioned parent but not on a partition child', async () => {
+test('flags IF NOT EXISTS on both a partitioned parent and its partition child', async () => {
   const dump = [
     `CREATE TABLE IF NOT EXISTS app.events (id bigint, happened_on date) PARTITION BY RANGE (happened_on);`,
     `CREATE TABLE IF NOT EXISTS app.events_2026 PARTITION OF app.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
@@ -3513,19 +3548,11 @@ test('flags IF NOT EXISTS on a partitioned parent but not on a partition child',
 
   const { model, diagnostics } = await importDump(dump);
 
-  // The parent imports: its existing partitioning flag comes first, then the clause flag. The
-  // child early-returns before the clause is read, so its skip is the only finding.
   assert.deepEqual(
     model.tables.map((table) => `${table.schema}.${table.name}`),
-    ['app.events'],
+    ['app.events', 'app.events_2026'],
   );
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
-    {
-      kind: 'flag',
-      code: 'unsupported-attribute',
-      object: 'app.events',
-      message: 'dropped partitioning clauses from app.events',
-    },
     {
       kind: 'flag',
       code: 'unsupported-attribute',
@@ -3533,12 +3560,148 @@ test('flags IF NOT EXISTS on a partitioned parent but not on a partition child',
       message: 'dropped IF NOT EXISTS from app.events',
     },
     {
-      kind: 'skip',
-      code: 'unsupported-statement',
+      kind: 'flag',
+      code: 'unsupported-attribute',
       object: 'app.events_2026',
-      message: 'skipped partition app.events_2026 (a partition is not a plain table)',
+      message: 'dropped IF NOT EXISTS from app.events_2026',
     },
   ]);
+  assert.deepEqual(model.tables[0]?.partition, { strategy: 'range', key: ['happened_on'] });
+  assert.deepEqual(model.tables[1]?.partitionOf?.parent, { schema: 'app', name: 'events' });
+});
+
+test('imports LIST and HASH partition strategies and expression keys', async () => {
+  const dump = [
+    `CREATE TABLE public.by_region (id integer, region text) PARTITION BY LIST (region);`,
+    `CREATE TABLE public.by_hash (id integer) PARTITION BY HASH (id);`,
+    `CREATE TABLE public.by_expr (a integer, b integer) PARTITION BY RANGE ((a + b));`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(diagnostics, []);
+  const strategyOf = (name: string) => model.tables.find((table) => table.name === name)?.partition;
+  assert.deepEqual(strategyOf('by_region'), { strategy: 'list', key: ['region'] });
+  assert.deepEqual(strategyOf('by_hash'), { strategy: 'hash', key: ['id'] });
+  assert.deepEqual(strategyOf('by_expr'), { strategy: 'range', key: ['a', 'b'] });
+});
+
+test('imports DEFAULT, LIST, HASH, and MINVALUE/MAXVALUE partition bounds', async () => {
+  const dump = [
+    `CREATE TABLE public.p (id integer, d date) PARTITION BY RANGE (d);`,
+    `CREATE TABLE public.p_default PARTITION OF public.p DEFAULT;`,
+    `CREATE TABLE public.l (id integer) PARTITION BY LIST (id);`,
+    `CREATE TABLE public.l_values PARTITION OF public.l FOR VALUES IN (1, 2, NULL);`,
+    `CREATE TABLE public.h (id integer) PARTITION BY HASH (id);`,
+    `CREATE TABLE public.h_bucket PARTITION OF public.h FOR VALUES WITH (MODULUS 4, REMAINDER 1);`,
+    `CREATE TABLE public.p_ends PARTITION OF public.p FOR VALUES FROM (MINVALUE) TO (MAXVALUE);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(diagnostics, []);
+  const boundOf = (name: string) =>
+    model.tables.find((table) => table.name === name)?.partitionOf?.bound;
+  assert.deepEqual(boundOf('p_default'), { kind: 'default' });
+  assert.deepEqual(boundOf('l_values'), {
+    kind: 'list',
+    values: [{ kind: 'literal', text: '1' }, { kind: 'literal', text: '2' }, { kind: 'null' }],
+  });
+  assert.deepEqual(boundOf('h_bucket'), { kind: 'hash', modulus: 4, remainder: 1 });
+  assert.deepEqual(boundOf('p_ends'), {
+    kind: 'range',
+    lower: [{ kind: 'minvalue' }],
+    upper: [{ kind: 'maxvalue' }],
+  });
+});
+
+test('resolves an unqualified PARTITION OF parent against the importer public schema', async () => {
+  const dump = [
+    `CREATE TABLE parent (id integer) PARTITION BY RANGE (id);`,
+    `CREATE TABLE child PARTITION OF parent FOR VALUES FROM (0) TO (10);`,
+  ].join('\n');
+
+  const { model } = await importDump(dump);
+
+  assert.deepEqual(model.tables.find((table) => table.name === 'child')?.partitionOf, {
+    parent: { schema: 'public', name: 'parent' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: '0' }],
+      upper: [{ kind: 'literal', text: '10' }],
+    },
+  });
+});
+
+test('DETACH PARTITION clears partitionOf, and concurrent/finalize record the carrier', async () => {
+  const parent = `CREATE TABLE public.p (id integer) PARTITION BY RANGE (id);`;
+  const child = `CREATE TABLE public.c PARTITION OF public.p FOR VALUES FROM (0) TO (10);`;
+  for (const [label, detach, mode] of [
+    ['plain', `ALTER TABLE public.p DETACH PARTITION public.c;`, undefined],
+    ['concurrent', `ALTER TABLE public.p DETACH PARTITION public.c CONCURRENTLY;`, 'concurrently'],
+    ['finalize', `ALTER TABLE public.p DETACH PARTITION public.c FINALIZE;`, 'finalize'],
+  ] as const) {
+    const { model, diagnostics } = await importDump([parent, child, detach].join('\n'));
+    assert.deepEqual(diagnostics, [], label);
+    const detached = model.tables.find((table) => table.name === 'c');
+    assert.ok(detached, label);
+    assert.equal(detached?.partitionOf, undefined, label);
+    if (mode === undefined) {
+      assert.equal(detached?.partitionDetach, undefined, label);
+    } else {
+      assert.deepEqual(
+        detached?.partitionDetach,
+        { parent: { schema: 'public', name: 'p' }, mode },
+        label,
+      );
+    }
+  }
+});
+
+// Defensive unit test only, not end-to-end proof: `libpg-query` 18.1.5's grammar has no
+// `AT_Partition` command, so the command below is synthesized with a cast. The branch in
+// `import.ts` is a forward-compatibility seam; no parser fixture can reach it today.
+test('defensively refuses a synthetic AT_Partition command by name with its exact detail and position', () => {
+  const sql = `ALTER TABLE public.t PARTITION BY RANGE (id);`;
+  const statement = {
+    sql,
+    start: { offset: 12, line: 3, column: 5 },
+    end: { offset: 12 + sql.length, line: 3, column: 5 + sql.length },
+    result: {},
+  } as unknown as ParsedStatement;
+  const draft = {
+    schema: 'public',
+    name: 't',
+    columns: [],
+    foreignKeys: [],
+    uniqueConstraints: [],
+    checkConstraints: [],
+    exclusionConstraints: [],
+    indexes: [],
+    policies: [],
+    exclusionBackingNames: new Set<string>(),
+    privileges: [],
+  } as unknown as Parameters<typeof translateAlterTableCommand>[3];
+  const diagnostics = [] as unknown as Parameters<typeof translateAlterTableCommand>[5];
+  translateAlterTableCommand(
+    statement,
+    { subtype: 'AT_Partition' } as unknown as Parameters<typeof translateAlterTableCommand>[1],
+    'public.t',
+    draft,
+    new Map(),
+    diagnostics,
+    { defaultSearchFrom: 0 },
+    'OBJECT_TABLE',
+  );
+  assert.deepEqual(draft.unsupportedForms, [
+    {
+      form: 'alter-partition-by',
+      detail:
+        'ALTER TABLE PARTITION BY on public.t is not represented yet; the table is marked unsupported',
+      position: { offset: 12, line: 3, column: 5 },
+    },
+  ]);
+  assert.equal(diagnostics.length, 1);
 });
 
 test('isolates a parse failure and imports the statements around it', async () => {
@@ -4366,31 +4529,11 @@ test('skips sequences whose owners are not in the imported model, in source orde
         position: at(`ALTER SEQUENCE public.absent_owner_seq OWNED BY public.absent.id;`, 3),
       },
       {
-        kind: 'flag',
-        code: 'unsupported-attribute',
-        object: 'public.parted',
-        message: 'dropped partitioning clauses from public.parted',
-        position: at(
-          `CREATE TABLE public.parted (id bigint, happened_on date) PARTITION BY RANGE (happened_on);`,
-          4,
-        ),
-      },
-      {
-        kind: 'skip',
-        code: 'unsupported-statement',
-        object: 'public.parted_2026',
-        message: 'skipped partition public.parted_2026 (a partition is not a plain table)',
-        position: at(
-          `CREATE TABLE public.parted_2026 PARTITION OF public.parted FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
-          5,
-        ),
-      },
-      {
         kind: 'skip',
         code: 'unsupported-statement',
         object: 'public.child_seq',
         message:
-          'skipped sequence public.child_seq belongs to unread relation public.parted_2026; it is not represented',
+          'skipped sequence public.child_seq belongs to unread column public.parted_2026.id; it is not represented',
         position: at(`ALTER SEQUENCE public.child_seq OWNED BY public.parted_2026.id;`, 7),
       },
       {
@@ -4539,7 +4682,7 @@ test('validates inline OWNED BY and keeps a resolvable inline owner', async () =
   );
 });
 
-test('a re-created partition parent is a plain table and its sequence survives', async () => {
+test('a re-created partition parent loses its partition and its sequence survives', async () => {
   const dump = [
     `CREATE TABLE public.p (a bigint) PARTITION BY RANGE (a);`,
     `CREATE TABLE public.p (a bigint);`,
@@ -4552,9 +4695,8 @@ test('a re-created partition parent is a plain table and its sequence survives',
   assert.deepEqual(model.sequences, [
     sequence('s', { ownedBy: { table: { schema: 'public', name: 'p' }, column: 'a' } }),
   ]);
-  assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'flag', code: 'unsupported-attribute', object: 'public.p' },
-  ]);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(model.tables[0]?.partition, undefined);
 });
 
 test('never plans an ownership attach to a relation the model does not carry', async () => {

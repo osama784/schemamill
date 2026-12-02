@@ -72,6 +72,10 @@ interface TableParts {
   rowLevelSecurity?: RowLevelSecurity;
   owner?: string;
   privileges?: readonly Grant[];
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
   comment?: string;
 }
 
@@ -90,6 +94,10 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.owner === undefined ? {} : { owner: parts.owner }),
   ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
 
@@ -5516,5 +5524,166 @@ test('create-policy omits default clauses and quotes names, roles, and expressio
   assert.equal(
     renderSql(planOf({ kind: 'create-policy', table: identity('t'), policy: collapsed })),
     'BEGIN;\nCREATE POLICY all_roles ON public.t;\nCOMMIT;\n',
+  );
+});
+
+test('a partitioned table renders PARTITION BY in the create suffix and attaches children separately', () => {
+  for (const [strategy, clause] of [
+    ['range', 'PARTITION BY RANGE (id)'],
+    ['list', 'PARTITION BY LIST (id)'],
+    ['hash', 'PARTITION BY HASH (id)'],
+  ] as const) {
+    const target = model(
+      table('t', {
+        columns: [column('id', { type: 'integer' })],
+        partition: { strategy, key: ['id'] },
+      }),
+    );
+    assert.equal(
+      renderSql(plan(model(), target)),
+      ['BEGIN;', 'CREATE TABLE public.t (', '    id integer', `) ${clause};`, 'COMMIT;', ''].join(
+        '\n',
+      ),
+      `${strategy}: the suffix states the strategy and key`,
+    );
+  }
+
+  // A child is a plain create plus its own ATTACH step; the renderer never emits the inline
+  // `PARTITION OF` spelling, whose typed column list would be a syntax error on the server.
+  const withChild = model(
+    table('events', {
+      columns: [column('occurred', { type: 'date' })],
+      partition: { strategy: 'range', key: ['occurred'] },
+    }),
+    table('events_2026', {
+      columns: [column('occurred', { type: 'date' })],
+      partitionOf: {
+        parent: identity('events'),
+        bound: {
+          kind: 'range',
+          lower: [{ kind: 'literal', text: "'2026-01-01'" }],
+          upper: [{ kind: 'literal', text: "'2027-01-01'" }],
+        },
+      },
+    }),
+  );
+  const build = renderSql(plan(model(), withChild));
+  assert.equal(
+    build,
+    [
+      'BEGIN;',
+      'CREATE TABLE public.events (',
+      '    occurred date',
+      ') PARTITION BY RANGE (occurred);',
+      'CREATE TABLE public.events_2026 (',
+      '    occurred date',
+      ');',
+      'ALTER TABLE public.events ATTACH PARTITION public.events_2026' +
+        " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+  assert.ok(!build.includes('PARTITION OF'), 'no typed column list precedes PARTITION OF');
+
+  // An existing table cannot gain a strategy: PostgreSQL has no ALTER TABLE ... PARTITION BY,
+  // so the modeled change refuses by name while the create suffix above stays unchanged.
+  const plain = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const partitioned = model(
+    table('t', {
+      columns: [column('id', { type: 'integer' })],
+      partition: { strategy: 'range', key: ['id'] },
+    }),
+  );
+  assertRefusal(
+    () => renderSql(plan(plain, partitioned), { baseline: plain, targetModel: partitioned }),
+    'refusing to render: alter-partitioning on public.t cannot add partitioning to an existing table; PostgreSQL has no ALTER TABLE ... PARTITION BY form',
+  );
+});
+
+test('ATTACH PARTITION renders each bound kind verbatim', () => {
+  const scenarios = [
+    [
+      { kind: 'default' as const },
+      'ALTER TABLE public.parent ATTACH PARTITION public.child DEFAULT;',
+    ],
+    [
+      {
+        kind: 'range' as const,
+        lower: [{ kind: 'literal' as const, text: '0' }],
+        upper: [{ kind: 'maxvalue' as const }],
+      },
+      'ALTER TABLE public.parent ATTACH PARTITION public.child FOR VALUES FROM (0) TO (MAXVALUE);',
+    ],
+    [
+      { kind: 'list' as const, values: [{ kind: 'literal' as const, text: '1' }] },
+      'ALTER TABLE public.parent ATTACH PARTITION public.child FOR VALUES IN (1);',
+    ],
+    [
+      { kind: 'hash' as const, modulus: 4, remainder: 2 },
+      'ALTER TABLE public.parent ATTACH PARTITION public.child FOR VALUES WITH (MODULUS 4, REMAINDER 2);',
+    ],
+  ] as const;
+  for (const [bound, expected] of scenarios) {
+    const synthetic: Plan = {
+      steps: [
+        { kind: 'attach-partition', table: identity('child'), parent: identity('parent'), bound },
+      ],
+      groups: [{ start: 0, end: 1, transactional: true }],
+    };
+    assert.equal(renderSql(synthetic), ['BEGIN;', expected, 'COMMIT;', ''].join('\n'));
+  }
+});
+
+test('DETACH PARTITION renders CONCURRENTLY and FINALIZE as standalone statements', () => {
+  const attached = model(
+    table('child', { partitionOf: { parent: identity('parent'), bound: { kind: 'default' } } }),
+  );
+  for (const [target, clause, wrapped] of [
+    [model(table('child')), '', true],
+    [
+      model(
+        table('child', { partitionDetach: { parent: identity('parent'), mode: 'concurrently' } }),
+      ),
+      ' CONCURRENTLY',
+      false,
+    ],
+    [
+      model(table('child', { partitionDetach: { parent: identity('parent'), mode: 'finalize' } })),
+      ' FINALIZE',
+      false,
+    ],
+  ] as const) {
+    const statement = `ALTER TABLE public.parent DETACH PARTITION public.child${clause};`;
+    assert.equal(
+      renderSql(plan(attached, target)),
+      wrapped ? ['BEGIN;', statement, 'COMMIT;', ''].join('\n') : `${statement}\n`,
+      `${clause || 'plain'}: the mode changes both SQL and transaction wrapping`,
+    );
+  }
+});
+
+test('a refused source form refuses rendering with the pinned message', () => {
+  const marker = {
+    form: 'like' as const,
+    detail: 'LIKE is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const target = table('t', { unsupportedForms: [marker] });
+  assert.throws(
+    () => renderSql(plan(model(), model(target)), { targetModel: model(target) }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message === 'unsupported member on public.t cannot be planned or rendered',
+  );
+  assert.throws(
+    () =>
+      renderSql({
+        steps: [{ kind: 'refuse-unsupported-form', identity: identity('t'), ...marker }],
+        groups: [{ start: 0, end: 1, transactional: true }],
+      }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message === 'unsupported member on public.t cannot be planned or rendered',
   );
 });

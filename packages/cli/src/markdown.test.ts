@@ -922,3 +922,31 @@ test('renderMarkdown shows index expression elements, INCLUDE, and the partial W
     /name: `i`, unique: no, columns: \(`a`, `expression lower\(b\)`\), concurrently: \(none\), comment: \(none\), include: \(`c`\), where: `a > 0`/,
   );
 });
+
+test('renders partitioning, membership, detach, and refused-form bullets', () => {
+  const model = modelWith({
+    tables: [
+      makeTable('child', {
+        partition: { strategy: 'range', key: ['id'] },
+        partitionOf: {
+          parent: { schema: 'app', name: 'parent' },
+          bound: { kind: 'list', values: [{ kind: 'literal', text: '1' }] },
+        },
+        partitionDetach: { parent: { schema: 'app', name: 'parent' }, mode: 'finalize' },
+        unsupportedForms: [
+          {
+            form: 'like',
+            detail: 'LIKE is not modeled',
+            position: { offset: 1, line: 2, column: 3 },
+          },
+        ],
+      }),
+    ],
+  });
+  assert.deepEqual(linesAfter(renderMarkdown(model), '### Table `public.child`'), [
+    '- Partitioning: `range` by `id`',
+    '- Partition of: `app.parent` `IN` (`1`)',
+    '- Partition detach: `app.parent` (`finalize`)',
+    '- Refused form: `like` at line 2: `LIKE is not modeled`',
+  ]);
+});

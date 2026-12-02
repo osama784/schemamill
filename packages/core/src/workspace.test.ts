@@ -3845,3 +3845,205 @@ test('writeWorkspaceModel replaces an existing model on Windows (rename over exi
   assert.equal(root, dir);
   assert.equal(await readFile(modelPath(dir), 'utf8'), serializeModel(ROUND_TRIP_MODEL));
 });
+
+/** A one-table model for pinning the partition and refusal-carrier round-trip. */
+function partitionModel(
+  partition: Table['partition'],
+  partitionOf: Table['partitionOf'],
+  unsupportedForms: Table['unsupportedForms'],
+  partitionDetach: Table['partitionDetach'] = undefined,
+): Model {
+  return {
+    tables: [
+      {
+        schema: 'public',
+        name: 'events',
+        columns: [{ name: 'id', type: 'bigint', notNull: true }],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [],
+        ...(partition === undefined ? {} : { partition }),
+        ...(partitionOf === undefined ? {} : { partitionOf }),
+        ...(partitionDetach === undefined ? {} : { partitionDetach }),
+        ...(unsupportedForms === undefined ? {} : { unsupportedForms }),
+      },
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+}
+
+test('serializeModel round-trips a partition strategy and key through resolveWorkspace', async (t) => {
+  for (const strategy of ['range', 'list', 'hash'] as const) {
+    const model = partitionModel(
+      { strategy, key: ['tenant_id', 'created_at'] },
+      undefined,
+      undefined,
+    );
+    const bytes = serializeModel(model);
+    const payload = JSON.parse(bytes) as { tables: Array<{ partition?: unknown }> };
+    assert.deepStrictEqual(payload.tables[0]!.partition, {
+      strategy,
+      key: ['tenant_id', 'created_at'],
+    });
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, bytes);
+    assert.deepStrictEqual((await resolveOk(dir)).model, model);
+  }
+
+  const bare = partitionModel(undefined, undefined, undefined);
+  const bytes = serializeModel(bare);
+  assert.equal(bytes.includes('"partition"'), false);
+  assert.equal(bytes.includes('"partitionOf"'), false);
+  assert.equal(bytes.includes('"partitionDetach"'), false);
+  assert.equal(bytes.includes('"unsupportedForms"'), false);
+});
+
+test('serializeModel round-trips every partition bound and bound-value variant', async (t) => {
+  const bounds: Array<NonNullable<Table['partitionOf']>['bound']> = [
+    { kind: 'default' },
+    {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: "'2026-01-01'" }, { kind: 'minvalue' }],
+      upper: [{ kind: 'maxvalue' }, { kind: 'null' }],
+    },
+    {
+      kind: 'list',
+      values: [
+        { kind: 'literal', text: "'a'" },
+        { kind: 'minvalue' },
+        { kind: 'maxvalue' },
+        { kind: 'null' },
+      ],
+    },
+    { kind: 'hash', modulus: 4, remainder: 2 },
+  ];
+  const parent = { schema: 'public', name: 'events_parent' };
+  for (const bound of bounds) {
+    const model = partitionModel(undefined, { parent, bound }, undefined);
+    const bytes = serializeModel(model);
+    const payload = JSON.parse(bytes) as { tables: Array<{ partitionOf?: unknown }> };
+    assert.deepStrictEqual(payload.tables[0]!.partitionOf, { parent, bound });
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, bytes);
+    assert.deepStrictEqual((await resolveOk(dir)).model, model);
+  }
+});
+
+test('serializeModel round-trips a non-transactional partitionDetach carrier', async (t) => {
+  for (const mode of ['concurrently', 'finalize'] as const) {
+    const detach = { parent: { schema: 'public', name: 'events' }, mode };
+    const model = partitionModel(undefined, undefined, undefined, detach);
+    const bytes = serializeModel(model);
+    const payload = JSON.parse(bytes) as { tables: Array<{ partitionDetach?: unknown }> };
+    assert.deepStrictEqual(payload.tables[0]!.partitionDetach, detach);
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, bytes);
+    assert.deepStrictEqual((await resolveOk(dir)).model, model);
+  }
+});
+
+test('serializeModel round-trips an unsupportedForms refusal entry', async (t) => {
+  const form = {
+    form: 'like' as const,
+    detail: 'LIKE on public.events is not supported; table imported without LIKE',
+    position: { offset: 42, line: 3, column: 7 },
+  };
+  const model = partitionModel(undefined, undefined, [form]);
+  const bytes = serializeModel(model);
+  const payload = JSON.parse(bytes) as { tables: Array<{ unsupportedForms?: unknown }> };
+  assert.deepStrictEqual(payload.tables[0]!.unsupportedForms, [form]);
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, bytes);
+  assert.deepStrictEqual((await resolveOk(dir)).model, model);
+});
+
+test('resolveWorkspace rejects impossible hash bounds with a named JSON path', async (t) => {
+  const cases: ReadonlyArray<readonly [string, unknown, string]> = [
+    [
+      'a zero modulus',
+      { kind: 'hash', modulus: 0, remainder: 0 },
+      'invalid model: tables[0].partitionOf.bound.modulus is not a positive integer',
+    ],
+    [
+      'a remainder equal to the modulus',
+      { kind: 'hash', modulus: 4, remainder: 4 },
+      'invalid model: tables[0].partitionOf.bound.remainder must be less than modulus',
+    ],
+    [
+      'a remainder above the modulus',
+      { kind: 'hash', modulus: 4, remainder: 5 },
+      'invalid model: tables[0].partitionOf.bound.remainder must be less than modulus',
+    ],
+    [
+      'a negative remainder',
+      { kind: 'hash', modulus: 4, remainder: -1 },
+      'invalid model: tables[0].partitionOf.bound.remainder is not a non-negative integer',
+    ],
+  ];
+  for (const [reason, bound, message] of cases) {
+    const payload = {
+      tables: [
+        tablePayload({
+          name: 'events',
+          partitionOf: { parent: { schema: 'public', name: 'events_parent' }, bound },
+        }),
+      ],
+      sequences: [],
+    };
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, JSON.stringify(payload));
+
+    const diagnostic = await resolveFail(dir);
+
+    assert.equal(diagnostic.code, 'workspace-model-invalid', reason);
+    assert.equal(diagnostic.message, message, reason);
+  }
+});
+
+test('resolveWorkspace rejects zero-based source positions with a named JSON path', async (t) => {
+  const cases: ReadonlyArray<readonly [string, object, string]> = [
+    [
+      'a zero line',
+      { offset: 0, line: 0, column: 1 },
+      'invalid model: tables[0].unsupportedForms[0].position.line is not a positive integer',
+    ],
+    [
+      'a zero column',
+      { offset: 0, line: 1, column: 0 },
+      'invalid model: tables[0].unsupportedForms[0].position.column is not a positive integer',
+    ],
+    [
+      'a negative line',
+      { offset: 0, line: -1, column: 1 },
+      'invalid model: tables[0].unsupportedForms[0].position.line is not a positive integer',
+    ],
+  ];
+  for (const [reason, position, message] of cases) {
+    const payload = {
+      tables: [
+        tablePayload({
+          name: 'events',
+          unsupportedForms: [
+            {
+              form: 'like',
+              detail: 'LIKE on public.events is not supported',
+              position,
+            },
+          ],
+        }),
+      ],
+      sequences: [],
+    };
+    const dir = await fixtureDir(t);
+    await writeWorkspace(dir, JSON.stringify(payload));
+
+    const diagnostic = await resolveFail(dir);
+
+    assert.equal(diagnostic.code, 'workspace-model-invalid', reason);
+    assert.equal(diagnostic.message, message, reason);
+  }
+});

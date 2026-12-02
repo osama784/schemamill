@@ -1,4 +1,5 @@
 import type {
+  BoundValue,
   Change,
   CheckConstraint,
   Column,
@@ -189,8 +190,51 @@ function formatEntity(entity: HazardEntity): string {
     case 'name-collision':
     case 'unsupported-declaration':
       return entity.table === undefined ? entity.schema : `${entity.schema}.${entity.table}`;
+    case 'refused-form':
+    case 'partition-detach':
+      return formatIdentity(entity.table);
     default:
       return assertNever(entity, 'HazardEntity');
+  }
+}
+
+/** A partitioning descriptor as `strategy (key, …)` or `none`. */
+function formatPartition(partition: NonNullable<Table['partition']> | undefined): string {
+  return partition === undefined ? 'none' : `${partition.strategy} (${partition.key.join(', ')})`;
+}
+
+/** A partition membership as `parent bound` or `none`. */
+function formatMembership(membership: NonNullable<Table['partitionOf']> | undefined): string {
+  return membership === undefined
+    ? 'none'
+    : `${formatIdentity(membership.parent)} ${formatBound(membership.bound)}`;
+}
+
+/** A bound in compact prose, with the bound markers in SQL spelling. */
+function formatBound(bound: NonNullable<Table['partitionOf']>['bound']): string {
+  const value = (entry: BoundValue): string =>
+    entry.kind === 'literal' ? entry.text : entry.kind.toUpperCase();
+  switch (bound.kind) {
+    case 'default':
+      return 'DEFAULT';
+    case 'range':
+      return `FROM (${bound.lower.map(value).join(', ')}) TO (${bound.upper.map(value).join(', ')})`;
+    case 'list':
+      return `IN (${bound.values.map(value).join(', ')})`;
+    case 'hash':
+      return `WITH (MODULUS ${bound.modulus}, REMAINDER ${bound.remainder})`;
+  }
+}
+
+/** A refused partition or inheritance form's compact name. */
+function formatRefusedForm(form: 'like' | 'inherits' | 'alter-partition-by'): string {
+  switch (form) {
+    case 'like':
+      return 'LIKE';
+    case 'inherits':
+      return 'INHERITS';
+    case 'alter-partition-by':
+      return 'ALTER TABLE … PARTITION BY';
   }
 }
 
@@ -241,6 +285,12 @@ function formatHazard(hazard: Hazard): string {
       const entity = hazard.entity;
       if (entity.kind === 'unsupported-declaration') {
         return `${formatDeclaration(entity.declaration)} needs PostgreSQL ${entity.floor} or newer (target ${entity.targetVersion}) — rendering refuses this plan.`;
+      }
+      if (entity.kind === 'refused-form') {
+        return `refused ${formatRefusedForm(entity.form)}: ${entity.detail} — rendering refuses this plan.`;
+      }
+      if (entity.kind === 'partition-detach') {
+        return `DETACH PARTITION ${entity.mode} cannot run inside a transaction — this step stands alone.`;
       }
       const [first, second] = entity.names;
       return `${entity.scope === 'index' ? 'index' : 'constraint'} names ${JSON.stringify(first)} and ${JSON.stringify(second)} would share a ${entity.scope === 'index' ? 'schema-wide' : 'table-scoped'} name — PostgreSQL rejects this at apply; rendering refuses this plan.`;
@@ -348,6 +398,21 @@ function formatTable(sign: string, table: Table): string {
   }
   if (table.storageParameters !== undefined) {
     lines.push(`    storage parameters ${formatStorageParameters(table.storageParameters)}`);
+  }
+  if (table.partition !== undefined)
+    lines.push(`    partition ${formatPartition(table.partition)}`);
+  if (table.partitionOf !== undefined) {
+    lines.push(`    partition of ${formatMembership(table.partitionOf)}`);
+  }
+  if (table.partitionDetach !== undefined) {
+    lines.push(
+      `    detach from ${formatIdentity(table.partitionDetach.parent)} (${table.partitionDetach.mode})`,
+    );
+  }
+  for (const form of table.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
   }
   if (table.owner !== undefined) lines.push(`    owner ${formatPresent(table.owner)}`);
   for (const grant of table.privileges ?? []) lines.push(`    grant ${formatGrant(grant)}`);
@@ -526,6 +591,14 @@ function formatTableChange(change: TableChange): string {
       return `storage parameters ${formatStorageParameters(change.before)} → ${formatStorageParameters(change.after)}`;
     case 'persistence-changed':
       return `persistence ${formatPersistence(change.before)} → ${formatPersistence(change.after)}`;
+    case 'partition-changed':
+      return `partitioning ${formatPartition(change.before)} → ${formatPartition(change.after)}`;
+    case 'partition-membership-changed':
+      return `partition of ${formatMembership(change.before)} → ${formatMembership(change.after)}`;
+    case 'partition-detach':
+      return `detach from ${formatIdentity(change.parent)}${change.mode === undefined ? '' : ` (${change.mode})`}`;
+    case 'unsupported-form':
+      return `refused ${formatRefusedForm(change.form)} at line ${change.position.line}: ${change.detail}`;
     case 'owner-changed':
       return `owner ${formatOptional(change.before)} → ${formatOptional(change.after)}`;
     case 'privileges-changed':
@@ -565,6 +638,14 @@ function formatStep(step: Step): string {
         .join(', ')}] reset [${[...step.reset].sort().join(', ')}]`;
     case 'alter-persistence':
       return `${formatIdentity(step.table)}: persistence ${formatPersistence(step.persistence)}`;
+    case 'attach-partition':
+      return `${formatIdentity(step.table)}: attach to ${formatIdentity(step.parent)} ${formatBound(step.bound)}`;
+    case 'detach-partition':
+      return `${formatIdentity(step.table)}: detach from ${formatIdentity(step.parent)} (${step.mode})`;
+    case 'alter-partitioning':
+      return `${formatIdentity(step.table)}: partitioning ${formatPartition(step.partition)}`;
+    case 'refuse-unsupported-form':
+      return `${formatIdentity(step.identity)}: refused ${formatRefusedForm(step.form)} at line ${step.position.line}: ${step.detail}`;
     case 'add-identity':
     case 'drop-identity':
       return `${formatIdentity(step.table)}.${step.name}`;

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { Identity, IdentityGeneration } from './identity.ts';
 import { canonicalDefaultPrivileges, canonicalGrants } from './privileges.ts';
 import type {
+  BoundValue,
   CheckConstraint,
   Column,
   ColumnCompression,
@@ -21,6 +22,8 @@ import type {
   Index,
   IndexElement,
   Model,
+  PartitionBound,
+  PartitionDetach,
   Policy,
   PolicyCommand,
   PrimaryKey,
@@ -32,6 +35,7 @@ import type {
   Table,
   TableIdentity,
   TablePersistence,
+  UnsupportedForm,
   UniqueConstraint,
   View,
   ViewCheckOption,
@@ -604,6 +608,61 @@ function serializeName(name: QualifiedName): {
   return { schema: name.schema, name: name.name };
 }
 
+function serializePartition(partition: NonNullable<Table['partition']>): object {
+  return { strategy: partition.strategy, key: [...partition.key] };
+}
+
+function serializeBoundValue(value: BoundValue): object {
+  switch (value.kind) {
+    case 'literal':
+      return { kind: 'literal', text: value.text };
+    case 'minvalue':
+    case 'maxvalue':
+    case 'null':
+      return { kind: value.kind };
+  }
+}
+
+function serializePartitionBound(bound: PartitionBound): object {
+  switch (bound.kind) {
+    case 'default':
+      return { kind: 'default' };
+    case 'range':
+      return {
+        kind: 'range',
+        lower: bound.lower.map(serializeBoundValue),
+        upper: bound.upper.map(serializeBoundValue),
+      };
+    case 'list':
+      return { kind: 'list', values: bound.values.map(serializeBoundValue) };
+    case 'hash':
+      return { kind: 'hash', modulus: bound.modulus, remainder: bound.remainder };
+  }
+}
+
+function serializePartitionOf(partitionOf: NonNullable<Table['partitionOf']>): object {
+  return {
+    parent: serializeName(partitionOf.parent),
+    bound: serializePartitionBound(partitionOf.bound),
+  };
+}
+
+function serializePartitionDetach(detach: PartitionDetach): object {
+  return { parent: serializeName(detach.parent), mode: detach.mode };
+}
+
+function serializeUnsupportedForm(form: UnsupportedForm): object {
+  return {
+    form: form.form,
+    detail: form.detail,
+    position: {
+      offset: form.position.offset,
+      line: form.position.line,
+      column: form.position.column,
+    },
+  };
+}
+
 function serializeTable(table: Table): object {
   const rowLevelSecurity = canonicalRowLevelSecurity(table.rowLevelSecurity);
   return {
@@ -622,6 +681,16 @@ function serializeTable(table: Table): object {
     ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
     ...(table.persistence === undefined ? {} : { persistence: table.persistence }),
     ...canonicalStorageParameters(table.storageParameters),
+    ...(table.partition === undefined ? {} : { partition: serializePartition(table.partition) }),
+    ...(table.partitionOf === undefined
+      ? {}
+      : { partitionOf: serializePartitionOf(table.partitionOf) }),
+    ...(table.partitionDetach === undefined
+      ? {}
+      : { partitionDetach: serializePartitionDetach(table.partitionDetach) }),
+    ...(table.unsupportedForms === undefined
+      ? {}
+      : { unsupportedForms: table.unsupportedForms.map(serializeUnsupportedForm) }),
     ...(table.owner === undefined ? {} : { owner: table.owner }),
     ...(table.privileges === undefined
       ? {}
@@ -880,6 +949,10 @@ const TABLE_KEYS = [
   'rowLevelSecurity',
   'persistence',
   'storageParameters',
+  'partition',
+  'partitionOf',
+  'partitionDetach',
+  'unsupportedForms',
   'owner',
   'privileges',
   'comment',
@@ -904,6 +977,25 @@ const COLUMN_KEYS = [
   'comment',
 ] as const;
 const GENERATED_KEYS = ['expression', 'stored'] as const;
+const PARTITION_KEYS = ['strategy', 'key'] as const;
+const PARTITION_OF_KEYS = ['parent', 'bound'] as const;
+const PARTITION_DETACH_KEYS = ['parent', 'mode'] as const;
+const BOUND_VALUE_UNION_KEYS = ['kind', 'text'] as const;
+const BOUND_VALUE_MARKER_KEYS = ['kind'] as const;
+const PARTITION_BOUND_UNION_KEYS = [
+  'kind',
+  'lower',
+  'upper',
+  'values',
+  'modulus',
+  'remainder',
+] as const;
+const PARTITION_BOUND_DEFAULT_KEYS = ['kind'] as const;
+const PARTITION_BOUND_RANGE_KEYS = ['kind', 'lower', 'upper'] as const;
+const PARTITION_BOUND_LIST_KEYS = ['kind', 'values'] as const;
+const PARTITION_BOUND_HASH_KEYS = ['kind', 'modulus', 'remainder'] as const;
+const UNSUPPORTED_FORM_KEYS = ['form', 'detail', 'position'] as const;
+const SOURCE_POSITION_KEYS = ['offset', 'line', 'column'] as const;
 const IDENTITY_KEYS = [
   'generated',
   'sequenceName',
@@ -989,6 +1081,29 @@ const CONSTRAINT_ENFORCEMENTS: readonly ConstraintEnforcement[] = ['not-valid', 
 const SEQUENCE_DATA_TYPES: readonly SequenceDataType[] = ['smallint', 'integer', 'bigint'];
 const IDENTITY_GENERATIONS: readonly IdentityGeneration[] = ['always', 'by default'];
 const TABLE_PERSISTENCES: readonly TablePersistence[] = ['unlogged'];
+const PARTITION_STRATEGIES: readonly NonNullable<Table['partition']>['strategy'][] = [
+  'range',
+  'list',
+  'hash',
+];
+const BOUND_VALUE_KINDS: readonly BoundValue['kind'][] = [
+  'literal',
+  'minvalue',
+  'maxvalue',
+  'null',
+];
+const PARTITION_BOUND_KINDS: readonly PartitionBound['kind'][] = [
+  'default',
+  'range',
+  'list',
+  'hash',
+];
+const PARTITION_DETACH_MODES: readonly PartitionDetach['mode'][] = ['concurrently', 'finalize'];
+const UNSUPPORTED_FORM_FORMS: readonly UnsupportedForm['form'][] = [
+  'like',
+  'inherits',
+  'alter-partition-by',
+];
 const VIEW_CHECK_OPTIONS: readonly ViewCheckOption[] = ['local', 'cascaded'];
 const VIEW_DEPENDENCY_KINDS: readonly ViewDependency['kind'][] = ['view', 'relation'];
 const COLUMN_STORAGES: readonly ColumnStorage[] = ['plain', 'external', 'extended', 'main'];
@@ -1296,6 +1411,26 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
       parseStorageParameters,
     );
     if (!storageParameters.ok) return storageParameters;
+    const partition = parseOptional(object.partition, fieldPath(path, 'partition'), parsePartition);
+    if (!partition.ok) return partition;
+    const partitionOf = parseOptional(
+      object.partitionOf,
+      fieldPath(path, 'partitionOf'),
+      parsePartitionOf,
+    );
+    if (!partitionOf.ok) return partitionOf;
+    const partitionDetach = parseOptional(
+      object.partitionDetach,
+      fieldPath(path, 'partitionDetach'),
+      parsePartitionDetach,
+    );
+    if (!partitionDetach.ok) return partitionDetach;
+    const unsupportedForms = parseOptional(
+      object.unsupportedForms,
+      fieldPath(path, 'unsupportedForms'),
+      (value, at) => parseArrayOf(value, at, parseUnsupportedForm),
+    );
+    if (!unsupportedForms.ok) return unsupportedForms;
     const owner = parseOptional(object.owner, fieldPath(path, 'owner'), parseNonEmptyString);
     if (!owner.ok) return owner;
     const privileges = parseOptional(
@@ -1324,6 +1459,10 @@ function parseTable(value: unknown, path: string): Parsed<Table> {
       ...(storageParameters.value === undefined || Object.keys(storageParameters.value).length === 0
         ? {}
         : { storageParameters: storageParameters.value }),
+      ...(partition.value === undefined ? {} : { partition: partition.value }),
+      ...(partitionOf.value === undefined ? {} : { partitionOf: partitionOf.value }),
+      ...(partitionDetach.value === undefined ? {} : { partitionDetach: partitionDetach.value }),
+      ...(unsupportedForms.value === undefined ? {} : { unsupportedForms: unsupportedForms.value }),
       ...(owner.value === undefined ? {} : { owner: owner.value }),
       ...(privileges.value === undefined ? {} : { privileges: canonicalGrants(privileges.value) }),
       ...(comment.value === undefined ? {} : { comment: comment.value }),
@@ -1496,6 +1635,186 @@ function parseColumnStorage(value: unknown, path: string): Parsed<ColumnStorage>
 
 function parseColumnCompression(value: unknown, path: string): Parsed<ColumnCompression> {
   return parseEnum(value, path, COLUMN_COMPRESSIONS, 'column compression');
+}
+
+/** A non-negative safe integer, for source offsets and hash bound remainders. */
+function parseNonNegativeInteger(value: unknown, path: string): Parsed<number> {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return invalid(`${path} is not a non-negative integer`);
+  }
+  return parsed(value);
+}
+
+/** A positive safe integer, for source lines and columns and hash bound moduli. */
+function parsePositiveSafeInteger(value: unknown, path: string): Parsed<number> {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    return invalid(`${path} is not a positive integer`);
+  }
+  return parsed(value);
+}
+
+/** A `PARTITION BY` descriptor: strategy and opaque key column names. */
+function parsePartition(value: unknown, path: string): Parsed<NonNullable<Table['partition']>> {
+  return parseObject(value, path, PARTITION_KEYS, (object) => {
+    const strategy = parseEnum(
+      object.strategy,
+      fieldPath(path, 'strategy'),
+      PARTITION_STRATEGIES,
+      'partition strategy',
+    );
+    if (!strategy.ok) return strategy;
+    const key = parseArrayOf(object.key, fieldPath(path, 'key'), parseNonEmptyString);
+    if (!key.ok) return key;
+    return parsed({ strategy: strategy.value, key: key.value });
+  });
+}
+
+/** One partition-bound value; the marker kinds carry no text. */
+function parseBoundValue(value: unknown, path: string): Parsed<BoundValue> {
+  const kind = parseObject(value, path, BOUND_VALUE_UNION_KEYS, (object) =>
+    parseEnum(
+      object.kind,
+      fieldPath(path, 'kind'),
+      BOUND_VALUE_KINDS,
+      'partition bound value kind',
+    ),
+  );
+  if (!kind.ok) return kind;
+  switch (kind.value) {
+    case 'literal':
+      return parseObject(value, path, BOUND_VALUE_UNION_KEYS, (object) => {
+        const text = parseNonEmptyString(object.text, fieldPath(path, 'text'));
+        return text.ok ? parsed<BoundValue>({ kind: 'literal', text: text.value }) : text;
+      });
+    case 'minvalue':
+    case 'maxvalue':
+    case 'null': {
+      const markerKind = kind.value;
+      return parseObject(value, path, BOUND_VALUE_MARKER_KEYS, () =>
+        parsed<BoundValue>({ kind: markerKind }),
+      );
+    }
+  }
+}
+
+/** A partition bound; each variant's keys are checked after its `kind` is read. */
+function parsePartitionBound(value: unknown, path: string): Parsed<PartitionBound> {
+  const kind = parseObject(value, path, PARTITION_BOUND_UNION_KEYS, (object) =>
+    parseEnum(object.kind, fieldPath(path, 'kind'), PARTITION_BOUND_KINDS, 'partition bound kind'),
+  );
+  if (!kind.ok) return kind;
+  switch (kind.value) {
+    case 'default':
+      return parseObject(value, path, PARTITION_BOUND_DEFAULT_KEYS, () =>
+        parsed<PartitionBound>({ kind: 'default' }),
+      );
+    case 'range':
+      return parseObject(value, path, PARTITION_BOUND_RANGE_KEYS, (object) => {
+        const lower = parseArrayOf(object.lower, fieldPath(path, 'lower'), parseBoundValue);
+        if (!lower.ok) return lower;
+        const upper = parseArrayOf(object.upper, fieldPath(path, 'upper'), parseBoundValue);
+        if (!upper.ok) return upper;
+        return parsed<PartitionBound>({ kind: 'range', lower: lower.value, upper: upper.value });
+      });
+    case 'list':
+      return parseObject(value, path, PARTITION_BOUND_LIST_KEYS, (object) => {
+        const values = parseArrayOf(object.values, fieldPath(path, 'values'), parseBoundValue);
+        return values.ok ? parsed<PartitionBound>({ kind: 'list', values: values.value }) : values;
+      });
+    case 'hash':
+      return parseObject(value, path, PARTITION_BOUND_HASH_KEYS, (object) => {
+        const modulus = parsePositiveSafeInteger(object.modulus, fieldPath(path, 'modulus'));
+        if (!modulus.ok) return modulus;
+        const remainder = parseNonNegativeInteger(object.remainder, fieldPath(path, 'remainder'));
+        if (!remainder.ok) return remainder;
+        if (remainder.value >= modulus.value) {
+          return invalid(`${fieldPath(path, 'remainder')} must be less than modulus`);
+        }
+        return parsed<PartitionBound>({
+          kind: 'hash',
+          modulus: modulus.value,
+          remainder: remainder.value,
+        });
+      });
+  }
+}
+
+/** A `PARTITION OF` parent identity and bound. */
+function parsePartitionOf(value: unknown, path: string): Parsed<NonNullable<Table['partitionOf']>> {
+  return parseObject(value, path, PARTITION_OF_KEYS, (object) => {
+    const parent = parseObject(
+      object.parent,
+      fieldPath(path, 'parent'),
+      NAME_KEYS,
+      (parentObject, at) => {
+        const schema = parseNonEmptyString(parentObject.schema, fieldPath(at, 'schema'));
+        if (!schema.ok) return schema;
+        const name = parseNonEmptyString(parentObject.name, fieldPath(at, 'name'));
+        return name.ok ? parsed<TableIdentity>({ schema: schema.value, name: name.value }) : name;
+      },
+    );
+    if (!parent.ok) return parent;
+    const bound = parsePartitionBound(object.bound, fieldPath(path, 'bound'));
+    if (!bound.ok) return bound;
+    return parsed({ parent: parent.value, bound: bound.value });
+  });
+}
+
+/** A non-transactional detach carrier: the parent identity and the SQL mode. */
+function parsePartitionDetach(value: unknown, path: string): Parsed<PartitionDetach> {
+  return parseObject(value, path, PARTITION_DETACH_KEYS, (object) => {
+    const parent = parseObject(
+      object.parent,
+      fieldPath(path, 'parent'),
+      NAME_KEYS,
+      (parentObject, at) => {
+        const schema = parseNonEmptyString(parentObject.schema, fieldPath(at, 'schema'));
+        if (!schema.ok) return schema;
+        const name = parseNonEmptyString(parentObject.name, fieldPath(at, 'name'));
+        return name.ok ? parsed<TableIdentity>({ schema: schema.value, name: name.value }) : name;
+      },
+    );
+    if (!parent.ok) return parent;
+    const mode = parseEnum(
+      object.mode,
+      fieldPath(path, 'mode'),
+      PARTITION_DETACH_MODES,
+      'partition detach mode',
+    );
+    if (!mode.ok) return mode;
+    return parsed({ parent: parent.value, mode: mode.value });
+  });
+}
+
+/** A source position: 0-based offset and 1-based line and column. */
+function parseSourcePosition(value: unknown, path: string): Parsed<UnsupportedForm['position']> {
+  return parseObject(value, path, SOURCE_POSITION_KEYS, (object) => {
+    const offset = parseNonNegativeInteger(object.offset, fieldPath(path, 'offset'));
+    if (!offset.ok) return offset;
+    const line = parsePositiveSafeInteger(object.line, fieldPath(path, 'line'));
+    if (!line.ok) return line;
+    const column = parsePositiveSafeInteger(object.column, fieldPath(path, 'column'));
+    if (!column.ok) return column;
+    return parsed({ offset: offset.value, line: line.value, column: column.value });
+  });
+}
+
+/** One named refusal: the refused form, its exact diagnostic, and its source position. */
+function parseUnsupportedForm(value: unknown, path: string): Parsed<UnsupportedForm> {
+  return parseObject(value, path, UNSUPPORTED_FORM_KEYS, (object) => {
+    const form = parseEnum(
+      object.form,
+      fieldPath(path, 'form'),
+      UNSUPPORTED_FORM_FORMS,
+      'unsupported form',
+    );
+    if (!form.ok) return form;
+    const detail = parseNonEmptyString(object.detail, fieldPath(path, 'detail'));
+    if (!detail.ok) return detail;
+    const position = parseSourcePosition(object.position, fieldPath(path, 'position'));
+    if (!position.ok) return position;
+    return parsed({ form: form.value, detail: detail.value, position: position.value });
+  });
 }
 
 /** A column statistics target: an integer in the inclusive range 0–10000; `-1` is never stored. */

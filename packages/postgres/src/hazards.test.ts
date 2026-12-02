@@ -1890,3 +1890,50 @@ test('declaration hazards stay in step order beside name-collision hazards', () 
     },
   ]);
 });
+
+test('a refused form reports a render-refusal hazard on its refusal step', () => {
+  const marker = {
+    form: 'like' as const,
+    detail: 'LIKE is not modeled',
+    position: { offset: 2, line: 1, column: 3 },
+  };
+  const unchanged = { ...table('t'), unsupportedForms: [marker] };
+  const baseline = model(unchanged);
+  const target = model({ ...table('t'), unsupportedForms: [marker] });
+  const planned = plan(baseline, target);
+  assert.deepStrictEqual(planned.steps, [
+    { kind: 'refuse-unsupported-form', identity: identity('t'), ...marker },
+  ]);
+  assert.deepStrictEqual(analyzeHazards(baseline, target, planned), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: identity('t'), ...marker },
+    },
+  ]);
+});
+
+test('a non-plain detach reports a render-refusal hazard with its mode', () => {
+  const attached = {
+    ...table('child'),
+    partitionOf: { parent: identity('parent'), bound: { kind: 'default' as const } },
+  };
+  const baseline = model(attached);
+  for (const mode of ['concurrently', 'finalize'] as const) {
+    const target = model({
+      ...table('child'),
+      partitionDetach: { parent: identity('parent'), mode },
+    });
+    const planned = plan(baseline, target);
+    assert.deepStrictEqual(analyzeHazards(baseline, target, planned), [
+      {
+        kind: 'render-refusal',
+        step: 0,
+        entity: { kind: 'partition-detach', table: identity('child'), mode },
+      },
+    ]);
+  }
+
+  const plain = plan(baseline, model(table('child')));
+  assert.deepStrictEqual(analyzeHazards(baseline, model(table('child')), plain), []);
+});

@@ -348,6 +348,10 @@ export function collectNameClaims(plan: Plan, options?: NameClaimOptions): reado
       case 'alter-column':
       case 'alter-storage-parameters':
       case 'alter-persistence':
+      case 'attach-partition':
+      case 'detach-partition':
+      case 'alter-partitioning':
+      case 'refuse-unsupported-form':
       case 'add-identity':
       case 'drop-identity':
       case 'alter-identity':
