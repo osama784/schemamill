@@ -9185,8 +9185,8 @@ const rowLevelSecurityScene = (): LiveScene => {
         failure: (steps, planned) => {
           const kinds = steps.map((step) => step.kind).join(',');
           const expected =
-            'alter-row-level-security,drop-policy,drop-policy,' +
-            'create-policy,create-policy,alter-row-level-security';
+            'alter-row-level-security,drop-policy,alter-policy,' +
+            'create-policy,alter-row-level-security';
           if (kinds !== expected) return `unexpected steps: ${kinds}`;
           const first = steps[0];
           const last = steps[steps.length - 1];

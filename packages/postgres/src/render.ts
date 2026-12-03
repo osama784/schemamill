@@ -1005,6 +1005,7 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
       return step.identity;
     case 'create-policy':
     case 'drop-policy':
+    case 'alter-policy':
     case 'alter-row-level-security':
       return step.table;
     case 'create-schema':
@@ -1019,6 +1020,8 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'drop-view':
     case 'comment':
       return undefined;
+    default:
+      return assertNever(step, 'principal-table step');
   }
 }
 
@@ -1047,6 +1050,26 @@ function renderCreatePolicy(table: TableIdentity, policy: Policy): string {
     `CREATE POLICY ${quoteIdentifier(policy.name)} ON ${renderTable(table)}` +
     (clauses.length === 0 ? '' : ` ${clauses.join(' ')}`) +
     ';'
+  );
+}
+
+/**
+ * `ALTER POLICY` with every modeled clause from `after`, in PostgreSQL grammar order: `TO`,
+ * `USING`, `WITH CHECK`. An empty role list is the canonical PUBLIC list and is written as the
+ * bare `TO PUBLIC` keyword, unlike `CREATE POLICY`, which omits that default clause. The step
+ * also carries `before` for review, but eligibility was decided on the diff seam: ALTER replaces
+ * each specified part independently, so writing only the changed clauses would leave server-side
+ * drift in the other modeled clauses in place. No `AS`, `FOR`, `RENAME`, or clause-removal form is
+ * legal here; those pairs stay on the drop+create path.
+ */
+function renderAlterPolicy(table: TableIdentity, policy: Policy): string {
+  const roles = policy.roles.length === 0 ? 'PUBLIC' : policy.roles.map(quoteIdentifier).join(', ');
+  const clauses = [`TO ${roles}`];
+  if (policy.using !== undefined) clauses.push(`USING (${policy.using})`);
+  if (policy.withCheck !== undefined) clauses.push(`WITH CHECK (${policy.withCheck})`);
+  return (
+    `ALTER POLICY ${quoteIdentifier(policy.name)} ON ${renderTable(table)}` +
+    ` ${clauses.join(' ')};`
   );
 }
 
@@ -1210,6 +1233,8 @@ function renderStep(step: Step, targetVersion: number, detectedMajor?: number): 
       return renderCreatePolicy(step.table, step.policy);
     case 'drop-policy':
       return `DROP POLICY ${quoteIdentifier(step.policy.name)} ON ${renderTable(step.table)};`;
+    case 'alter-policy':
+      return renderAlterPolicy(step.table, step.after);
     case 'alter-row-level-security': {
       const action =
         step.field === 'enabled'
@@ -1251,6 +1276,8 @@ function renderStep(step: Step, targetVersion: number, detectedMajor?: number): 
       return renderDefaultPrivileges(step.privilege);
     case 'comment':
       return renderComment(step.target, step.text, targetVersion);
+    default:
+      return assertNever(step, 'render step');
   }
 }
 

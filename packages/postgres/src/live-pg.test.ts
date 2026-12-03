@@ -248,12 +248,11 @@ test('the row-level-security scene plans same-phase policies and omits catalog i
     [
       'alter-row-level-security',
       'drop-policy',
-      'drop-policy',
-      'create-policy',
+      'alter-policy',
       'create-policy',
       'alter-row-level-security',
     ],
-    'negative bit, drops, creates, positive bit in one early phase',
+    'negative bit, drop, in-place alter, create, positive bit in one early phase',
   );
   assert.equal(planned.policyRefusal, undefined, 'the scene carries no unplaceable policy');
   assert.equal(planned.groups.length, 1, 'all policy steps share the one transaction group');

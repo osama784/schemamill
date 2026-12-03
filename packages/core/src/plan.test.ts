@@ -1356,6 +1356,7 @@ const applyStep = (state: SimulatedState, step: Step): void => {
     }
     case 'create-policy':
     case 'drop-policy':
+    case 'alter-policy':
     case 'alter-row-level-security':
     case 'attach-partition':
     case 'detach-partition':
@@ -2466,6 +2467,7 @@ test('every current step kind is classified, and only the concurrent index kinds
     'drop-index-concurrently',
     'create-policy',
     'drop-policy',
+    'alter-policy',
     'alter-row-level-security',
     'create-sequence',
     'drop-sequence',
@@ -2483,15 +2485,16 @@ test('every current step kind is classified, and only the concurrent index kinds
     'comment',
   ];
 
-  assert.equal(kinds.length, 48);
+  assert.equal(kinds.length, 49);
   assert.deepStrictEqual(Object.keys(TRANSACTIONAL).sort(), [...kinds].sort());
   assert.equal(
     kinds.filter((kind) => TRANSACTIONAL[kind]).length,
-    46,
-    '46 kinds are transactional at the kind level',
+    47,
+    '47 kinds are transactional at the kind level',
   );
   assert.equal(TRANSACTIONAL['create-policy'], true);
   assert.equal(TRANSACTIONAL['drop-policy'], true);
+  assert.equal(TRANSACTIONAL['alter-policy'], true);
   assert.equal(TRANSACTIONAL['alter-row-level-security'], true);
   assert.equal(TRANSACTIONAL['detach-partition'], true, 'a plain detach is transactional');
   for (const kind of kinds) {
@@ -7082,7 +7085,7 @@ test('seeded diffs are consumed exactly once by the change application', () => {
 test('randomized step-kind sequences partition into transaction groups', () => {
   const random = randomOf(GROUP_SEED);
   const kinds = Object.keys(TRANSACTIONAL) as Step['kind'][];
-  assert.equal(kinds.length, 48, 'every step kind must be classified');
+  assert.equal(kinds.length, 49, 'every step kind must be classified');
   const seen = new Set<Step['kind']>();
   for (let round = 0; round < PROPERTY_ROUNDS; round += 1) {
     const length = round === 0 ? 0 : Math.floor(random.next() * 13);
@@ -9676,13 +9679,11 @@ test('a policy referencing an added column is planned after table work and befor
   const { steps } = plan(baseline, target);
   const kinds = steps.map((step) => step.kind);
   const addColumn = kinds.indexOf('add-column');
-  const drop = kinds.indexOf('drop-policy');
-  const create = kinds.indexOf('create-policy');
+  const alter = kinds.indexOf('alter-policy');
   const comment = kinds.indexOf('comment');
-  assert.ok(addColumn !== -1 && drop !== -1 && create !== -1 && comment !== -1, kinds.join(', '));
-  assert.ok(addColumn < drop, 'the referenced column exists before the replacement policy');
-  assert.equal(create, drop + 1, 'drop and create stay adjacent in one phase');
-  assert.ok(create < comment, 'comments stay terminal');
+  assert.ok(addColumn !== -1 && alter !== -1 && comment !== -1, kinds.join(', '));
+  assert.equal(alter, addColumn + 1, 'the referenced column exists before the in-place alter');
+  assert.ok(alter < comment, 'comments stay terminal');
 });
 
 test('a policy referencing both directions records the first refusal in plan order', () => {
@@ -9729,15 +9730,115 @@ test('a policy drop and its replacement share a group beside a concurrent index'
 
   const result = plan(baseline, target);
   const kinds = result.steps.map((step) => step.kind);
-  const drop = kinds.indexOf('drop-policy');
-  const create = kinds.indexOf('create-policy');
-  const group = result.groups.find((candidate) => drop >= candidate.start && drop < candidate.end);
-  assert.ok(group !== undefined);
-  assert.ok(create >= group.start && create < group.end, 'both halves share one transaction group');
-  assert.ok(
-    result.groups.some((candidate) => candidate.transactional === false),
-    'the concurrent index stands alone',
+  assert.deepStrictEqual(
+    kinds,
+    ['alter-policy', 'drop-index', 'create-index-concurrently'],
+    'the in-place alter takes the old drop slot and no create half remains',
   );
+  const alter = result.steps.find((step) => step.kind === 'alter-policy');
+  assert.deepStrictEqual(alter, {
+    kind: 'alter-policy',
+    table: identity('t'),
+    before: policy('p', { using: 'id > 0' }),
+    after: policy('p', { using: 'id > 1' }),
+  });
+  const alterIndex = kinds.indexOf('alter-policy');
+  const group = result.groups.find(
+    (candidate) => alterIndex >= candidate.start && alterIndex < candidate.end,
+  );
+  assert.deepStrictEqual(group, { start: 0, end: 2, transactional: true });
+  assert.deepStrictEqual(result.groups[1], {
+    start: 2,
+    end: 3,
+    transactional: false,
+  });
+});
+
+test('an in-place policy change emits one alter step in the drops slot and shares the policy group', () => {
+  const before = policy('p', { using: 'id > 0' });
+  const after = policy('p', { using: 'id > 1' });
+  const baseline = model(table('t', { columns: [column('id')], policies: [before] }));
+  const target = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [after],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  // The RLS bit flips so the alter provably rides in the same early phase as policy work.
+  const baselineWithRls = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [before],
+      rowLevelSecurity: { enabled: false, forced: false },
+    }),
+  );
+
+  const result = plan(baselineWithRls, target);
+  assert.deepStrictEqual(result.steps, [
+    { kind: 'alter-policy', table: identity('t'), before, after },
+    {
+      kind: 'alter-row-level-security',
+      table: identity('t'),
+      field: 'enabled',
+      value: true,
+    },
+  ]);
+  assert.deepStrictEqual(result.groups, [{ start: 0, end: 2, transactional: true }]);
+  assert.deepStrictEqual(
+    plan(baseline, model(table('t', { columns: [column('id')], policies: [after] }))).steps,
+    [{ kind: 'alter-policy', table: identity('t'), before, after }],
+    'without an RLS flip the alter stands alone',
+  );
+});
+
+test('in-place alters take the drops slot in name order beside an unchanged drop/create pair', () => {
+  const firstBefore = policy('a', { using: 'id > 0' });
+  const doomed = policy('b', { using: 'id >= 0' });
+  const lastBefore = policy('c', { using: 'id < 100' });
+  const baseline = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [lastBefore, doomed, firstBefore],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [
+        policy('a', { using: 'id > 1' }),
+        policy('c', { using: 'id < 50' }),
+        policy('b', { command: 'select', using: 'id >= 0' }),
+      ],
+    }),
+  );
+
+  assert.deepStrictEqual(
+    plan(baseline, target).steps.map((step) => step.kind),
+    ['alter-policy', 'drop-policy', 'alter-policy', 'create-policy'],
+  );
+});
+
+test('an in-place alter still obeys the conservative expression phase refusal', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id'), column('legacy')],
+      policies: [policy('p', { roles: ['reader'], using: 'legacy > 0' })],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { roles: ['writer'], using: 'fresh > 0 OR legacy > 0' })],
+    }),
+  );
+
+  assert.deepStrictEqual(plan(baseline, target).policyRefusal, {
+    table: identity('t'),
+    policy: 'p',
+    addedIdentity: 'fresh',
+    removedIdentity: 'legacy',
+  });
 });
 
 test('an added table synthesizes policy creates and row-level-security bits', () => {

@@ -42,7 +42,7 @@ The plan maps the vocabulary mechanically: an addition becomes its add or create
 
 ## Phase placement
 
-Ten new step kinds: `add-unique-constraint`, `drop-unique-constraint`, `add-check-constraint`, `drop-check-constraint`, `create-index`, `drop-index`, and the non-transactional `create-index-concurrently` and `drop-index-concurrently`. The step union is forty-eight kinds today.
+Ten new step kinds: `add-unique-constraint`, `drop-unique-constraint`, `add-check-constraint`, `drop-check-constraint`, `create-index`, `drop-index`, and the non-transactional `create-index-concurrently` and `drop-index-concurrently`. The step union is forty-nine kinds today.
 
 The table phases are now eighteen, nine more than the first slice's nine. Drops sit in table phases 2–4 in the order `drop-index` → `drop-check-constraint` → `drop-unique-constraint`, after `drop-foreign-key` and before `drop-table`, so a constraint or index on a surviving table leaves before the table or column drops that would take its columns away. Creates sit in phases 15–17 in the order `add-unique-constraint` → `add-check-constraint` → `create-index`, after `add-primary-key` and before `add-foreign-key`, so every member attaches only once its columns exist. Changed constraints and indexes decompose into the matching drop and add halves; a removed table or column carries its constraints and indexes away in that drop, so no separate drop step is emitted for them. The step-union comment in `plan.ts` carries the full numbering.
 

@@ -5440,12 +5440,95 @@ test('a policy referencing an added column renders after the concurrent index an
 
   const sql = renderSql(plan(baseline, target));
   const concurrent = sql.indexOf('CREATE INDEX CONCURRENTLY t_new_idx');
-  const drop = sql.indexOf('DROP POLICY p ON public.t;');
-  const create = sql.indexOf('CREATE POLICY p ON public.t USING (fresh > 0);');
+  const alter = sql.indexOf('ALTER POLICY p ON public.t TO PUBLIC USING (fresh > 0);');
   const comment = sql.indexOf('COMMENT ON TABLE public.t IS');
-  assert.ok(concurrent !== -1 && drop !== -1 && create !== -1 && comment !== -1, sql);
-  assert.ok(concurrent < drop && create < comment, sql);
-  assert.ok(drop < create, sql);
+  assert.ok(concurrent !== -1 && alter !== -1 && comment !== -1, sql);
+  assert.ok(concurrent < alter && alter < comment, sql);
+  assert.ok(!sql.includes('DROP POLICY p ON public.t;'), sql);
+  assert.ok(!sql.includes('CREATE POLICY p ON public.t;'), sql);
+});
+
+test('the row-level-security scene re-renders in five steps with one in-place alter', () => {
+  const baseline = model(
+    table('accounts', {
+      columns: [column('id')],
+      policies: [
+        policy('drop_policy', { using: 'id >= 0' }),
+        policy('keep_policy', {
+          command: 'select',
+          using: 'id > 0',
+        }),
+      ],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  const target = model(
+    table('accounts', {
+      columns: [column('id')],
+      policies: [
+        policy('add_policy', { command: 'insert', permissive: false, withCheck: 'id < 100' }),
+        policy('keep_policy', { command: 'select', using: 'id > 1' }),
+      ],
+      rowLevelSecurity: { enabled: false, forced: true },
+    }),
+  );
+
+  assert.equal(
+    renderSql(plan(baseline, target)),
+    [
+      'BEGIN;',
+      'ALTER TABLE public.accounts DISABLE ROW LEVEL SECURITY;',
+      'DROP POLICY drop_policy ON public.accounts;',
+      'ALTER POLICY keep_policy ON public.accounts TO PUBLIC USING (id > 1);',
+      'CREATE POLICY add_policy ON public.accounts AS RESTRICTIVE FOR INSERT WITH CHECK (id < 100);',
+      'ALTER TABLE public.accounts FORCE ROW LEVEL SECURITY;',
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('alter-policy writes every modeled clause from after in grammar order with bare TO PUBLIC', () => {
+  const before = policy('odd name', {
+    command: 'update',
+    permissive: false,
+    roles: ['read only'],
+    using: 'a > 0',
+    withCheck: 'b > 0',
+  });
+  const after = policy('odd name', {
+    command: 'update',
+    permissive: false,
+    roles: [],
+    using: 'a > 1',
+    withCheck: 'b > 1',
+  });
+  const rolesOnlyBefore = policy('we"ird', { roles: ['reader'], using: 'x = 1' });
+  const rolesOnlyAfter = policy('we"ird', { roles: ['admin', 'writer'], using: 'x = 1' });
+
+  const sql = renderSql(
+    planOf(
+      { kind: 'alter-policy', table: identity('t'), before, after },
+      {
+        kind: 'alter-policy',
+        table: identity('t', 'app'),
+        before: rolesOnlyBefore,
+        after: rolesOnlyAfter,
+      },
+      { kind: 'create-policy', table: identity('t'), policy: after },
+    ),
+  );
+  assert.equal(
+    sql,
+    [
+      'BEGIN;',
+      'ALTER POLICY "odd name" ON public.t TO PUBLIC USING (a > 1) WITH CHECK (b > 1);',
+      'ALTER POLICY "we""ird" ON app.t TO admin, writer USING (x = 1);',
+      'CREATE POLICY "odd name" ON public.t AS RESTRICTIVE FOR UPDATE USING (a > 1) WITH CHECK (b > 1);',
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
 });
 
 test('a policy referencing both directions refuses with a pinned message', () => {

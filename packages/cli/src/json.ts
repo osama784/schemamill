@@ -1226,6 +1226,13 @@ function mapStep(step: Step): object {
         table: mapTableIdentity(step.table),
         policy: mapPolicy(step.policy),
       };
+    case 'alter-policy':
+      return {
+        kind: 'alter-policy',
+        table: mapTableIdentity(step.table),
+        before: mapPolicy(step.before),
+        after: mapPolicy(step.after),
+      };
     case 'alter-row-level-security':
       return {
         kind: 'alter-row-level-security',

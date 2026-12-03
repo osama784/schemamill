@@ -579,6 +579,7 @@ function findIdentityStep(
       case 'drop-index-concurrently':
       case 'create-policy':
       case 'drop-policy':
+      case 'alter-policy':
       case 'alter-row-level-security':
       case 'create-sequence':
       case 'drop-sequence':

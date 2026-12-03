@@ -679,6 +679,8 @@ function formatStep(step: Step): string {
       return `${formatIdentity(step.table)}: ${formatPolicy(step.policy)}`;
     case 'drop-policy':
       return `${formatIdentity(step.table)}: ${formatPolicy(step.policy)}`;
+    case 'alter-policy':
+      return `${formatIdentity(step.table)}: ${formatPolicy(step.after)}`;
     case 'alter-row-level-security':
       return `${formatIdentity(step.table)}: row-level security ${step.field} ${formatBooleanOptional(
         step.value,
@@ -707,6 +709,8 @@ function formatStep(step: Step): string {
       return `default privileges: ${formatDefaultPrivilege(step.privilege)}`;
     case 'comment':
       return `${formatCommentTarget(step.target)}: ${formatCommentText(step.text)}`;
+    default:
+      return assertNever(step, 'format step');
   }
 }
 
