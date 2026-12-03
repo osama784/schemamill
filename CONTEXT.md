@@ -131,7 +131,7 @@ A table's `WITH (…)` key/value options, carried as a deterministic map of opaq
 _Avoid_: reloptions, WITH options, table options
 
 **Policy**:
-A named row-level-access rule owned by one [Table](#table), identified by its name within that table and carried in name-sorted `Table.policies`. It states the command it applies to, whether it is permissive or restrictive, its opaque role names (`PUBLIC` is the empty default list), and opaque, whitespace-normalized `USING`/`WITH CHECK` text; a stated clause is never synthesized from the other. A change is a drop plus a create, and schemamill never evaluates whether a policy admits a row.
+A named row-level-access rule owned by one [Table](#table), identified by its name within that table and carried in name-sorted `Table.policies`. It states the command it applies to, whether it is permissive or restrictive, its opaque role names (`PUBLIC` is the empty default list), and opaque, whitespace-normalized `USING`/`WITH CHECK` text; a stated clause is never synthesized from the other. A change that keeps the policy's name, command and permissive flag and rewrites roles, `USING` or `WITH CHECK` without removing a stated clause is authored in place, as [ADR 0051](docs/adr/0051-alter-policy-in-place.md) records; an identity, command, permissive or clause-removal change remains a drop plus a create. schemamill never evaluates whether a policy admits a row.
 _Avoid_: rule, filter, access rule
 
 **Row-level security**:

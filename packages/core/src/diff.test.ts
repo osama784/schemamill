@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { diff } from './index.ts';
-import type { Change } from './diff.ts';
+import type { Change, TableChange } from './diff.ts';
 import type { Identity } from './identity.ts';
 import type {
   CheckConstraint,
@@ -5655,7 +5655,7 @@ test('policy changes follow index changes in name order with row-level security 
     ],
   );
   assert.deepStrictEqual(changed.changes.slice(1, 4), [
-    { kind: 'policy-changed', before: beforeAlpha, after: afterAlpha },
+    { kind: 'policy-changed', before: beforeAlpha, after: afterAlpha, inPlace: true },
     { kind: 'policy-added', policy: afterBeta },
     { kind: 'policy-removed', policy: beforeZeta },
   ]);
@@ -5686,7 +5686,7 @@ test('a policy-only change never recreates the table or changes other member equ
     {
       kind: 'table-changed',
       table: identity('t'),
-      changes: [{ kind: 'policy-changed', before, after }],
+      changes: [{ kind: 'policy-changed', before, after, inPlace: true }],
     },
   ]);
 
@@ -5711,6 +5711,143 @@ test('a policy-only change never recreates the table or changes other member equ
         { kind: 'policy-added', policy: policy('q', { using: 'id > 0' }) },
       ],
     },
+  ]);
+});
+
+/** The sole inner change for a table whose only difference is one policy. */
+const onlyPolicyChange = (before: Policy, after: Policy): TableChange => {
+  const changes = diff(
+    model(table('t', { policies: [before] })),
+    model(table('t', { policies: [after] })),
+  );
+  assert.equal(changes.length, 1);
+  const outer = changes[0]!;
+  if (outer.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.equal(outer.changes.length, 1);
+  const inner = outer.changes[0]!;
+  if (inner.kind !== 'policy-changed')
+    throw new Error(`expected a policy change, got ${inner.kind}`);
+  return inner;
+};
+
+test('a legal name/command/permissive-preserving policy rewrite is marked in place', () => {
+  const cases: ReadonlyArray<{ label: string; before: Policy; after: Policy }> = [
+    {
+      label: 'all: roles, USING and WITH CHECK all change',
+      before: policy('p', {
+        roles: ['reader'],
+        using: 'id > 0',
+        withCheck: 'id < 100',
+      }),
+      after: policy('p', {
+        roles: ['writer'],
+        using: 'id > 1',
+        withCheck: 'id < 200',
+      }),
+    },
+    {
+      label: 'update: roles, USING and WITH CHECK all change',
+      before: policy('p', {
+        command: 'update',
+        roles: ['reader'],
+        using: 'id > 0',
+        withCheck: 'id < 100',
+      }),
+      after: policy('p', {
+        command: 'update',
+        roles: ['writer'],
+        using: 'id > 1',
+        withCheck: 'id < 200',
+      }),
+    },
+    {
+      label: 'select: roles and USING change (no WITH CHECK)',
+      before: policy('p', { command: 'select', roles: ['reader'], using: 'id > 0' }),
+      after: policy('p', { command: 'select', roles: ['writer'], using: 'id > 1' }),
+    },
+    {
+      label: 'delete: roles and USING change (no WITH CHECK)',
+      before: policy('p', { command: 'delete', roles: ['reader'], using: 'id > 0' }),
+      after: policy('p', { command: 'delete', roles: ['writer'], using: 'id > 1' }),
+    },
+    {
+      label: 'insert: roles and WITH CHECK change (no USING)',
+      before: policy('p', { command: 'insert', roles: ['reader'], withCheck: 'id < 100' }),
+      after: policy('p', { command: 'insert', roles: ['writer'], withCheck: 'id < 200' }),
+    },
+  ];
+
+  for (const { label, before, after } of cases) {
+    assert.deepStrictEqual(
+      onlyPolicyChange(before, after),
+      { kind: 'policy-changed', before, after, inPlace: true },
+      label,
+    );
+  }
+});
+
+test('policy changes outside the in-place boundary keep the exact non-in-place bytes', () => {
+  const cases: ReadonlyArray<{ label: string; before: Policy; after: Policy }> = [
+    {
+      label: 'command change',
+      before: policy('p', { using: 'id > 0' }),
+      after: policy('p', { command: 'select', using: 'id > 1' }),
+    },
+    {
+      label: 'permissive change',
+      before: policy('p', { using: 'id > 0' }),
+      after: policy('p', { permissive: false, using: 'id > 1' }),
+    },
+    {
+      label: 'USING removal',
+      before: policy('p', { using: 'id > 0' }),
+      after: policy('p', {}),
+    },
+    {
+      label: 'WITH CHECK removal',
+      before: policy('p', { withCheck: 'id < 100' }),
+      after: policy('p', {}),
+    },
+    {
+      label: 'INSERT with USING is illegal',
+      before: policy('p', { command: 'insert', withCheck: 'id < 100' }),
+      after: policy('p', { command: 'insert', using: 'id > 1', withCheck: 'id < 200' }),
+    },
+    {
+      label: 'SELECT with WITH CHECK is illegal',
+      before: policy('p', { command: 'select', using: 'id > 0' }),
+      after: policy('p', { command: 'select', using: 'id > 1', withCheck: 'id < 200' }),
+    },
+    {
+      label: 'DELETE with WITH CHECK is illegal',
+      before: policy('p', { command: 'delete', using: 'id > 0' }),
+      after: policy('p', { command: 'delete', using: 'id > 1', withCheck: 'id < 200' }),
+    },
+  ];
+
+  for (const { label, before, after } of cases) {
+    const change = onlyPolicyChange(before, after);
+    assert.equal('inPlace' in change, false, label);
+    assert.deepStrictEqual(change, { kind: 'policy-changed', before, after }, label);
+    assert.equal(
+      JSON.stringify(change),
+      JSON.stringify({ kind: 'policy-changed', before, after }),
+      label,
+    );
+  }
+
+  // A rename never becomes a matched pair, so it cannot carry an in-place marker either.
+  const before = policy('p', { using: 'id > 0' });
+  const renamed = diff(
+    model(table('t', { policies: [before] })),
+    model(table('t', { policies: [policy('q', { using: 'id > 1' })] })),
+  );
+  assert.equal(renamed.length, 1);
+  const outer = renamed[0]!;
+  if (outer.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.deepStrictEqual(outer.changes, [
+    { kind: 'policy-removed', policy: before },
+    { kind: 'policy-added', policy: policy('q', { using: 'id > 1' }) },
   ]);
 });
 

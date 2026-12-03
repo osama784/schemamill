@@ -351,8 +351,13 @@ export type TableChange =
   | { kind: 'policy-added'; policy: Policy }
   /** A policy only the baseline has; a rename reads as a removal and an addition. */
   | { kind: 'policy-removed'; policy: Policy }
-  /** A matched policy pair whose command, permissive flag, roles, or expressions differ. */
-  | { kind: 'policy-changed'; before: Policy; after: Policy }
+  /**
+   * A matched policy pair whose command, permissive flag, roles, or expressions differ. `inPlace`
+   * marks structural eligibility for `ALTER POLICY`: identity, command and permissive are kept, no
+   * clause present in `before` is absent in `after`, and every clause in `after` is legal for its
+   * command. Without it the pair keeps the drop+create decomposition.
+   */
+  | { kind: 'policy-changed'; before: Policy; after: Policy; inPlace?: true }
   /**
    * A table's row-level-security bits differ; a side that states none has both bits false.
    * Both sides are carried when both are stated, so a single-bit flip keeps its other bit.
@@ -2217,6 +2222,34 @@ function samePolicy(left: Policy, right: Policy): boolean {
   );
 }
 
+/** Whether every modeled clause in `policy` is legal for its command under `ALTER POLICY`. */
+function hasLegalPolicyClauses(policy: Policy): boolean {
+  if (policy.command === 'insert' && policy.using !== undefined) return false;
+  if (
+    (policy.command === 'select' || policy.command === 'delete') &&
+    policy.withCheck !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a matched policy pair can be authored in place rather than dropped and recreated.
+ * Structural eligibility only: identity, command and permissive are preserved, no clause stated in
+ * `before` is missing in `after`, and every clause emitted from `after` is legal for its command.
+ */
+export function canAlterPolicyInPlace(before: Policy, after: Policy): boolean {
+  return (
+    before.name === after.name &&
+    before.command === after.command &&
+    before.permissive === after.permissive &&
+    !(before.using !== undefined && after.using === undefined) &&
+    !(before.withCheck !== undefined && after.withCheck === undefined) &&
+    hasLegalPolicyClauses(after)
+  );
+}
+
 /**
  * Policy changes for two tables, in name order across both sides. Identity is the name within
  * the table: a rename reads as a removal beside an addition, and a matched pair whose opaque
@@ -2235,10 +2268,12 @@ function diffPolicies(baseline: readonly Policy[], target: readonly Policy[]): T
     } else if (earlier !== undefined && later === undefined) {
       changes.push({ kind: 'policy-removed', policy: copyPolicy(earlier) });
     } else if (earlier !== undefined && later !== undefined && !samePolicy(earlier, later)) {
+      const inPlace = canAlterPolicyInPlace(earlier, later);
       changes.push({
         kind: 'policy-changed',
         before: copyPolicy(earlier),
         after: copyPolicy(later),
+        ...(inPlace ? { inPlace: true as const } : {}),
       });
     }
   }
