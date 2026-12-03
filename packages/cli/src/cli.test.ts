@@ -2620,6 +2620,32 @@ test('export --out refuses a dangling symlink target, exit 1', async (t) => {
   assert.deepEqual((await readdir(outDir)).sort(), ['link.sql']);
 });
 
+test('export --out refuses a symlink to a directory as an existing target, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const directory = join(outDir, 'real');
+  await mkdir(directory);
+  const target = join(outDir, 'link.sql');
+  try {
+    await symlink(directory, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  // A following `stat` would see a directory here; `lstat` sees the link itself.
+  assert.equal(result.stderr, `schemamill: export target already exists: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.deepEqual((await readdir(outDir)).sort(), ['link.sql', 'real']);
+});
+
 test('export --out refuses a directory target, exit 1', async (t) => {
   const root = await exportWorkspace(t);
   const outDir = join(root, 'out');
@@ -2760,6 +2786,20 @@ test('export --out with an invalid format creates no file, exit 1', async (t) =>
   assert.equal(result.stderr, 'error: --format must be "ddl", "json", or "markdown"\n');
   assert.equal(result.code, 1);
   await assert.rejects(lstat(target));
+});
+
+test('export --out with an invalid --target-version creates no file, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const before = (await readdir(root)).sort();
+  const target = join(root, 'artifact.sql');
+
+  const result = await runCli('export', '--target-version', '12', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'error: --target-version must be a PostgreSQL major from 13 to 18\n');
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(target));
+  assert.deepEqual((await readdir(root)).sort(), before);
 });
 
 test('export --out --format json writes the canonical bytes to a file, exit 0', async (t) => {
