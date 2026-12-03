@@ -206,11 +206,12 @@ function joinIndexElements(elements: readonly IndexElement[], separator = ','): 
  *
  * The export scene is the apply-to-a-fresh-database probe: `export-round-trip` has an empty
  * baseline and no `setupSql` or `targetExtraSql`, so its baseline build is empty and both the
- * target build and the migration are exactly `renderSql(plan(empty, target))` — the DDL
- * `schemamill export --format ddl` prints. Both non-public schemas, including a quoted
- * mixed-case name, hold at least two tables, and one schema also hosts a sequence, a view, and
- * the scene's comments, so the database that starts with only `public` can only reach the
- * target through the export's own `CREATE SCHEMA` steps.
+ * target build and the migration are exactly `renderSql(plan(empty, target))`. The CLI Export
+ * artifact prefixes that SQL with a generated DDL banner; this scene replays the rendered SQL
+ * without the banner, whose importability is pinned in the CLI tests. Both non-public schemas,
+ * including a quoted mixed-case name, hold at least two tables, and one schema also hosts a
+ * sequence, a view, and the scene's comments, so the database that starts with only `public` can
+ * only reach the target through the export's own `CREATE SCHEMA` steps.
  *
  * Every primary-key column is marked `NOT NULL`, as a real `pg_dump` reports it: PostgreSQL
  * sets `attnotnull` when it creates a primary key, and dropping the key leaves the attribute
@@ -4354,7 +4355,6 @@ const nonPublicIndexDropScene = (): LiveScene => {
 
   return {
     name: 'non-public-index-drop',
-    setupSql: 'CREATE SCHEMA app;',
     baseline,
     target,
     baselineChecks: [
@@ -4471,7 +4471,6 @@ const introspectionTracerScene = (): LiveScene => {
 
   return {
     name: 'introspection-tracer',
-    setupSql: 'CREATE SCHEMA app;\nCREATE SCHEMA "Weird Schema";',
     baseline: model(
       accounts,
       report,
@@ -8294,10 +8293,11 @@ const extensionRoundTripScene = (): LiveScene => {
 };
 
 /**
- * The export round trip: the migrated database is built by applying exactly the SQL `export`
- * prints. `baseline` is the empty model, and there is no `setupSql` or `targetExtraSql`, so the
- * applied database starts with only `public`: its baseline build is empty, its target build is
- * `renderSql(plan(empty, target))` — the exported DDL — and the migration is the same plan.
+ * The export round trip: the migrated database is built by applying the rendered SQL behind the
+ * CLI Export artifact. `baseline` is the empty model, and there is no `setupSql` or
+ * `targetExtraSql`, so the applied database starts with only `public`: its baseline build is empty,
+ * its target build is `renderSql(plan(empty, target))` — the exported DDL without the CLI's
+ * generated DDL banner — and the migration is the same plan.
  * Both non-public schemas, `app` and the quoted mixed-case `"Weird Schema"`, hold two tables;
  * `app` also hosts an exported sequence and view, and the tables carry a table comment and a
  * column comment, so the export must carry `CREATE SCHEMA`, `CREATE TABLE`, `CREATE SEQUENCE`,
