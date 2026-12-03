@@ -95,7 +95,7 @@ function joinIndexElements(elements: readonly IndexElement[], separator = ','): 
  * transactional steps (`index-concurrently`), a target whose unnamed single-column,
  * multi-column, and concurrent indexes are server-named on apply and canonicalized back to
  * unnamed on import (`unnamed-index-round-trip`), and a non-public-schema index drop whose
- * schema qualification is real only because the scene's setup SQL creates the `app` schema
+ * schema qualification is real because the model build creates the `app` schema
  * (`non-public-index-drop`).
  *
  * The constraint-attribute scenes cover the PostgreSQL 18 shapes: enforcement and deferrability
@@ -109,8 +109,9 @@ function joinIndexElements(elements: readonly IndexElement[], separator = ','): 
  * `introspection-flags-constraints-18`.
  *
  * The introspection scenes are the tracer bullet for the `CatalogReader` seam:
- * `introspection-tracer` builds two raw schemas beside `public` and a model exercising the
- * covered catalog surface — quoted and mixed-case identifiers, a composite primary key
+ * `introspection-tracer` builds two non-public schemas beside `public` as modeled table schemas
+ * created by the build, and a model exercising the covered catalog surface — quoted and
+ * mixed-case identifiers, a composite primary key
  * declared out of name order, an unnamed conventional `<table>_pkey` beside an explicitly
  * named one, a spread of type spellings, and a column the baseline declares and the target
  * drops so the migrated database physically holds the `attisdropped` row the read must filter —
