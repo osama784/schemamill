@@ -270,6 +270,72 @@ test('the row-level-security scene plans same-phase policies and omits catalog i
 });
 
 /**
+ * The alter-policy-in-place scene's primary discriminator is a render fact, so its non-live half
+ * runs on every `pnpm test` run without a live URL: the scene exists with no floor, the rewrite is
+ * one in-place step, its SQL is an ALTER POLICY with every modeled clause and no drop or create
+ * for the named policy, the catalog checks name the OID/role/expression facts, and the two dumps
+ * carry both per-source and cross-import checks. The catalog values themselves need a live URL.
+ */
+test('the alter-policy-in-place scene pins the in-place SQL discriminator', () => {
+  const scene = scenes.find((candidate) => candidate.name === 'alter-policy-in-place');
+  assert.ok(scene !== undefined, 'the alter-policy-in-place scene is part of the live corpus');
+  assert.equal(scene.minServerMajor, undefined, 'the modeled subset has no server floor');
+
+  const planned = plan(scene.baseline, scene.target);
+  assert.deepEqual(
+    planned.steps.map((step) => step.kind),
+    ['alter-policy'],
+    'a roles-and-USING rewrite is one in-place step with no policy window',
+  );
+
+  const sql = renderSql(planned, {
+    targetVersion: 13,
+    baseline: scene.baseline,
+    targetModel: scene.target,
+  });
+  assert.match(
+    sql,
+    /ALTER POLICY reader_policy ON public\.accounts TO PUBLIC USING \(id > 1\) WITH CHECK \(id < 100\);/,
+    'the migration rewrites every modeled clause in place',
+  );
+  assert.doesNotMatch(sql, /DROP\s+POLICY\s+reader_policy\b/, 'no drop of the named policy');
+  assert.doesNotMatch(sql, /CREATE\s+POLICY\s+reader_policy\b/, 'no create of the named policy');
+
+  const before = scene.baseline.tables[0]?.policies[0];
+  const after = scene.target.tables[0]?.policies[0];
+  assert.notDeepEqual(before?.roles, after?.roles, 'the role list changes');
+  assert.notEqual(before?.using, after?.using, 'the USING expression changes');
+  assert.equal(before?.withCheck, after?.withCheck, 'WITH CHECK is carried unchanged');
+  assert.equal(
+    scene.baseline.tables[0]?.rowLevelSecurity?.enabled,
+    true,
+    'RLS is enabled in the baseline',
+  );
+  assert.equal(
+    scene.target.tables[0]?.rowLevelSecurity?.enabled,
+    true,
+    'RLS stays enabled in the target: no default-deny window',
+  );
+
+  const checkSql = [
+    ...(scene.baselineChecks ?? []),
+    ...(scene.targetChecks ?? []),
+    ...(scene.checks ?? []),
+  ]
+    .map((check) => check.sql)
+    .join('\n');
+  assert.match(checkSql, /pg_policy/, 'the scene reads the pg_policy row');
+  assert.match(checkSql, /oid/, 'the scene captures the policy OID');
+  assert.match(checkSql, /polroles/, 'the scene pins the policy roles');
+  assert.match(checkSql, /pg_get_expr\(polqual, polrelid\)/, 'the scene pins USING');
+  assert.match(checkSql, /pg_get_expr\(polwithcheck, polrelid\)/, 'the scene pins WITH CHECK');
+  assert.match(checkSql, /relrowsecurity/, 'the scene pins the RLS flag');
+  assert.ok((scene.planChecks ?? []).length > 0, 'the scene pins the plan discriminator');
+  assert.ok((scene.importChecks ?? []).length > 0, 'the scene pins each dump import');
+  assert.ok((scene.crossImportChecks ?? []).length > 0, 'the scene compares both imports');
+});
+
+/**
  * The persistence-attributes scene's non-live half is checkable on every `pnpm test` run: the
  * scene exists, it pins the three catalog families the live harness reads, and it makes no
  * catalog-introspection claim because catalog parity for these attributes is deferred. The
@@ -531,20 +597,21 @@ async function runScene(
 
     const files = await writeSceneFiles(workDir, slug, scene, serverMajor);
     assertPlanChecks(scene, serverMajor, detectedMajor);
+    const captured = new Map<string, string>();
 
     if (files.setup !== undefined) {
       await applyFile(appliedUrl, files.setup);
       await applyFile(targetUrl, files.setup);
     }
     await applyFile(appliedUrl, files.baselineBuild);
-    await assertChecks(appliedUrl, scene.baselineChecks ?? []);
+    await assertChecks(appliedUrl, scene.baselineChecks ?? [], captured);
     await applyFile(targetUrl, files.targetBuild);
-    await assertChecks(targetUrl, scene.targetChecks ?? []);
+    await assertChecks(targetUrl, scene.targetChecks ?? [], captured);
     await applyFile(appliedUrl, files.migration);
     for (const probe of scene.probes ?? []) {
       await psql(appliedUrl, ['-c', probe]);
     }
-    await assertChecks(appliedUrl, scene.checks ?? []);
+    await assertChecks(appliedUrl, scene.checks ?? [], captured);
 
     const appliedDump = await dump(appliedUrl, scene.dumpArgs);
     const targetDump = await dump(targetUrl, scene.dumpArgs);
@@ -1055,10 +1122,27 @@ async function writeSceneFiles(
   };
 }
 
-/** Asserts every catalog fact in order, each with a one-line `psql -tA` comparison. */
-async function assertChecks(url: string, checks: readonly SceneCheck[]): Promise<void> {
+/**
+ * Asserts every catalog fact in order, each with a one-line `psql -tA` comparison. `captured` is
+ * shared by the baseline checks and the post-migration checks of one scene, so a scalar the
+ * baseline captured before the migration can be compared with the same catalog cell afterwards.
+ */
+async function assertChecks(
+  url: string,
+  checks: readonly SceneCheck[],
+  captured: Map<string, string>,
+): Promise<void> {
   for (const check of checks) {
-    assert.equal(await query(url, check.sql), check.expected, check.description);
+    const actual = await query(url, check.sql);
+    if (check.expected === undefined && check.captureAs === undefined) {
+      assert.fail(`${check.description}: a check must assert an expected value or capture one`);
+    }
+    if (check.expected !== undefined) {
+      const expected =
+        typeof check.expected === 'function' ? check.expected(captured) : check.expected;
+      assert.equal(actual, expected, check.description);
+    }
+    if (check.captureAs !== undefined) captured.set(check.captureAs, actual);
   }
 }
 

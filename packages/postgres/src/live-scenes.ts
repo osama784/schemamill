@@ -357,11 +357,20 @@ const identityColumn = (
   fields: Partial<IdentityInput> = {},
 ): Identity => effectiveIdentity(dataType, { generated: 'always', ...fields });
 
-/** One catalog fact: `sql` is read with `psql -tA` and compared exactly to `expected`. */
+/**
+ * One catalog fact: `sql` is read with `psql -tA` and compared exactly to `expected`.
+ *
+ * A check may instead capture its scalar result with `captureAs` and no `expected`, so a later
+ * check on the same scene can compare against the earlier value through an `expected` callback.
+ * The captured value lives in the harness, not in the database, so nothing is written to either
+ * database and the dumps and imports stay untouched. This is how a before/after catalog identity
+ * (a `pg_policy.oid`, say) is proved across the two phases of one live scene.
+ */
 export interface SceneCheck {
   readonly description: string;
   readonly sql: string;
-  readonly expected: string;
+  readonly expected?: string | ((captured: ReadonlyMap<string, string>) => string);
+  readonly captureAs?: string;
 }
 
 /**
@@ -9245,6 +9254,218 @@ const rowLevelSecurityScene = (): LiveScene => {
 };
 
 /**
+ * In-place `ALTER POLICY` round trip. The baseline's named-role policy gains PUBLIC roles and a new
+ * USING expression while its name, command, permissive flag, WITH CHECK and RLS bits stay put, so
+ * the diff is one in-place step with no default-deny window. Its primary discriminator is the
+ * rendered SQL: `ALTER POLICY` for the named policy and no `DROP POLICY`/`CREATE POLICY` for it.
+ * The catalog then proves the same `pg_policy` row before and after in the one applied database —
+ * the captured OID is unchanged while `polroles` and both `pg_get_expr` values match the target
+ * build's — so a no-op cannot pass. Catalog policy introspection is still deferred: no
+ * `introspection` is declared. The modeled subset has no version floor (PG13+).
+ */
+const alterPolicyInPlaceScene = (): LiveScene => {
+  const tableName = 'accounts';
+  const policyName = 'reader_policy';
+  const roleName = 'alter_policy_reader';
+  const relation = `public.${tableName}`;
+  const policyWhere = `polrelid = '${relation}'::regclass and polname = '${policyName}'`;
+  const oidSql = `select oid::text from pg_catalog.pg_policy where ${policyWhere}`;
+  const nameSql = `select polname from pg_catalog.pg_policy where ${policyWhere}`;
+  const rolesSql = `select polroles::text from pg_catalog.pg_policy where ${policyWhere}`;
+  const publicRolesSql =
+    `select case when polroles = '{0}'::oid[] then 't' else 'f' end` +
+    ` from pg_catalog.pg_policy where ${policyWhere}`;
+  const namedRolesSql =
+    `select case when polroles <> '{0}'::oid[] then 't' else 'f' end` +
+    ` from pg_catalog.pg_policy where ${policyWhere}`;
+  const qualSql = `select pg_catalog.pg_get_expr(polqual, polrelid) from pg_catalog.pg_policy where ${policyWhere}`;
+  const withCheckSql =
+    `select pg_catalog.pg_get_expr(polwithcheck, polrelid)` +
+    ` from pg_catalog.pg_policy where ${policyWhere}`;
+
+  const policy: Policy = {
+    name: policyName,
+    command: 'all',
+    permissive: true,
+    roles: [roleName],
+    using: 'id > 0',
+    withCheck: 'id < 100',
+  };
+  const baseline = model(
+    table(tableName, {
+      columns: [column('id', { type: 'integer' })],
+      policies: [policy],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  const target = model(
+    table(tableName, {
+      columns: [column('id', { type: 'integer' })],
+      policies: [{ ...policy, roles: [], using: 'id > 1' }],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+
+  return {
+    name: 'alter-policy-in-place',
+    baseline,
+    target,
+    setupSql:
+      'DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = ' +
+      `'${roleName}') THEN EXECUTE 'CREATE ROLE ${roleName}'; END IF; END $do$;`,
+    baselineChecks: [
+      {
+        description: 'capture the policy OID before the migration',
+        sql: oidSql,
+        captureAs: 'beforeOid',
+      },
+      {
+        description: 'the baseline names the policy with a named role',
+        sql: namedRolesSql,
+        expected: 't',
+      },
+      {
+        description: 'the baseline enables RLS without forcing it',
+        sql: rowSecurityFlagsOf(tableName),
+        expected: 't|f',
+      },
+    ],
+    targetChecks: [
+      {
+        description: 'capture the target roles, USING, and WITH CHECK from the target database',
+        sql: rolesSql,
+        captureAs: 'targetRoles',
+      },
+      {
+        description: 'capture the target USING expression',
+        sql: qualSql,
+        captureAs: 'targetQual',
+      },
+      {
+        description: 'capture the target WITH CHECK expression',
+        sql: withCheckSql,
+        captureAs: 'targetWithCheck',
+      },
+      {
+        description: 'the target keeps RLS enabled without forcing it',
+        sql: rowSecurityFlagsOf(tableName),
+        expected: 't|f',
+      },
+    ],
+    planChecks: [
+      {
+        description: 'one transactional step rewrites the policy in place',
+        failure: (steps, planned) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'alter-policy') return `unexpected steps: ${kinds}`;
+          if (planned.policyRefusal !== undefined) return 'the in-place rewrite was refused';
+          return planned.groups.length === 1 && planned.groups[0]?.transactional === true
+            ? undefined
+            : 'the in-place step must be transactional';
+        },
+      },
+      {
+        description: 'the SQL alters the named policy without dropping or creating it',
+        failure: (steps, planned, serverMajor, options) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'alter-policy') return `unexpected steps: ${kinds}`;
+          const sql = renderSql(planned, options ?? { targetVersion: serverMajor });
+          if (!sql.includes(`ALTER POLICY ${policyName} ON ${relation}`)) {
+            return `no in-place ALTER POLICY: ${sql}`;
+          }
+          if (new RegExp(`DROP\\s+POLICY\\s+${policyName}\\b`, 'i').test(sql)) {
+            return `DROP POLICY rendered: ${sql}`;
+          }
+          if (new RegExp(`CREATE\\s+POLICY\\s+${policyName}\\b`, 'i').test(sql)) {
+            return `CREATE POLICY rendered: ${sql}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the policy keeps the exact OID it had before the migration',
+        sql: oidSql,
+        expected: (captured) => captured.get('beforeOid') ?? '<beforeOid was not captured>',
+      },
+      {
+        description: 'the migrated policy keeps its name',
+        sql: nameSql,
+        expected: policyName,
+      },
+      {
+        description: 'the migrated policy carries the target roles',
+        sql: publicRolesSql,
+        expected: 't',
+      },
+      {
+        description: 'the migrated policy carries the target USING expression',
+        sql: qualSql,
+        expected: (captured) => captured.get('targetQual') ?? '<targetQual was not captured>',
+      },
+      {
+        description: 'the migrated policy carries the target WITH CHECK expression',
+        sql: withCheckSql,
+        expected: (captured) =>
+          captured.get('targetWithCheck') ?? '<targetWithCheck was not captured>',
+      },
+      {
+        description: 'the migration leaves RLS enabled without forcing it',
+        sql: rowSecurityFlagsOf(tableName),
+        expected: 't|f',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the rewritten policy and the unchanged RLS bits',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === tableName);
+          if (entry === undefined) return `${source}: ${tableName} is not imported`;
+          const policies = entry.policies;
+          if (policies.length !== 1) return `${source}: policies: ${JSON.stringify(policies)}`;
+          const found = policies[0];
+          if (
+            found?.name !== policyName ||
+            found.command !== 'all' ||
+            found.permissive !== true ||
+            found.roles.length !== 0 ||
+            found.using !== 'id > 1' ||
+            found.withCheck !== 'id < 100'
+          ) {
+            return `${source}: policy: ${JSON.stringify(found)}`;
+          }
+          const bits = entry.rowLevelSecurity;
+          if (bits?.enabled !== true || bits.forced !== false) {
+            return `${source}: rowLevelSecurity: ${JSON.stringify(bits)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the rewritten policy',
+        failure: (applied, target) => {
+          const pick = (result: ReadResult<Model, Diagnostic>) => {
+            const entry = result.model.tables.find((candidate) => candidate.name === tableName);
+            return {
+              policies: entry?.policies,
+              rowLevelSecurity: entry?.rowLevelSecurity,
+            };
+          };
+          const left = pick(applied);
+          const right = pick(target);
+          return isDeepStrictEqual(left, right)
+            ? undefined
+            : `applied: ${JSON.stringify(left)} — target: ${JSON.stringify(right)}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
  * Generated-column and table-storage-parameter round trip. The baseline has three reloptions; the
  * target changes two, drops the third, and adds a STORED generated column whose expression is
  * opaque text. STORED keeps the scene portable across PostgreSQL 13 and 18 — PG18's VIRTUAL form
@@ -9417,5 +9638,6 @@ export const scenes: readonly LiveScene[] = [
   viewColumnRewriteScene(),
   objectPrivilegesScene(),
   rowLevelSecurityScene(),
+  alterPolicyInPlaceScene(),
   persistenceAttributesScene(),
 ];
