@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { accessSync, constants, readFileSync } from 'node:fs';
-import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  access,
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -784,6 +795,7 @@ const EXPORT_HELP = [
   'Options:',
   '  --format <format>         output format: ddl, json, markdown (default: "ddl")',
   '  --target-version <major>  PostgreSQL major (13-18) (default: "13")',
+  '  --out <path>              write the artifact to a file instead of stdout',
   '  -h, --help                display help for command',
   '',
 ].join('\n');
@@ -965,6 +977,16 @@ function runCliWithInput(
 function canRead(path: string): boolean {
   try {
     accessSync(path, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the current process can write `path`; a mode-500 directory stays writable for root. */
+function canWrite(path: string): boolean {
+  try {
+    accessSync(path, constants.W_OK);
     return true;
   } catch {
     return false;
@@ -2460,6 +2482,250 @@ test('export prints exactly the export.ddl.sql golden, exit 0', async (t) => {
   assert.equal(result.code, 0);
 });
 
+// The `--out` pins share one recipe: a fresh workspace, a dedicated output directory, and a
+// `readdir` set-diff so a leaked sibling temp file is visible as well as the target itself.
+test('export --out writes the golden bytes to a file with empty streams, exit 0', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'export.ddl.sql');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(target, 'utf8'), testText('goldens/export.ddl.sql'));
+  assert.deepEqual((await readdir(outDir)).sort(), ['export.ddl.sql']);
+});
+
+test('export --out refuses an existing file without changing its bytes, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.sql');
+  await writeFile(target, 'keep me\n', 'utf8');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: export target already exists: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+  assert.deepEqual((await readdir(outDir)).sort(), ['artifact.sql']);
+});
+
+test('export --out refuses a dangling symlink target, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'link.sql');
+  try {
+    await symlink('missing.sql', target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('dangling symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: export target already exists: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.equal((await lstat(target)).isSymbolicLink(), true);
+  assert.deepEqual((await readdir(outDir)).sort(), ['link.sql']);
+});
+
+test('export --out refuses a directory target, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.sql');
+  await mkdir(target);
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: export target is a directory: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.deepEqual((await readdir(outDir)).sort(), ['artifact.sql']);
+});
+
+test('export --out refuses a missing parent directory, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const parent = join(root, 'absent');
+  const target = join(parent, 'artifact.sql');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    `schemamill: export target directory does not exist: ${dirname(target)}\n`,
+  );
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(parent));
+});
+
+test('export --out maps ENOTDIR to the missing-directory diagnostic, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const parentFile = join(root, 'not-a-dir');
+  await writeFile(parentFile, 'x', 'utf8');
+  const target = join(parentFile, 'artifact.sql');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    `schemamill: export target directory does not exist: ${parentFile}\n`,
+  );
+  assert.equal(result.code, 1);
+});
+
+test('export --out reports a stable error code for an unusable parent, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const loop = join(root, 'loop');
+  try {
+    await symlink('loop', loop);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('self-referential symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+  const target = join(loop, 'artifact.sql');
+  const before = (await readdir(root)).sort();
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: cannot write export target ${target}: ELOOP\n`);
+  assert.equal(result.code, 1);
+  assert.deepEqual((await readdir(root)).sort(), before);
+});
+
+test('export --out reports EACCES for an unwritable parent, exit 1', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('chmod-based permission checks are unreliable on Windows');
+    return;
+  }
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir, 0o500);
+  if (canWrite(outDir)) {
+    await chmod(outDir, 0o700);
+    t.skip('a mode-500 directory is still writable (running as root)');
+    return;
+  }
+  const target = join(outDir, 'artifact.sql');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+  await chmod(outDir, 0o700);
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: cannot write export target ${target}: EACCES\n`);
+  assert.equal(result.code, 1);
+  assert.deepEqual(await readdir(outDir), []);
+});
+
+test('export --out on a refused plan creates no file and no temp, exit 1', async (t) => {
+  const root = await fixtureDir(t);
+  await writeWorkspaceModel(root, DANGLING_TABLE_MODEL);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.sql');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, DANGLING_TABLE_ERROR);
+  assert.equal(result.code, 1);
+  assert.deepEqual(await readdir(outDir), []);
+  await assert.rejects(lstat(target));
+});
+
+test('export --out on a render refusal creates no file and no temp, exit 1', async (t) => {
+  const root = await fixtureDir(t);
+  const created = await initWorkspace(root, REFUSAL_MODEL);
+  assert.equal(created.ok, true);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.sql');
+
+  const result = await runCli('export', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    'schemamill: refusing to render: index creates on public.t would share the name "t_a_idx": an unnamed index on (a) and an unnamed index on (a)\n',
+  );
+  assert.equal(result.code, 1);
+  assert.deepEqual(await readdir(outDir), []);
+  await assert.rejects(lstat(target));
+});
+
+test('export --out with an invalid format creates no file, exit 1', async (t) => {
+  const root = await fixtureDir(t);
+  const target = join(root, 'artifact.sql');
+
+  const result = await runCli('export', '--format', 'text', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'error: --format must be "ddl", "json", or "markdown"\n');
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(target));
+});
+
+test('export --out --format json writes the canonical bytes to a file, exit 0', async (t) => {
+  const root = await exportWorkspace(t);
+  const target = join(root, 'artifact.json');
+
+  const result = await runCli('export', '--format', 'json', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(target, 'utf8'), testText('goldens/export.json.txt'));
+});
+
+test('export --out --format markdown writes the golden bytes to a file, exit 0', async (t) => {
+  const root = await exportMarkdownWorkspace(t);
+  const target = join(root, 'artifact.md');
+
+  const result = await runCli('export', '--format', 'markdown', '--out', target, { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(target, 'utf8'), testText('goldens/export.markdown.txt'));
+});
+
+test('export --out - is a literal filename, not stdout, exit 0', async (t) => {
+  const root = await exportWorkspace(t);
+
+  const result = await runCli('export', '--out', '-', { cwd: root });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(join(root, '-'), 'utf8'), testText('goldens/export.ddl.sql'));
+});
+
+test('export without --out still prints the golden to stdout, exit 0', async (t) => {
+  const root = await exportWorkspace(t);
+
+  const result = await runCli('export', { cwd: root });
+
+  assert.equal(result.stdout, testText('goldens/export.ddl.sql'));
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+});
+
 test('export --format json prints the canonical bytes and parses back to the model', async (t) => {
   const root = await exportWorkspace(t);
 
@@ -2856,7 +3122,7 @@ test('plan, compare and export refuse an unmodeled view dependency, exit 1', asy
   }
 });
 
-test('export --help documents --format and --target-version, exit 0', async () => {
+test('export --help documents --format, --target-version, and --out, exit 0', async () => {
   const result = await runCli('export', '--help');
 
   assert.equal(result.stdout, EXPORT_HELP);
