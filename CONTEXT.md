@@ -245,7 +245,7 @@ Bringing a schema into the model by reading a live database's catalog, read-only
 _Avoid_: import, scan, sync
 
 **Export**:
-Projecting the canonical model into a reviewable artifact — migration-style DDL, Markdown, or canonical JSON — without changing the workspace. Read-only: schemamill never applies the SQL it prints.
+Projecting the Model into a reviewable artifact — Migration SQL, Markdown, or canonical JSON — sent to stdout or written to a file destination, without changing the workspace Model. Export's DDL artifact prefixes a deterministic banner to its Migration SQL and reads back as a DDL dump; read-only, schemamill never applies the SQL it prints. See DDL dump, Migration SQL, and Model.
 _Avoid_: dump, save, serialize
 
 **Report artifact**:

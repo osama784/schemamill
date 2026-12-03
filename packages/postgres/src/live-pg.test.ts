@@ -500,7 +500,91 @@ test('the partition and refused-form scenes pin their plan and import facts with
     },
   });
   assert.equal(child.unsupportedForms, undefined, 'the child is not refused as inheritance');
+  assertOnlyLoadBearingSetupSql();
 });
+
+/**
+ * `setupSql` is only for ambient state the model cannot declare: a modeled schema is created by
+ * the model's own build. This non-live pin guards the exact cleanup: the two schema-only creates
+ * go away, while every other scene's raw SQL and the load-bearing `column-attributes` pair stay
+ * byte-identical. It is called from a test that runs without PostgreSQL, where the live leg skips.
+ */
+function assertOnlyLoadBearingSetupSql(): void {
+  const expectedSetupSql: Record<string, string> = {
+    'alter-policy-in-place':
+      "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'alter_policy_reader') THEN EXECUTE 'CREATE ROLE alter_policy_reader'; END IF; END $do$;",
+    'column-attributes':
+      'CREATE SCHEMA app;\nCREATE COLLATION app."User_C" (provider = libc, locale = \'C\');',
+    'constraint-backed-index-comments':
+      "CREATE TABLE public.cbi (a integer PRIMARY KEY, b integer UNIQUE);\nCOMMENT ON INDEX public.cbi_pkey IS 'pk index comment';\nCOMMENT ON INDEX public.cbi_b_key IS 'unique index comment';\nCREATE TABLE public.cbu (a integer);\nCREATE UNIQUE INDEX cbu_a_idx ON public.cbu (a);\nCOMMENT ON INDEX public.cbu_a_idx IS 'using index comment';\nALTER TABLE public.cbu ADD CONSTRAINT cbu_a_key UNIQUE USING INDEX cbu_a_idx;\nCREATE TABLE public.cbx (a int4range, CONSTRAINT cbx_a_excl EXCLUDE USING gist (a WITH &&));\nCOMMENT ON INDEX public.cbx_a_excl IS 'exclusion index comment';",
+    'exclusion-constraint-round-trip':
+      'CREATE EXTENSION IF NOT EXISTS pg_trgm;\nCREATE EXTENSION IF NOT EXISTS btree_gist;',
+    'inherits-refusal':
+      'CREATE TABLE public.inh_parent (id integer);\nCREATE TABLE public.inh_child (payload text) INHERITS (public.inh_parent);',
+    'introspection-flags':
+      "CREATE UNLOGGED TABLE public.flag_unlogged (x integer);\nCREATE TABLE public.flag_generated (a integer DEFAULT 1, b integer GENERATED ALWAYS AS (a * 2) STORED);\nCREATE TABLE public.flag_indexed (a integer, b integer, c integer);\nCREATE INDEX flag_expr_idx ON public.flag_indexed USING btree ((a + b));\nCREATE INDEX flag_partial_idx ON public.flag_indexed USING btree (a) WHERE (a > 0);\nCREATE INDEX flag_include_idx ON public.flag_indexed USING btree (a) INCLUDE (b);\nCREATE INDEX flag_invalid_idx ON public.flag_indexed USING btree (c);\nUPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = 'public.flag_invalid_idx'::regclass;\nCREATE TABLE public.flag_partitioned (k integer, v text) PARTITION BY RANGE (k);\nCREATE TABLE public.flag_partitioned_1 PARTITION OF public.flag_partitioned FOR VALUES FROM (0) TO (10);",
+    'introspection-flags-constraints':
+      'CREATE TABLE public.flag_check (a integer);\nALTER TABLE public.flag_check ADD CHECK (a > 0) NO INHERIT;\nCREATE TABLE public.flag_excl (id integer, during tsrange, EXCLUDE USING gist (during WITH &&));\nCREATE TABLE public.flag_parent (id integer PRIMARY KEY);\nCREATE TABLE public.flag_fk (parent_id integer REFERENCES public.flag_parent (id) MATCH FULL);\nCREATE TABLE public.flag_unique (a integer, b integer, UNIQUE (a) INCLUDE (b));',
+    'introspection-flags-constraints-15':
+      'CREATE TABLE public.flag_parent (id integer PRIMARY KEY);\nCREATE TABLE public.flag_fkcols (parent_id integer REFERENCES public.flag_parent (id) ON DELETE SET NULL (parent_id));\nCREATE TABLE public.flag_nnd (a integer, UNIQUE NULLS NOT DISTINCT (a));',
+    'introspection-flags-constraints-18':
+      'CREATE EXTENSION IF NOT EXISTS btree_gist;\nCREATE TABLE public.flag_nn (c integer, d integer);\nALTER TABLE public.flag_nn ADD CONSTRAINT flag_nn_c_not_null NOT NULL c NOT VALID;\nALTER TABLE public.flag_nn ADD CONSTRAINT flag_nn_d_not_null NOT NULL d NO INHERIT;\nCREATE TABLE public.flag_pk (id integer, during tsrange);\nALTER TABLE public.flag_pk ADD CONSTRAINT flag_pk_pkey PRIMARY KEY (id, during WITHOUT OVERLAPS);\nCREATE TABLE public.flag_unique_period (id integer NOT NULL, during tsrange NOT NULL);\nALTER TABLE public.flag_unique_period ADD CONSTRAINT flag_unique_period_key UNIQUE (id, during WITHOUT OVERLAPS);\nCREATE TABLE public.flag_fk_period (parent_id integer, parent_during tsrange);\nALTER TABLE public.flag_fk_period ADD CONSTRAINT flag_fk_period_fkey FOREIGN KEY (parent_id, PERIOD parent_during) REFERENCES public.flag_pk (id, PERIOD during);',
+    'introspection-flags-nulls-not-distinct':
+      'CREATE TABLE public.flag_nulls (a integer);\nCREATE UNIQUE INDEX flag_nulls_idx ON public.flag_nulls USING btree (a) NULLS NOT DISTINCT;',
+    'like-refusal':
+      'CREATE TABLE public.like_source (id integer, label text);\nCREATE TABLE public.like_copy (LIKE public.like_source);',
+    'object-privileges':
+      'DO $$ BEGIN\n  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = \'Priv App User\') THEN\n    CREATE ROLE "Priv App User";\n  END IF;\nEND $$;',
+    'partition-child-guards':
+      "CREATE TABLE public.part (k integer, payload text) PARTITION BY RANGE (k);\nCREATE TABLE public.part_1 PARTITION OF public.part FOR VALUES FROM (0) TO (10);\nALTER TABLE public.part ADD CONSTRAINT part_payload_check CHECK (payload <> '');\nALTER TABLE public.part_1 ADD CONSTRAINT part_1_payload_check CHECK (payload <> '');\nCREATE INDEX part_1_payload_idx ON public.part_1 (payload);\nALTER TABLE public.part_1 ADD CONSTRAINT part_1_pkey PRIMARY KEY (k);",
+  };
+  const modeledSchemaScenes = ['non-public-index-drop', 'introspection-tracer'];
+
+  const actualSetupSql: Record<string, string> = {};
+  for (const scene of scenes) {
+    if (scene.setupSql === undefined) continue;
+    if (modeledSchemaScenes.includes(scene.name) && scene.setupSql === '') continue;
+    actualSetupSql[scene.name] = scene.setupSql;
+  }
+  const unexpected = Object.keys(actualSetupSql)
+    .filter((name) => !(name in expectedSetupSql))
+    .sort();
+  const missing = Object.keys(expectedSetupSql)
+    .filter((name) => !(name in actualSetupSql))
+    .sort();
+  const changed = Object.keys(expectedSetupSql)
+    .filter((name) => name in actualSetupSql && actualSetupSql[name] !== expectedSetupSql[name])
+    .sort();
+  assert.deepEqual(
+    { unexpected, missing, changed },
+    { unexpected: [], missing: [], changed: [] },
+    'no other scene setup SQL may appear, disappear or change',
+  );
+
+  for (const name of modeledSchemaScenes) {
+    const scene = scenes.find((candidate) => candidate.name === name);
+    assert.ok(scene !== undefined, `${name} is part of the live corpus`);
+    assert.equal(scene.setupSql ?? '', '', `${name} must not create a modeled schema in setup SQL`);
+  }
+
+  const columnAttributes = scenes.find((candidate) => candidate.name === 'column-attributes');
+  assert.ok(
+    columnAttributes?.setupSql?.includes('CREATE SCHEMA app;'),
+    'column-attributes still creates the app schema in setup SQL',
+  );
+  assert.ok(
+    columnAttributes?.setupSql?.includes(
+      'CREATE COLLATION app."User_C" (provider = libc, locale = \'C\');',
+    ),
+    'column-attributes still creates the app collation in setup SQL',
+  );
+
+  for (const name of ['extension-round-trip', 'export-round-trip']) {
+    const scene = scenes.find((candidate) => candidate.name === name);
+    assert.ok(scene !== undefined, `${name} is part of the live corpus`);
+    assert.equal(scene.setupSql, undefined, `${name} still declares no setup SQL`);
+  }
+}
 
 /** The base URI, checked to be a `postgresql:` URI that names a database. */
 function validateBaseUrl(raw: string): string {
