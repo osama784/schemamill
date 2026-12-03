@@ -9430,13 +9430,15 @@ const alterPolicyInPlaceScene = (): LiveScene => {
           const policies = entry.policies;
           if (policies.length !== 1) return `${source}: policies: ${JSON.stringify(policies)}`;
           const found = policies[0];
+          // pg_get_expr deparses the clause with its own parens and pg_dump writes
+          // `USING ((id > 1))`; the importer strips exactly one paren pair.
           if (
             found?.name !== policyName ||
             found.command !== 'all' ||
             found.permissive !== true ||
             found.roles.length !== 0 ||
-            found.using !== 'id > 1' ||
-            found.withCheck !== 'id < 100'
+            found.using !== '(id > 1)' ||
+            found.withCheck !== '(id < 100)'
           ) {
             return `${source}: policy: ${JSON.stringify(found)}`;
           }
