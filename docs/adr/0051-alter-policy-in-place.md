@@ -46,7 +46,11 @@ drop+create path, and to state precisely what in-place authorship does and does 
    field-for-field identical in REL_13 and REL_18, `CURRENT_ROLE` is the sole post-13 spelling and
    is refused, and `RENAME TO` is a separate `RenameStmt` (`OBJECT_POLICY`) with its own named
    describe and skip diagnostic. There is therefore no Target-version guard and no floor on the new
-   live scene. No clause-drop syntax exists, so clause removal is never modeled in place.
+   live scene: unlike ADR 0025 (`In-place foreign-key enforcement flips`):26, whose
+   `ALTER CONSTRAINT` form exists only at target ≥ 18 and so needs a Target guard with its drop+add
+   fallback below the floor, every modeled `ALTER POLICY` form exists on the PostgreSQL 13 floor
+   and the only post-13 spelling (`CURRENT_ROLE`) is refused by name. No clause-drop syntax exists,
+   so clause removal is never modeled in place.
 
 3. **D3 — Transactional classification.** Per [ADR 0007](./0007-transaction-boundaries-follow-step-semantics.md),
    `alter-policy` is `true` in the exhaustive `TRANSACTIONAL` record. Only the two concurrent-index

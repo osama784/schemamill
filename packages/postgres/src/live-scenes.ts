@@ -9400,6 +9400,11 @@ const alterPolicyInPlaceScene = (): LiveScene => {
         expected: 't',
       },
       {
+        description: 'the migrated policy carries the exact target role list',
+        sql: rolesSql,
+        expected: (captured) => captured.get('targetRoles') ?? '<targetRoles was not captured>',
+      },
+      {
         description: 'the migrated policy carries the target USING expression',
         sql: qualSql,
         expected: (captured) => captured.get('targetQual') ?? '<targetQual was not captured>',

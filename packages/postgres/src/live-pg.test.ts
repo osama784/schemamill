@@ -330,6 +330,30 @@ test('the alter-policy-in-place scene pins the in-place SQL discriminator', () =
   assert.match(checkSql, /pg_get_expr\(polqual, polrelid\)/, 'the scene pins USING');
   assert.match(checkSql, /pg_get_expr\(polwithcheck, polrelid\)/, 'the scene pins WITH CHECK');
   assert.match(checkSql, /relrowsecurity/, 'the scene pins the RLS flag');
+
+  // The target database's captured role list must be compared with the applied database's current
+  // roles; a capture nobody reads would not rule out a rewrite that changed the wrong roles.
+  const appliedRolesCheck = (scene.checks ?? []).find(
+    (check) => check.sql.includes('polroles') && typeof check.expected === 'function',
+  );
+  assert.ok(
+    appliedRolesCheck !== undefined,
+    'the applied checks compare current roles with a captured target value',
+  );
+  const rolesExpectation = appliedRolesCheck.expected as (
+    captured: ReadonlyMap<string, string>,
+  ) => string;
+  assert.equal(
+    rolesExpectation(new Map([['targetRoles', '{0}']])),
+    '{0}',
+    'the applied roles check reads the captured target roles',
+  );
+  assert.equal(
+    rolesExpectation(new Map()),
+    '<targetRoles was not captured>',
+    'a missing capture fails loudly instead of passing vacuously',
+  );
+
   assert.ok((scene.planChecks ?? []).length > 0, 'the scene pins the plan discriminator');
   assert.ok((scene.importChecks ?? []).length > 0, 'the scene pins each dump import');
   assert.ok((scene.crossImportChecks ?? []).length > 0, 'the scene compares both imports');

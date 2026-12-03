@@ -232,6 +232,7 @@ const TABLE_CHANGES: readonly TableChange[] = [
   { kind: 'policy-added', policy: POLICY },
   { kind: 'policy-removed', policy: POLICY },
   { kind: 'policy-changed', before: POLICY, after: POLICY },
+  { kind: 'policy-changed', before: POLICY, after: POLICY, inPlace: true },
   {
     kind: 'row-level-security-changed',
     before: { enabled: false, forced: false },
@@ -1210,6 +1211,25 @@ test('policies and row-level security map with exact recursive keys on a table p
   });
   assert.deepEqual(Object.keys(table.rowLevelSecurity as object), ROW_LEVEL_SECURITY_KEYS);
   assert.deepEqual(table.rowLevelSecurity, { enabled: true, forced: false });
+
+  // The in-place marker is a diff/plan seam fact: even when a fixture carries it, compare --json
+  // must write exactly kind/before/after and never the marker byte.
+  const inPlaceFixture = TABLE_CHANGES.find(
+    (change) => change.kind === 'policy-changed' && change.inPlace === true,
+  );
+  assert.ok(inPlaceFixture !== undefined, 'a policy-changed fixture carries the inPlace marker');
+  const mappedPolicyChanges = tableChangesOf(changes).filter(
+    (change) => kindOf(change) === 'policy-changed',
+  );
+  assert.ok(mappedPolicyChanges.length >= 2, 'both policy-changed fixtures are mapped');
+  for (const mapped of mappedPolicyChanges) {
+    assert.deepEqual(Object.keys(mapped), ['kind', 'before', 'after']);
+    assert.equal('inPlace' in mapped, false, 'the internal marker never reaches compare JSON');
+  }
+  assert.ok(
+    !stringifyJsonDocument(compare).includes('"inPlace"'),
+    'compare --json never writes the internal marker',
+  );
 });
 
 test('a plan refusal maps under result.policyRefusal with exact keys', () => {
