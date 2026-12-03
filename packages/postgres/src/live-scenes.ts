@@ -4415,7 +4415,7 @@ const nonPublicIndexDropScene = (): LiveScene => {
 
 /**
  * The live-introspection tracer: a database whose model exercises the covered catalog surface
- * — two raw schemas beside `public`, quoted and mixed-case identifiers, a composite primary
+ * — two non-public schemas of modeled tables created by the build, quoted and mixed-case identifiers, a composite primary
  * key declared out of name order, an unnamed conventional `<table>_pkey` that must strip and an
  * explicitly named primary key that must stay, nullable and `NOT NULL` columns, a spread of
  * type spellings, and a column the baseline declares and the target drops so the migrated
