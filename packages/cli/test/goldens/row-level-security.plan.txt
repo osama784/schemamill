@@ -1,16 +1,14 @@
-6 steps in one transaction:
+5 steps in one transaction:
  1. alter-row-level-security  public.accounts: row-level security enabled false
  2. drop-policy               public.accounts: policy drop_policy: all, permissive, roles [PUBLIC], using id > 0, with check (none)
- 3. drop-policy               public.accounts: policy keep_policy: select, permissive, roles [PUBLIC], using id > 1, with check (none)
+ 3. alter-policy              public.accounts: policy keep_policy: select, permissive, roles [PUBLIC], using id > 2, with check (none)
  4. create-policy             public.accounts: policy add_policy: insert, restrictive, roles [PUBLIC], using (none), with check id < 100
- 5. create-policy             public.accounts: policy keep_policy: select, permissive, roles [PUBLIC], using id > 2, with check (none)
- 6. alter-row-level-security  public.accounts: row-level security forced true
+ 5. alter-row-level-security  public.accounts: row-level security forced true
 
 BEGIN;
 ALTER TABLE public.accounts DISABLE ROW LEVEL SECURITY;
 DROP POLICY drop_policy ON public.accounts;
-DROP POLICY keep_policy ON public.accounts;
+ALTER POLICY keep_policy ON public.accounts TO PUBLIC USING (id > 2);
 CREATE POLICY add_policy ON public.accounts AS RESTRICTIVE FOR INSERT WITH CHECK (id < 100);
-CREATE POLICY keep_policy ON public.accounts FOR SELECT USING (id > 2);
 ALTER TABLE public.accounts FORCE ROW LEVEL SECURITY;
 COMMIT;

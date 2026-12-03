@@ -2130,10 +2130,17 @@ test('policy and row-level-security table changes print every field on both side
   );
 });
 
-test('policy and row-level-security steps print their full payloads', () => {
+test('policy and row-level-security steps print their full payloads, including in-place alters', () => {
+  const changed = { ...READ_POLICY, using: 'id > 1' };
   const steps: readonly Step[] = [
     { kind: 'create-policy', table: { schema: 'public', name: 'accounts' }, policy: WRITE_POLICY },
     { kind: 'drop-policy', table: { schema: 'public', name: 'accounts' }, policy: READ_POLICY },
+    {
+      kind: 'alter-policy',
+      table: { schema: 'public', name: 'accounts' },
+      before: READ_POLICY,
+      after: changed,
+    },
     {
       kind: 'alter-row-level-security',
       table: { schema: 'public', name: 'accounts' },
@@ -2144,6 +2151,7 @@ test('policy and row-level-security steps print their full payloads', () => {
   const details = [
     `public.accounts: ${POLICY_line(WRITE_POLICY)}`,
     `public.accounts: ${POLICY_line(READ_POLICY)}`,
+    `public.accounts: ${POLICY_line(changed)}`,
     'public.accounts: row-level security enabled false',
   ];
   const width = Math.max(...steps.map((step) => step.kind.length));

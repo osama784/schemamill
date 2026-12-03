@@ -51,7 +51,7 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * partitions its steps into transaction groups, telling a renderer what applies as one unit;
  * hazards are a separate analysis.
  *
- * A step is one of forty-eight kinds. A schema the target's objects use but the baseline's do
+ * A step is one of forty-nine kinds. A schema the target's objects use but the baseline's do
  * not becomes a create-schema step. A table addition becomes a create-table step carrying
  * the table's columns and primary key as they are, plus one add-foreign-key step per foreign
  * key, one add-unique-constraint step per unique constraint, one add-check-constraint step per
@@ -173,9 +173,10 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  *    apply. Extension removal carries the same class: `DROP EXTENSION` defaults to RESTRICT,
  *    so a kept object that depends on a removed extension fails at apply (phase 13);
  * 5a. the early policy phase — row-level-security bits and policies for tables in the baseline,
- *    in D6 order: negative bits, policy drops, policy creates, positive bits. It runs before
- *    every table phase so a policy can no longer block a `DROP COLUMN` or `DROP TABLE` its
- *    expression references. A changed policy's drop and create stay in this one phase;
+ *    in D6 order: negative bits, policy drops and in-place alters, policy creates, positive bits.
+ *    It runs before every table phase so a policy can no longer block a `DROP COLUMN` or `DROP
+ *    TABLE` its expression references. A decomposed policy's drop and create stay in this one
+ *    phase, and an in-place alter takes the old drop slot in name order;
  * 6. table operations — the eighteen table phases listed below, in their exact order;
  * 7. create-view, then replace-view, then view-owned index creates — every added view and the
  *    create half of every rewritten one, then the changed plain views, then one create step per
@@ -207,9 +208,10 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  *    ordinary steps: serial→identity is a phase-6 `DROP DEFAULT`, a phase-10 sequence drop, and
  *    a phase-11 add-identity; identity→serial is a phase-2 drop-identity, a phase-3
  *    create-sequence, and a phase-6 `SET DEFAULT`;
- * 11a. the late policy phase — policies for tables added by the plan and creates whose opaque
- *    expressions name an identity the plan adds, with their matching drops in the same phase,
- *    in D6 order. It runs after phase 11 so the referenced objects exist; a policy that also
+ * 11a. the late policy phase — policies for tables added by the plan and steps whose opaque
+ *    expressions name an identity the plan adds, with their matching drops or in-place alters in
+ *    the same phase, in D6 order. It runs after phase 11 so the referenced objects exist; a
+ *    policy that also
  *    names a removed or changed identity has no safe phase and is recorded as a `policyRefusal`
  *    for the renderer to refuse. Neither policy phase holds a non-transactional step, so a
  *    concurrent index elsewhere cannot split a drop from its create;
@@ -582,6 +584,12 @@ export type Step =
   /** The baseline carries a policy the target does not; a rename reads as drop plus create. */
   | { kind: 'drop-policy'; table: TableIdentity; policy: Policy }
   /**
+   * A matched policy pair eligible for in-place authoring: identity, command, permissive, and
+   * clause presence are preserved, so both halves travel on the step for clause emission. It
+   * takes the drop slot in the policy phase, never a create half.
+   */
+  | { kind: 'alter-policy'; table: TableIdentity; before: Policy; after: Policy }
+  /**
    * One differing row-level-security bit. `enabled` renders `ENABLE`/`DISABLE`, `forced`
    * renders `FORCE`/`NO FORCE`; each step carries the target value for that one bit.
    */
@@ -696,6 +704,7 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
   'drop-index-concurrently': false,
   'create-policy': true,
   'drop-policy': true,
+  'alter-policy': true,
   'alter-row-level-security': true,
   'create-sequence': true,
   'drop-sequence': true,
@@ -1177,10 +1186,11 @@ function expressionMentions(expression: string, identity: string): boolean {
 /**
  * Places every policy and row-level-security step in one of two global insertion points:
  * early, immediately before the table phases, or late, immediately before the comment phase.
- * Each policy's drop and create travel together into the same phase, so no concurrent index —
- * the plan's only non-transactional kind — can split them. Within a phase, negative security
- * bits (`NO FORCE` before `DISABLE`) precede the policy drops, then the creates, then positive
- * bits (`ENABLE` before `FORCE`). Removed tables contribute nothing.
+ * Each policy's drop and create — or its single in-place alter — travel together into the same
+ * phase, so no concurrent index — the plan's only non-transactional kind — can split them. Within
+ * a phase, negative security bits (`NO FORCE` before `DISABLE`) precede the policy drops and
+ * in-place alters in name order, then the creates, then positive bits (`ENABLE` before `FORCE`).
+ * Removed tables contribute nothing.
  *
  * A create whose expression names an identity the plan adds must be late, because that object
  * does not exist yet at the early point. If the same expression also names an identity the plan
@@ -1260,14 +1270,21 @@ function orderPolicyPhases(
         removedIdentity,
       };
     }
-    if (record.before !== undefined) {
+    if (record.inPlace === true && record.before !== undefined && record.after !== undefined) {
+      phase.drops.push({
+        kind: 'alter-policy',
+        table: copyIdentity(record.table),
+        before: copyPolicy(record.before),
+        after: copyPolicy(record.after),
+      });
+    } else if (record.before !== undefined) {
       phase.drops.push({
         kind: 'drop-policy',
         table: copyIdentity(record.table),
         policy: copyPolicy(record.before),
       });
     }
-    if (record.after !== undefined) {
+    if (record.inPlace !== true && record.after !== undefined) {
       phase.creates.push({
         kind: 'create-policy',
         table: copyIdentity(record.table),
@@ -1536,13 +1553,16 @@ export function plan(baseline: Model, target: Model): Plan {
 
 /**
  * One policy's contribution to the two policy phases. A changed policy carries both halves so
- * its drop and create can never be placed in different groups.
+ * its drop and create — or its single in-place alter — can never be placed in different groups.
+ * `inPlace` is copied from the diff's structural-eligibility marker: it selects the alter step
+ * without changing the expression analysis that chooses the phase.
  */
 export interface PolicyChangeApplication {
   readonly table: TableIdentity;
   readonly kind: 'added' | 'removed' | 'changed';
   readonly before?: Policy;
   readonly after?: Policy;
+  readonly inPlace?: true;
 }
 
 /** One row-level-security bit the target states differently from the baseline. */
@@ -2329,6 +2349,7 @@ export function applyChange(
               kind: 'changed',
               before: copyPolicy(tableChange.before),
               after: copyPolicy(tableChange.after),
+              ...(tableChange.inPlace === true ? { inPlace: true as const } : {}),
             });
             break;
           }

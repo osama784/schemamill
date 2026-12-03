@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { diff, plan } from '@schemamill/core';
-import type { Diagnostic, Model, Sequence } from '@schemamill/core';
+import type { Diagnostic, Model, Policy, Sequence } from '@schemamill/core';
 
 import {
   describeStatement,
   extractCollationText,
   policyFromStatement,
+  readAlterPolicyDefinition,
   readCreateExtensionOptions,
   relOptionSpelling,
   relOptionValueText,
@@ -357,12 +358,6 @@ const LONG_TAIL_DIAGNOSTICS = [
   {
     kind: 'skip',
     code: 'unsupported-statement',
-    object: 'pol',
-    message: 'skipped ALTER POLICY pol ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
     object: 'app.ft',
     message: 'skipped CREATE FOREIGN TABLE app.ft',
   },
@@ -518,8 +513,9 @@ test('names every long-tail family in dump order', async () => {
   const materializedView = model.views.find((view) => view.name === 'mv');
   assert.equal(materializedView?.comment, 'x');
 
-  // CREATE POLICY and the four RLS forms are imported, not skipped. The final ENABLE/DISABLE
-  // and FORCE/NO FORCE pairs leave both flags false, so the RLS object is absent.
+  // CREATE POLICY and the following ALTER POLICY are imported, not skipped: the ALTER replaces
+  // only USING, so the policy keeps its name, command, permissive and roles. The final
+  // ENABLE/DISABLE and FORCE/NO FORCE pairs leave both RLS flags false, so the object is absent.
   const policyTable = model.tables.find((table) => table.name === 't');
   assert.deepEqual(policyTable?.policies, [
     {
@@ -527,7 +523,7 @@ test('names every long-tail family in dump order', async () => {
       command: 'select',
       permissive: true,
       roles: [],
-      using: '(id > 0)',
+      using: 'false',
     },
   ]);
   const rlsTable = model.tables.find((table) => table.name === 'rls');
@@ -7221,6 +7217,208 @@ test('skips a policy whose table was not imported', async () => {
       message: 'skipped CREATE POLICY p ON public.missing (table not imported)',
     },
   ]);
+});
+
+/** A named-role, two-clause policy used as the starting point for ALTER POLICY pins. */
+const ALTER_POLICY_BASE = [
+  `CREATE TABLE public.t (id integer);`,
+  `CREATE POLICY p ON public.t FOR ALL TO reader USING (id > 0) WITH CHECK (id < 10);`,
+];
+
+/** The base policy after an import, with the parts an ALTER must leave alone. */
+const ALTER_POLICY_EXPECTED = {
+  name: 'p',
+  command: 'all',
+  permissive: true,
+  roles: ['reader'],
+  using: 'id > 0',
+  withCheck: 'id < 10',
+} as const;
+
+test('imports a TO-only ALTER POLICY and keeps every omitted clause', async () => {
+  const { table, diagnostics } = await importedTable(
+    [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t TO writer;`].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [{ ...ALTER_POLICY_EXPECTED, roles: ['writer'] }]);
+});
+
+test('imports a USING-only ALTER POLICY and keeps roles and WITH CHECK', async () => {
+  const { table, diagnostics } = await importedTable(
+    [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t USING (id > 1);`].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [{ ...ALTER_POLICY_EXPECTED, using: 'id > 1' }]);
+});
+
+test('imports a WITH-CHECK-only ALTER POLICY and keeps roles and USING', async () => {
+  const { table, diagnostics } = await importedTable(
+    [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t WITH CHECK (id < 9);`].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [{ ...ALTER_POLICY_EXPECTED, withCheck: 'id < 9' }]);
+});
+
+test('merges chained ALTERs against the policy as imported so far, keeping name order', async () => {
+  const statements = [
+    `CREATE TABLE public.t (id integer);`,
+    `CREATE POLICY a_first ON public.t TO reader USING (x);`,
+    `CREATE POLICY p ON public.t FOR UPDATE TO reader USING (x) WITH CHECK (z);`,
+    `ALTER POLICY p ON public.t TO writer;`,
+    `ALTER POLICY p ON public.t USING (y);`,
+    `ALTER POLICY p ON public.t TO PUBLIC;`,
+  ];
+  const stages = [
+    { roles: ['reader'], using: 'x' },
+    { roles: ['writer'], using: 'x' },
+    { roles: ['writer'], using: 'y' },
+    { roles: [], using: 'y' },
+  ];
+
+  for (let index = 0; index < stages.length; index += 1) {
+    const count = index + 3;
+    const { table, diagnostics } = await importedTable(statements.slice(0, count).join('\n'));
+    assert.deepEqual(diagnostics, [], `the first ${count} statements import cleanly`);
+    assert.deepEqual(
+      table.policies.map((policy) => policy.name),
+      ['a_first', 'p'],
+      'ALTER replaces the named policy in place',
+    );
+    assert.deepEqual(table.policies[1], {
+      name: 'p',
+      command: 'update',
+      permissive: true,
+      ...stages[index],
+      withCheck: 'z',
+    });
+    assert.deepEqual(table.policies[0], {
+      name: 'a_first',
+      command: 'all',
+      permissive: true,
+      roles: ['reader'],
+      using: 'x',
+    });
+  }
+});
+
+test('skips ALTER POLICY RENAME TO with a named description and diagnostic', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER POLICY p ON public.t RENAME TO q;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.policies, [
+    { name: 'p', command: 'all', permissive: true, roles: [], using: 'id > 0' },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'p',
+      message: 'skipped ALTER POLICY p ON public.t RENAME TO q (policy rename is not imported)',
+    },
+  ]);
+  assert.deepEqual(
+    describeStatement({
+      RenameStmt: {
+        renameType: 'OBJECT_POLICY',
+        relation: { schemaname: 'public', relname: 't' },
+        subname: 'p',
+        newname: 'q',
+      },
+    }),
+    { description: 'ALTER POLICY p ON public.t RENAME TO q', object: 'p' },
+  );
+});
+
+test('skips an ALTER on a policy that was not imported without changing the draft', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER POLICY missing ON public.t USING (false);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.policies, [
+    { name: 'p', command: 'all', permissive: true, roles: [], using: 'id > 0' },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'missing',
+      message: 'skipped ALTER POLICY missing ON public.t (policy not imported)',
+    },
+  ]);
+});
+
+test('skips an ALTER on a table that was not imported', async () => {
+  const { diagnostics } = await importDump(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER POLICY p ON public.missing USING (false);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'p',
+      message: 'skipped ALTER POLICY p ON public.missing (table not imported)',
+    },
+  ]);
+});
+
+test('skips the whole ALTER POLICY on every unmodeled role spec', async () => {
+  for (const spec of ['CURRENT_USER', 'SESSION_USER', 'CURRENT_ROLE']) {
+    const { table, diagnostics } = await importedTable(
+      [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t TO ${spec};`].join('\n'),
+    );
+
+    assert.deepEqual(table.policies, [ALTER_POLICY_EXPECTED], `${spec} leaves the policy intact`);
+    assert.deepEqual(diagnostics.map(describeDiagnostic), [
+      {
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object: 'p',
+        message: 'skipped ALTER POLICY p ON public.t (unsupported role spec)',
+      },
+    ]);
+  }
+});
+
+test('refuses an ALTER POLICY whose stated expression cannot be cut', async () => {
+  const { statements } = await parseDump(`ALTER POLICY p ON public.t;`);
+  const statement = statements[0];
+  assert.ok(statement, 'the ALTER statement parsed');
+  const node = statement.result.stmts?.[0]?.stmt;
+  assert.ok(node && 'AlterPolicyStmt' in node, 'the statement is an AlterPolicyStmt');
+  const current: Policy = { name: 'p', command: 'all', permissive: true, roles: [] };
+  const expression = { A_Const: { boolval: { boolval: true } } };
+
+  // A stated expression with no clause in the source is refused whole; neither half becomes a
+  // clause-free policy that would silently keep the wrong server-side expression.
+  assert.deepEqual(
+    readAlterPolicyDefinition(statement, { ...node.AlterPolicyStmt, qual: expression }, current),
+    { reason: 'malformed USING clause' },
+  );
+  assert.deepEqual(
+    readAlterPolicyDefinition(
+      statement,
+      { ...node.AlterPolicyStmt, with_check: expression },
+      current,
+    ),
+    { reason: 'malformed WITH CHECK clause' },
+  );
 });
 
 test('applies row-level-security statements, including FORCE while disabled', async () => {

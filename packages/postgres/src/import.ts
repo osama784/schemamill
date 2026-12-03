@@ -216,6 +216,7 @@ import {
 import type {
   AccessPriv,
   AlterDefaultPrivilegesStmt,
+  AlterPolicyStmt,
   AlterSeqStmt,
   AlterTableCmd,
   AlterTableStmt,
@@ -1014,6 +1015,17 @@ function translateStatement(
   }
   if ('CreatePolicyStmt' in node) {
     translateCreatePolicy(statement, node.CreatePolicyStmt, tables, diagnostics);
+    return;
+  }
+  if ('AlterPolicyStmt' in node) {
+    translateAlterPolicy(statement, node.AlterPolicyStmt, tables, diagnostics);
+    return;
+  }
+  if ('RenameStmt' in node && node.RenameStmt.renameType === 'OBJECT_POLICY') {
+    const { description, object } = describeStatement(node);
+    diagnostics.push(
+      skipStatement(statement, `${description} (policy rename is not imported)`, object),
+    );
     return;
   }
   if ('CommentStmt' in node && MODELED_COMMENT_OBJECTS.has(node.CommentStmt.objtype ?? '')) {
@@ -3978,6 +3990,148 @@ export function policyFromStatement(
 }
 
 /**
+ * Reads an `ALTER POLICY` statement and merges its stated clauses onto the policy already on the
+ * draft table. `AlterPolicyStmt` has no `cmd_name`, `permissive`, or `whereClause`, so this cannot
+ * reuse `readPolicyDefinition`: name, command and permissive always come from the current policy,
+ * and an omitted `TO`, `USING` or `WITH CHECK` leaves that part unchanged. Every role spec outside
+ * `ROLESPEC_PUBLIC` and `ROLESPEC_CSTRING` is refused whole, never quoted as a literal role name.
+ */
+export function readAlterPolicyDefinition(
+  statement: ParsedStatement,
+  alter: AlterPolicyStmt,
+  current: Policy,
+): PolicyDefinitionResult {
+  const name = alter.policy_name;
+  if (name === undefined || name === '') return { reason: 'missing policy name' };
+  if (name !== current.name) return { reason: 'policy not imported' };
+
+  let roles = [...current.roles];
+  let hasPublic = current.roles.length === 0;
+  if (alter.roles !== undefined) {
+    roles = [];
+    hasPublic = false;
+    const seenRoles = new Set<string>();
+    for (const roleNode of alter.roles) {
+      if (!('RoleSpec' in roleNode)) return { reason: 'unsupported role spec' };
+      const spec = roleNode.RoleSpec;
+      // PUBLIC means every role, so it collapses the whole list; the remaining tokens are
+      // still consumed and validated by the source scan below.
+      if (spec.roletype === 'ROLESPEC_PUBLIC') {
+        hasPublic = true;
+        continue;
+      }
+      if (
+        spec.roletype !== 'ROLESPEC_CSTRING' ||
+        typeof spec.rolename !== 'string' ||
+        spec.rolename === ''
+      ) {
+        return { reason: 'unsupported role spec' };
+      }
+      if (seenRoles.has(spec.rolename)) continue;
+      seenRoles.add(spec.rolename);
+      roles.push(spec.rolename);
+    }
+  }
+
+  const sql = statement.sql;
+  const location = alter.table?.location ?? -1;
+  let from: number | undefined;
+  if (location >= 0) {
+    from = policyTableEnd(sql, byteOffsetToUtf16(sql, location));
+  } else {
+    const on = findTopLevelKeyword(sql, 0, sql.length, 'ON');
+    from = on === null ? undefined : policyTableEnd(sql, skipTrivia(sql, on + 'ON'.length));
+  }
+  if (from === undefined) return { reason: 'unreadable table name' };
+  const end = statementTextEnd(sql, 0);
+  if (end < from) return { reason: 'unreadable statement text' };
+
+  let using: string | undefined;
+  let withCheck: string | undefined;
+  let cursor = from;
+  while (cursor < end) {
+    cursor = skipTrivia(sql, cursor);
+    if (cursor >= end) break;
+
+    if (isKeywordAt(sql, cursor, 'TO')) {
+      cursor = skipTrivia(sql, cursor + 'TO'.length);
+      const specs = alter.roles ?? [];
+      for (let index = 0; index < specs.length; index += 1) {
+        if (index > 0) {
+          cursor = skipTrivia(sql, cursor);
+          if (sql[cursor] !== ',') return { reason: 'unreadable role list' };
+          cursor = skipTrivia(sql, cursor + 1);
+        }
+        const tokenStart = cursor;
+        const tokenEnd = policyRoleTokenEnd(sql, cursor);
+        if (tokenEnd === undefined) return { reason: 'unreadable role list' };
+        const spec = specs[index]!;
+        if (!('RoleSpec' in spec)) return { reason: 'unsupported role spec' };
+        const value = policyRoleTokenValue(sql, tokenStart, tokenEnd);
+        const expected =
+          spec.RoleSpec.roletype === 'ROLESPEC_PUBLIC' ? 'PUBLIC' : spec.RoleSpec.rolename;
+        if (expected === undefined) return { reason: 'unsupported role spec' };
+        if (expected === 'PUBLIC' ? value.toUpperCase() !== 'PUBLIC' : value !== expected) {
+          return { reason: 'unreadable role list' };
+        }
+        cursor = tokenEnd;
+      }
+      continue;
+    }
+
+    if (isKeywordAt(sql, cursor, 'USING')) {
+      if (using !== undefined) return { reason: 'malformed USING clause' };
+      const expression = policyExpression(sql, cursor + 'USING'.length, end);
+      if (expression === undefined) return { reason: 'malformed USING clause' };
+      using = expression.value;
+      cursor = expression.end;
+      continue;
+    }
+
+    if (isKeywordAt(sql, cursor, 'WITH')) {
+      const check = skipTrivia(sql, cursor + 'WITH'.length);
+      if (!isKeywordAt(sql, check, 'CHECK')) return { reason: 'unsupported WITH clause' };
+      if (withCheck !== undefined) return { reason: 'malformed WITH CHECK clause' };
+      const expression = policyExpression(sql, check + 'CHECK'.length, end);
+      if (expression === undefined) return { reason: 'malformed WITH CHECK clause' };
+      withCheck = expression.value;
+      cursor = expression.end;
+      continue;
+    }
+
+    break;
+  }
+
+  // A stated expression with no locatable clause is never silently dropped into a policy that
+  // claims to have no expression: the whole statement fails closed.
+  if (alter.qual !== undefined && using === undefined) {
+    return { reason: 'malformed USING clause' };
+  }
+  if (alter.with_check !== undefined && withCheck === undefined) {
+    return { reason: 'malformed WITH CHECK clause' };
+  }
+
+  return {
+    policy: {
+      name: current.name,
+      command: current.command,
+      permissive: current.permissive,
+      roles: hasPublic ? [] : roles,
+      ...(using === undefined
+        ? current.using === undefined
+          ? {}
+          : { using: current.using }
+        : { using }),
+      ...(withCheck === undefined
+        ? current.withCheck === undefined
+          ? {}
+          : { withCheck: current.withCheck }
+        : { withCheck }),
+    },
+  };
+}
+
+/**
  * Imports a `CREATE POLICY` onto an already imported plain table. Any unsupported field — an
  * unknown role spec, an uncuttable expression, or a missing table — skips the whole statement,
  * never a partial policy.
@@ -4002,6 +4156,40 @@ function translateCreatePolicy(
     return;
   }
   draft.policies.push(result.policy);
+}
+
+/**
+ * Replaces a named policy on an already imported plain table in place, keeping its position in
+ * the draft's name order. A missing table or policy, an unknown role spec, or an uncuttable
+ * expression skips the whole statement: the draft is never left with a partial policy.
+ */
+function translateAlterPolicy(
+  statement: ParsedStatement,
+  alter: AlterPolicyStmt,
+  tables: Map<string, TableDraft>,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const schema = alter.table?.schemaname ?? 'public';
+  const tableName = alter.table?.relname ?? '';
+  const draft = tables.get(tableKey(schema, tableName));
+  const { description, object } = describeStatement({ AlterPolicyStmt: alter });
+  if (draft === undefined) {
+    diagnostics.push(skipStatement(statement, `${description} (table not imported)`, object));
+    return;
+  }
+
+  const name = alter.policy_name ?? '';
+  const current = draft.policies.find((policy) => policy.name === name);
+  if (current === undefined) {
+    diagnostics.push(skipStatement(statement, `${description} (policy not imported)`, object));
+    return;
+  }
+  const result = readAlterPolicyDefinition(statement, alter, current);
+  if (!('policy' in result)) {
+    diagnostics.push(skipStatement(statement, `${description} (${result.reason})`, object));
+    return;
+  }
+  draft.policies[draft.policies.indexOf(current)] = result.policy;
 }
 
 /**
@@ -6087,6 +6275,12 @@ export function describeStatement(node: Node): StatementDescription {
     const object = node.AlterPolicyStmt.policy_name ?? 'policy';
     const table = rangeVarName(node.AlterPolicyStmt.table) ?? 'table';
     return { description: `ALTER POLICY ${object} ON ${table}`, object };
+  }
+  if ('RenameStmt' in node && node.RenameStmt.renameType === 'OBJECT_POLICY') {
+    const object = node.RenameStmt.subname ?? 'policy';
+    const table = rangeVarName(node.RenameStmt.relation) ?? 'table';
+    const newName = node.RenameStmt.newname ?? '';
+    return { description: `ALTER POLICY ${object} ON ${table} RENAME TO ${newName}`, object };
   }
   if ('CommentStmt' in node) {
     const object = commentObject(node.CommentStmt.object) ?? 'object';

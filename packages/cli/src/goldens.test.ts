@@ -37,6 +37,7 @@ interface GoldenScene {
 /** Every golden scene, by fixture base name. */
 const SCENES: readonly GoldenScene[] = [
   { name: 'all-changes' },
+  { name: 'alter-policy' },
   { name: 'column-attributes', planArgs: ['--target-version', '16'] },
   { name: 'comments', planArgs: ['--target-version', '18'] },
   { name: 'constraint-attributes', planArgs: ['--target-version', '18'] },
@@ -57,7 +58,7 @@ const SCENES: readonly GoldenScene[] = [
   { name: 'json-rich', args: ['--json'], format: 'json' },
 ];
 
-/** The 16 human scenes: their stdout assertions and goldens are unchanged by the JSON scenes. */
+/** The 17 human scenes: their stdout assertions and goldens are unchanged by the JSON scenes. */
 const TEXT_SCENES = SCENES.filter((scene) => scene.format !== 'json');
 
 /** Structured-JSON scenes: rich DTO payloads with a multi-group plan. */

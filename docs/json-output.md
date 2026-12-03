@@ -155,6 +155,7 @@ A view-index change or index step names its owner with `kind: "table"` (`table`)
 | `add-exclusion-constraint`, `drop-exclusion-constraint` | `table`, `exclusionConstraint` |
 | `create-index`, `drop-index`, `create-index-concurrently`, `drop-index-concurrently` | `owner`, `index` |
 | `create-policy`, `drop-policy` | `table`, `policy` |
+| `alter-policy` | `table`, `before`, `after` |
 | `alter-row-level-security` | `table`, `field`, `value` |
 | `create-sequence` | `sequence` |
 | `drop-sequence` | `sequence` |
@@ -166,7 +167,7 @@ A view-index change or index step names its owner with `kind: "table"` (`table`)
 | `drop-view` | `view`, `materialized` |
 | `comment` | `target`, `text?` |
 
-On an `alter-row-level-security` step, `field` is `enabled` or `forced` and `value` is the target boolean for that one bit; a `create-policy` or `drop-policy` step's `table` is an identity and its `policy` is the full policy payload.
+On an `alter-row-level-security` step, `field` is `enabled` or `forced` and `value` is the target boolean for that one bit; a `create-policy` or `drop-policy` step's `table` is an identity and its `policy` is the full policy payload. An `alter-policy` step's `before` and `after` are both full policy payloads: it replaces the name-matched pair's drop+create when the pair keeps its identity, command, permissive, and clause presence. The diff's `inPlace` eligibility marker stays internal and never appears in compare JSON.
 A `table`, `sequence`, `view`, or `extension` field on a create step carries the full model payload; on the matching drop or alter step it carries the identity. A `fields` array holds field pairs as described under Change. `alter-sequence` and `alter-extension` carry field pairs in their `fields` arrays, and `alter-identity` carries identity field pairs (which may include `converted`).
 
 ### Hazard
