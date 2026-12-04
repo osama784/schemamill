@@ -32,6 +32,8 @@ interface PlanOptions {
   readonly targetWorkspace?: boolean;
   readonly targetVersion: string;
   readonly json?: boolean;
+  readonly jsonSql?: boolean;
+  readonly jsonCounts?: boolean;
 }
 
 /** Registers `schemamill plan` on `program`. */
@@ -46,6 +48,8 @@ export function registerPlan(program: Command): void {
     .option('--verbose', 'list every import diagnostic')
     .option('--target-version <major>', 'PostgreSQL major (13-18)', '13')
     .option('--json', 'emit a structured JSON document')
+    .option('--json-sql', 'include the rendered SQL in the JSON document')
+    .option('--json-counts', 'include the default-privilege count in JSON')
     .addHelpText('after', '\nA single path is the target; the workspace fills the baseline.')
     .action(
       async (
@@ -54,6 +58,16 @@ export function registerPlan(program: Command): void {
         options: PlanOptions,
         command: Command,
       ) => {
+        // The JSON-only flags are checked before target-version validation and side mapping, so a
+        // misuse is one exact usage line with empty stdout and no filesystem access.
+        if (options.json !== true) {
+          if (options.jsonSql === true) {
+            command.error('error: --json-sql requires --json');
+          }
+          if (options.jsonCounts === true) {
+            command.error('error: --json-counts requires --json');
+          }
+        }
         validateTargetVersion(command, options.targetVersion);
         const sides = mapSides({
           baseline,
@@ -66,10 +80,10 @@ export function registerPlan(program: Command): void {
         }
         if (options.json === true) {
           // One document, written only after both sides import, core's plan accepts the pair, and
-          // the renderer has validated the SQL the document deliberately does not embed. A read
+          // the renderer has validated the SQL the document embeds only under `--json-sql`. A read
           // failure or a contract error has already written its one stderr line and leaves stdout
-          // empty; a refusal keeps its stderr wording but emits the document too. The human path
-          // below stays byte-for-byte unchanged.
+          // empty; a refusal keeps its stderr wording but emits the document too, without SQL. The
+          // human path below stays byte-for-byte unchanged.
           const imported = await importPair(sides.baseline, sides.target, options.verbose === true);
           if (imported === null) {
             process.exitCode = 1;
@@ -84,8 +98,11 @@ export function registerPlan(program: Command): void {
           // Validation runs even for a zero-step plan: a no-diff workspace can still carry an
           // unsupported declaration, and DDL export already refuses one. The document below is
           // written in full either way; only the stderr line and exit code change on refusal.
+          // Bind the rendered bytes here so `--json-sql` reuses them verbatim — a zero-step plan
+          // yields the renderer's empty string, and a refusal leaves `sql` undefined and omitted.
+          let sql: string | undefined;
           try {
-            renderSql(planned, {
+            sql = renderSql(planned, {
               targetVersion: Number(options.targetVersion),
               baseline: imported.baseline,
               targetModel: imported.target,
@@ -94,16 +111,20 @@ export function registerPlan(program: Command): void {
             if (!(error instanceof RenderRefusalError)) throw error;
             refusal = error.message;
           }
-          const document = buildJsonDocument({
-            command: 'plan',
-            baseline: { ...imported.sides.baseline, model: imported.baseline },
-            target: { ...imported.sides.target, model: imported.target },
-            targetVersion: Number(options.targetVersion),
-            steps: planned.steps,
-            groups: planned.groups,
-            hazards,
-            policyRefusal: planned.policyRefusal,
-          });
+          const document = buildJsonDocument(
+            {
+              command: 'plan',
+              baseline: { ...imported.sides.baseline, model: imported.baseline },
+              target: { ...imported.sides.target, model: imported.target },
+              targetVersion: Number(options.targetVersion),
+              steps: planned.steps,
+              groups: planned.groups,
+              hazards,
+              policyRefusal: planned.policyRefusal,
+              ...(options.jsonSql === true && sql !== undefined ? { sql } : {}),
+            },
+            options.jsonCounts === true,
+          );
           process.stdout.write(stringifyJsonDocument(document));
           if (refusal !== undefined) {
             process.stderr.write(`schemamill: ${refusal}\n`);

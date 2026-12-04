@@ -32,6 +32,7 @@ interface CompareOptions {
   readonly targetWorkspace?: boolean;
   readonly targetVersion: string;
   readonly json?: boolean;
+  readonly jsonCounts?: boolean;
 }
 
 /** Registers `schemamill compare` on `program`. */
@@ -46,6 +47,7 @@ export function registerCompare(program: Command): void {
     .option('--verbose', 'list every import diagnostic')
     .option('--target-version <major>', 'PostgreSQL major (13-18)', '13')
     .option('--json', 'emit a structured JSON document')
+    .option('--json-counts', 'include the default-privilege count in JSON')
     .addHelpText('after', '\nA single path is the target; the workspace fills the baseline.')
     .action(
       async (
@@ -54,6 +56,11 @@ export function registerCompare(program: Command): void {
         options: CompareOptions,
         command: Command,
       ) => {
+        // As in `plan`, the JSON-only flag is checked before target-version validation and side
+        // mapping, so misuse is one exact usage line with empty stdout and no filesystem access.
+        if (options.json !== true && options.jsonCounts === true) {
+          command.error('error: --json-counts requires --json');
+        }
         validateTargetVersion(command, options.targetVersion);
         const sides = mapSides({
           baseline,
@@ -74,12 +81,15 @@ export function registerCompare(program: Command): void {
             return;
           }
           if (planOrReport(() => plan(imported.baseline, imported.target)) === undefined) return;
-          const document = buildJsonDocument({
-            command: 'compare',
-            baseline: { ...imported.sides.baseline, model: imported.baseline },
-            target: { ...imported.sides.target, model: imported.target },
-            changes: diff(imported.baseline, imported.target),
-          });
+          const document = buildJsonDocument(
+            {
+              command: 'compare',
+              baseline: { ...imported.sides.baseline, model: imported.baseline },
+              target: { ...imported.sides.target, model: imported.target },
+              changes: diff(imported.baseline, imported.target),
+            },
+            options.jsonCounts === true,
+          );
           process.stdout.write(stringifyJsonDocument(document));
           process.exitCode = imported.exitCode;
           return;
