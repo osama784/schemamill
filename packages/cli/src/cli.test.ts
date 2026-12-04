@@ -14,7 +14,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -2563,6 +2563,34 @@ test('the generated DDL banner round-trips through importDump with an unchanged 
   assert.deepEqual(withHeader.diagnostics.map(summarize), plain.diagnostics.map(summarize));
 });
 
+/**
+ * Test-only CommonJS preload: a `--require` patch of `node:fs/promises` is observed by the ESM
+ * `import { link }` in the built CLI. The path is forward-slashed for Windows `NODE_OPTIONS`.
+ */
+const PUBLISH_SPY = fileURLToPath(new URL('../test/publish-spy.cjs', import.meta.url)).replace(
+  /\\/g,
+  '/',
+);
+
+/** Env for a spied CLI run; the trace file lives outside the output directory. */
+function spyEnv(
+  trace: string,
+  failures: { readonly link?: string; readonly unlink?: string } = {},
+): NodeJS.ProcessEnv {
+  return {
+    NODE_OPTIONS: `--require=${PUBLISH_SPY}`,
+    SCHEMAMILL_SPY_TRACE: trace,
+    ...(failures.link === undefined ? {} : { SCHEMAMILL_SPY_FAIL_LINK: failures.link }),
+    ...(failures.unlink === undefined ? {} : { SCHEMAMILL_SPY_FAIL_UNLINK: failures.unlink }),
+  };
+}
+
+/** The recorded publish operations, in call order. */
+async function spyTrace(trace: string): Promise<string[]> {
+  const text = await readFile(trace, 'utf8');
+  return text === '' ? [] : text.trimEnd().split('\n');
+}
+
 // The `--out` pins share one recipe: a fresh workspace, a dedicated output directory, and a
 // `readdir` set-diff so a leaked sibling temp file is visible as well as the target itself.
 test('export --out writes the golden bytes to a file with empty streams, exit 0', async (t) => {
@@ -2578,6 +2606,70 @@ test('export --out writes the golden bytes to a file with empty streams, exit 0'
   assert.equal(result.code, 0);
   assert.equal(await readFile(target, 'utf8'), testText('goldens/export.ddl.sql'));
   assert.deepEqual((await readdir(outDir)).sort(), ['export.ddl.sql']);
+});
+
+test('export --out publishes with link and never rename, exit 0', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'export.ddl.sql');
+  const trace = join(root, 'spy.trace');
+
+  const result = await runCli('export', '--out', target, { cwd: root, env: spyEnv(trace) });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(target, 'utf8'), testText('goldens/export.ddl.sql'));
+  const operations = await spyTrace(trace);
+  assert.equal(operations.filter((operation) => operation === 'link').length, 1);
+  assert.equal(operations.filter((operation) => operation === 'rename').length, 0);
+  assert.deepEqual((await readdir(outDir)).sort(), ['export.ddl.sql']);
+});
+
+test('export --out maps an injected link EIO to the stable diagnostic, exit 1', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'export.ddl.sql');
+  const trace = join(root, 'spy.trace');
+
+  const result = await runCli('export', '--out', target, {
+    cwd: root,
+    env: spyEnv(trace, { link: 'EIO' }),
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: cannot write export target ${target}: EIO\n`);
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(target));
+  assert.deepEqual((await readdir(outDir)).sort(), []);
+});
+
+test('export --out leaves a named residual when post-link unlink fails, exit 0', async (t) => {
+  const root = await exportWorkspace(t);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'export.ddl.sql');
+  const trace = join(root, 'spy.trace');
+
+  const result = await runCli('export', '--out', target, {
+    cwd: root,
+    env: spyEnv(trace, { unlink: 'EIO' }),
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(target, 'utf8'), testText('goldens/export.ddl.sql'));
+  const residualPattern = new RegExp(
+    `^\\.${escapeRegExp(basename(target))}\\.\\d+\\.[0-9a-f-]{36}\\.tmp$`,
+  );
+  const entries = (await readdir(outDir)).sort();
+  assert.equal(entries.length, 2);
+  const residual = entries.find((entry) => entry !== basename(target));
+  assert.ok(residual !== undefined);
+  assert.match(residual, residualPattern);
 });
 
 test('export --out refuses an existing file without changing its bytes, exit 1', async (t) => {
@@ -2776,29 +2868,32 @@ test('export --out on a render refusal creates no file and no temp, exit 1', asy
   await assert.rejects(lstat(target));
 });
 
-test('export --out with an invalid format creates no file, exit 1', async (t) => {
+test('export --out with an invalid format preserves an existing target, exit 1', async (t) => {
   const root = await fixtureDir(t);
   const target = join(root, 'artifact.sql');
+  await writeFile(target, 'keep me\n', 'utf8');
 
   const result = await runCli('export', '--format', 'text', '--out', target, { cwd: root });
 
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'error: --format must be "ddl", "json", or "markdown"\n');
   assert.equal(result.code, 1);
-  await assert.rejects(lstat(target));
+  assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+  assert.deepEqual((await readdir(root)).sort(), ['artifact.sql']);
 });
 
-test('export --out with an invalid --target-version creates no file, exit 1', async (t) => {
+test('export --out with an invalid --target-version preserves an existing target, exit 1', async (t) => {
   const root = await exportWorkspace(t);
-  const before = (await readdir(root)).sort();
   const target = join(root, 'artifact.sql');
+  await writeFile(target, 'keep me\n', 'utf8');
+  const before = (await readdir(root)).sort();
 
   const result = await runCli('export', '--target-version', '12', '--out', target, { cwd: root });
 
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'error: --target-version must be a PostgreSQL major from 13 to 18\n');
   assert.equal(result.code, 1);
-  await assert.rejects(lstat(target));
+  assert.equal(await readFile(target, 'utf8'), 'keep me\n');
   assert.deepEqual((await readdir(root)).sort(), before);
 });
 
