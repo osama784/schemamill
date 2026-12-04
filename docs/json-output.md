@@ -49,14 +49,15 @@ A side object has:
 | --- | --- | --- |
 | `source` | `"dump"` \| `"workspace"` | How the side was sourced. |
 | `path` | string, optional | Present exactly for a dump, with the path the command received; omitted for a workspace. |
-| `model.tables`, `model.sequences`, `model.views`, `model.extensions` | integer | Counts of the four modeled families, written in that order. No other family is counted. |
+| `model.tables`, `model.sequences`, `model.views`, `model.extensions` | integer | Counts of the four v1 modeled families, written in that order. |
+| `model.defaultPrivileges?` | integer, optional | Count of the modeled cluster-wide default privileges — `0` when the model declares none. Present only under `--json-counts`, after the four v1 counts; omitted otherwise. No identity or comparison semantics. |
 
-A `plan` result carries the semantic plan in this order; rendered migration SQL is deliberately not embedded (`plan` still renders for validation — see [Streams, verbose, and exit status](#streams-verbose-and-exit-status)):
+A `plan` result carries the semantic plan in this order; `result.sql` is absent unless `--json-sql` and then holds the exact human Migration SQL bytes (`plan` still renders for validation — see [Streams, verbose, and exit status](#streams-verbose-and-exit-status)):
 
 | Command | `result` fields |
 | --- | --- |
 | `compare` | `changes` — Change objects in diff order. Nothing else; hazards belong to plan's result alone. |
-| `plan` | `targetVersion` (integer), `steps` (Step objects), `groups` (Group objects), `hazards` (Hazard objects), then optional `policyRefusal`, in that order. |
+| `plan` | `targetVersion` (integer), `steps` (Step objects), `groups` (Group objects), `hazards` (Hazard objects), then optional `policyRefusal`, then optional `sql`, in that order. |
 
 A plan's `policyRefusal`, when present, is `{ "table": { "schema", "name" }, "policy", "addedIdentity", "removedIdentity" }`: the first policy whose opaque expression names both an identity the plan adds and one it removes or changes, so no phase can hold it and the renderer refuses the plan. The key is omitted entirely when the plan has no such policy; it is never `null`.
 
@@ -229,7 +230,7 @@ With `--json`, stdout carries exactly one document plus its trailing newline and
 | Dump read or workspace-resolution failure | empty | one `schemamill: …` line | 1 | No |
 | Plan-time contract error (`SequenceOwnershipError`) | empty | one `schemamill: …` line | 1 | No |
 | Import returns a model with an `error` finding | one document | existing diagnostic lines | 1 (from the imported pair) | Yes |
-| Plan's rendered SQL is refused (the document omits SQL) | one document | existing `schemamill: refusing to render …` line | 1 | Yes |
+| Plan's rendered SQL is refused (the document omits `sql` unless `--json-sql`) | one document | existing `schemamill: refusing to render …` line | 1 | Yes |
 | Clean success | one document | unchanged diagnostic lines | 0 (from the imported pair) | Yes |
 
 The exit status on a successful document is the imported pair's status: 1 when either side reported an `error` finding, otherwise 0; a render refusal overrides it with 1. `plan` still calls `renderSql` for validation even though the document does not embed the SQL, so a refusal cannot disappear under `--json`. `compare --target-version` now validates the same 13–18 span on both paths, but only human `compare` consumes the major for version-aware hazards: its document has no `hazards` or `targetVersion` field. The no-document paths are handled at the top of each action before the human path runs; without `--json`, that human path — including where each stderr line is written — is unchanged.
