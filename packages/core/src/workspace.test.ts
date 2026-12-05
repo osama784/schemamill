@@ -15,7 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
 import {
@@ -401,6 +401,68 @@ test('resolveWorkspace reports a marker without a model file', async (t) => {
 
   assert.equal(diagnostic.code, 'workspace-model-missing');
   assert.equal(diagnostic.message, `no model file at ${modelPath(dir)}`);
+});
+
+/**
+ * D4 lexical-resolution guards: GREEN-from-start checks of shipped `path.resolve`/`join`/`dirname`
+ * semantics, not mutation kills. They run on the Linux CI runners; a backslash is a literal
+ * filename character there, so mixed separators are deliberately not used as Windows evidence.
+ * Drive letters, UNC starts, case-insensitive matching, trailing dots/spaces and reserved names
+ * stay open — none is changed or claimed here.
+ */
+test('resolveWorkspace resolves a relative start to the same root as its absolute form', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, {
+    tables: [minimalTable('public', 'relative')],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+  const relativeStart = relative(process.cwd(), dir);
+
+  const fromRelative = await resolveOk(relativeStart);
+  const fromAbsolute = await resolveOk(dir);
+
+  assert.equal(fromRelative.root, dir);
+  assert.equal(fromRelative.root, fromAbsolute.root);
+  assert.deepStrictEqual(fromRelative.model, fromAbsolute.model);
+});
+
+test('resolveWorkspace resolves a nested start path to the nearest workspace root', async (t) => {
+  const dir = await fixtureDir(t);
+  const inner = join(dir, 'inner');
+  const nested = join(inner, 'a', 'b', 'c');
+  await mkdir(nested, { recursive: true });
+  const innerModel: Model = {
+    tables: [minimalTable('public', 'inner')],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+  await writeWorkspace(dir, EMPTY_MODEL_BYTES);
+  await writeWorkspace(inner, serializeModel(innerModel));
+
+  const resolved = await resolveOk(nested);
+
+  assert.equal(resolved.root, inner);
+  assert.deepStrictEqual(resolved.model, innerModel);
+});
+
+test('resolveWorkspace resolves a start path with a trailing separator to the same root', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, {
+    tables: [minimalTable('public', 'trailing')],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+
+  const fromTrailingSeparator = await resolveOk(`${dir}${sep}`);
+  const fromPlainPath = await resolveOk(dir);
+
+  assert.equal(fromTrailingSeparator.root, fromPlainPath.root);
+  assert.equal(fromTrailingSeparator.root, dir);
+  assert.deepStrictEqual(fromTrailingSeparator.model, fromPlainPath.model);
 });
 
 test('resolveWorkspace reports an unreadable model file with the path and the reason', async (t) => {
