@@ -784,6 +784,7 @@ const COMPARE_HELP = [
   '  --verbose                 list every import diagnostic',
   '  --target-version <major>  PostgreSQL major (13-18) (default: "13")',
   '  --json                    emit a structured JSON document',
+  '  --json-counts             include the default-privilege count in JSON',
   '  -h, --help                display help for command',
   '',
   'A single path is the target; the workspace fills the baseline.',
@@ -834,6 +835,8 @@ const PLAN_HELP = [
   '  --verbose                 list every import diagnostic',
   '  --target-version <major>  PostgreSQL major (13-18) (default: "13")',
   '  --json                    emit a structured JSON document',
+  '  --json-sql                include the rendered SQL in the JSON document',
+  '  --json-counts             include the default-privilege count in JSON',
   '  -h, --help                display help for command',
   '',
   'A single path is the target; the workspace fills the baseline.',
@@ -3579,6 +3582,10 @@ interface JsonCounts {
 /** A typed view over the parsed document for assertions that do not need the whole envelope. */
 interface JsonEnvelopeProbe {
   readonly command: string;
+  readonly sides: {
+    readonly baseline: { readonly model: Record<string, unknown> };
+    readonly target: { readonly model: Record<string, unknown> };
+  };
   readonly diagnostics: {
     readonly baseline: readonly object[];
     readonly target: readonly object[];
@@ -3589,6 +3596,7 @@ interface JsonEnvelopeProbe {
     readonly steps?: readonly object[];
     readonly groups?: readonly object[];
     readonly hazards?: readonly object[];
+    readonly sql?: string;
   };
 }
 
@@ -3992,6 +4000,156 @@ test('plan --json emits the document and the existing refusal line on render ref
   ]);
   assert.equal(result.stdout.includes('BEGIN;'), false, 'the document carries no rendered SQL');
   assert.equal(result.stdout, `${JSON.stringify(document, null, 2)}\n`);
+});
+
+test('plan --json --json-sql embeds the exact human Migration SQL as the last result key', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = await writeDump(dir, 'baseline.sql', JSON_BASE_DUMP);
+  const target = await writeDump(dir, 'target.sql', JSON_TARGET_DUMP);
+
+  const human = await runCli('plan', baseline, target);
+  const marker = human.stdout.indexOf('BEGIN;');
+  assert.ok(marker >= 0, 'the human plan carries rendered SQL');
+  const expectedSql = human.stdout.slice(marker);
+
+  const result = await runCli('plan', baseline, target, '--json', '--json-sql');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  const document = JSON.parse(result.stdout) as JsonEnvelopeProbe;
+  assert.deepEqual(Object.keys(document.result), [
+    'targetVersion',
+    'steps',
+    'groups',
+    'hazards',
+    'sql',
+  ]);
+  assert.equal(document.result.sql, expectedSql);
+  assert.ok(result.stdout.indexOf('"sql"') > result.stdout.indexOf('"hazards"'));
+  assert.equal(result.stdout, `${JSON.stringify(document, null, 2)}\n`);
+  assert.ok(!result.stdout.includes('"sql": null'));
+
+  const plain = await runCli('plan', baseline, target, '--json');
+  assert.equal('sql' in (JSON.parse(plain.stdout) as JsonEnvelopeProbe).result, false);
+});
+
+test('plan --json --json-sql carries an empty sql string for a zero-step plan', async (t) => {
+  const dir = await fixtureDir(t);
+  const dump = await writeDump(dir, 'dump.sql', JSON_BASE_DUMP);
+
+  const result = await runCli('plan', dump, dump, '--json', '--json-sql');
+
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  const document = JSON.parse(result.stdout) as JsonEnvelopeProbe;
+  assert.deepEqual(Object.keys(document.result), [
+    'targetVersion',
+    'steps',
+    'groups',
+    'hazards',
+    'sql',
+  ]);
+  assert.equal(document.result.sql, '');
+  assert.ok(result.stdout.includes('"sql": ""'));
+});
+
+test('--json-counts appends an integer defaultPrivileges after the four v1 counts on both commands', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = await writeDump(dir, 'baseline.sql', '');
+  const target = fixturePath('object-privileges.target.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const plain = await runCli(command, baseline, target, '--json');
+    const counted = await runCli(command, baseline, target, '--json', '--json-counts');
+
+    assert.equal(counted.stderr, plain.stderr, `${command}: stderr changed by the count flag`);
+    assert.equal(counted.code, plain.code, `${command}: exit changed by the count flag`);
+    const before = JSON.parse(plain.stdout) as JsonEnvelopeProbe;
+    const after = JSON.parse(counted.stdout) as JsonEnvelopeProbe;
+    assert.deepEqual(Object.keys(before.sides.target.model), [
+      'tables',
+      'sequences',
+      'views',
+      'extensions',
+    ]);
+    assert.equal('defaultPrivileges' in before.sides.target.model, false);
+    assert.deepEqual(Object.keys(after.sides.target.model), [
+      'tables',
+      'sequences',
+      'views',
+      'extensions',
+      'defaultPrivileges',
+    ]);
+    assert.deepEqual(Object.keys(after.sides.baseline.model), [
+      'tables',
+      'sequences',
+      'views',
+      'extensions',
+      'defaultPrivileges',
+    ]);
+    assert.equal(after.sides.baseline.model.defaultPrivileges, 0, `${command}: absent is 0`);
+    assert.ok(Number.isInteger(after.sides.target.model.defaultPrivileges));
+    assert.ok(Number.isInteger(after.sides.baseline.model.defaultPrivileges));
+    assert.ok(
+      (after.sides.target.model.defaultPrivileges as number) > 0,
+      `${command}: the fixture declares default privileges`,
+    );
+    assert.ok(
+      counted.stdout.indexOf('"defaultPrivileges"') > counted.stdout.indexOf('"extensions"'),
+      `${command}: the count follows extensions`,
+    );
+    assert.equal(counted.stdout, `${JSON.stringify(after, null, 2)}\n`);
+    assert.ok(!counted.stdout.includes('"defaultPrivileges": null'));
+  }
+});
+
+test('plan --json --json-sql keeps the refusal document, stderr and exit with no sql key', async () => {
+  const baseline = fixturePath('index-name-twin.baseline.sql');
+  const target = fixturePath('index-name-twin.target.sql');
+
+  const plain = await runCli('plan', baseline, target, '--json');
+  const refused = await runCli('plan', baseline, target, '--json', '--json-sql');
+
+  assert.equal(refused.code, 1);
+  assert.equal(refused.stderr, plain.stderr);
+  assert.equal(
+    refused.stderr,
+    'schemamill: refusing to render: index creates on public.t would share the name "t_a_idx": an unnamed index on (a) and an index named "t_a_idx" on (a)\n',
+  );
+  assert.equal(refused.stdout, plain.stdout, 'the refusal document stays byte-identical');
+  const document = JSON.parse(refused.stdout) as JsonEnvelopeProbe;
+  assert.deepEqual(Object.keys(document.result), ['targetVersion', 'steps', 'groups', 'hazards']);
+  assert.equal('sql' in document.result, false, 'a refused render carries no sql bytes');
+  assert.ok(!refused.stdout.includes('BEGIN;'));
+});
+
+test('the JSON-only flags require --json before target-version validation or side mapping', async () => {
+  const cases = [
+    ['plan', ['--json-sql'], 'error: --json-sql requires --json\n'],
+    ['plan', ['--json-counts'], 'error: --json-counts requires --json\n'],
+    ['compare', ['--json-counts'], 'error: --json-counts requires --json\n'],
+    ['plan', ['--json-sql', '--target-version', '99'], 'error: --json-sql requires --json\n'],
+    ['plan', ['--json-counts', '--target-version', '99'], 'error: --json-counts requires --json\n'],
+    [
+      'compare',
+      ['--json-counts', '--target-version', '99'],
+      'error: --json-counts requires --json\n',
+    ],
+  ] as const;
+
+  for (const [command, flags, expected] of cases) {
+    const result = await runCli(command, ...flags);
+    assert.equal(result.stdout, '', flags.join(' '));
+    assert.equal(result.stderr, expected, flags.join(' '));
+    assert.equal(result.code, 1, flags.join(' '));
+  }
+});
+
+test('compare does not register --json-sql', async () => {
+  const result = await runCli('compare', '--json-sql');
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, "error: unknown option '--json-sql'\n");
+  assert.equal(result.code, 1);
 });
 
 test('a --json usage error leaves stdout empty and prints the usage line, exit 1', async () => {

@@ -555,6 +555,7 @@ function planInput(
   hazards: readonly Hazard[] = [],
   groups: readonly TransactionGroup[] = GROUPS,
   policyRefusal?: PolicyPhaseRefusal,
+  sql?: string,
 ): JsonDocumentInput {
   return {
     command: 'plan',
@@ -565,6 +566,7 @@ function planInput(
     groups,
     hazards,
     ...(policyRefusal === undefined ? {} : { policyRefusal }),
+    ...(sql === undefined ? {} : { sql }),
   };
 }
 
@@ -1090,6 +1092,118 @@ test('the plan document carries targetVersion, steps, groups and hazards and no 
   assert.equal(document.result.hazards.length, HAZARDS.length);
   assert.ok(!('sql' in document.result), 'the plan document must not embed rendered SQL');
   assert.ok(!JSON.stringify(document).includes('CREATE TABLE'), 'no rendered SQL leaked');
+});
+
+test('opt-in counts append defaultPrivileges after the four v1 counts, integer and 0 when absent', () => {
+  const side: JsonSideInput = {
+    ...DUMP_BASELINE,
+    model: { ...EMPTY_MODEL, defaultPrivileges: [DEFAULT_PRIVILEGE, DEFAULT_PRIVILEGE] },
+  };
+  const plain = buildJsonDocument(compareInput([], side, WORKSPACE_TARGET));
+  const counted = buildJsonDocument(compareInput([], side, WORKSPACE_TARGET), true);
+
+  assert.deepEqual(Object.keys(plain.sides.baseline.model), [
+    'tables',
+    'sequences',
+    'views',
+    'extensions',
+  ]);
+  assert.equal(
+    'defaultPrivileges' in plain.sides.baseline.model,
+    false,
+    'opt-in key absent by default',
+  );
+  assert.deepEqual(Object.keys(counted.sides.baseline.model), [
+    'tables',
+    'sequences',
+    'views',
+    'extensions',
+    'defaultPrivileges',
+  ]);
+  assert.deepEqual(Object.keys(counted.sides.target.model), [
+    'tables',
+    'sequences',
+    'views',
+    'extensions',
+    'defaultPrivileges',
+  ]);
+  assert.equal(counted.sides.baseline.model.defaultPrivileges, 2);
+  assert.equal(counted.sides.target.model.defaultPrivileges, 0, 'an absent collection counts as 0');
+  assert.ok(Number.isInteger(counted.sides.baseline.model.defaultPrivileges));
+  assert.ok(Number.isInteger(counted.sides.target.model.defaultPrivileges));
+  assert.ok(!JSON.stringify(counted).includes('"defaultPrivileges": null'));
+  assert.equal(counted.sides.baseline.model.tables, 0);
+  assert.equal(counted.sides.target.model.extensions, 0);
+});
+
+test('the count flag reaches both sides of a plan document', () => {
+  const counted = buildJsonDocument(planInput(), true);
+  assert.equal(counted.sides.baseline.model.defaultPrivileges, 0);
+  assert.equal(counted.sides.target.model.defaultPrivileges, 0);
+  assert.deepEqual(Object.keys(counted.sides.baseline.model), [
+    'tables',
+    'sequences',
+    'views',
+    'extensions',
+    'defaultPrivileges',
+  ]);
+  assert.equal('defaultPrivileges' in buildJsonDocument(planInput()).sides.target.model, false);
+});
+
+test('the plan result carries sql only when supplied, as the last key, verbatim', () => {
+  const sql = 'BEGIN;\nALTER TABLE public.widgets ADD COLUMN label text;\nCOMMIT;\n';
+  const document = buildJsonDocument(planInput(STEPS, HAZARDS, GROUPS, undefined, sql)) as Extract<
+    JsonDocument,
+    { command: 'plan' }
+  >;
+  assert.equal(document.command, 'plan');
+  assert.deepEqual(Object.keys(document.result), [
+    'targetVersion',
+    'steps',
+    'groups',
+    'hazards',
+    'sql',
+  ]);
+  assert.equal(document.result.sql, sql);
+  const bytes = stringifyJsonDocument(document);
+  assert.ok(bytes.indexOf('"sql"') > bytes.indexOf('"hazards"'), 'sql is the last result key');
+  assert.equal(bytes, `${JSON.stringify(document, null, 2)}\n`);
+
+  const empty = buildJsonDocument(planInput([], [], [], undefined, '')) as Extract<
+    JsonDocument,
+    { command: 'plan' }
+  >;
+  assert.deepEqual(Object.keys(empty.result), [
+    'targetVersion',
+    'steps',
+    'groups',
+    'hazards',
+    'sql',
+  ]);
+  assert.equal(empty.result.sql, '', "a zero-step plan carries the renderer's empty bytes");
+  assert.ok(stringifyJsonDocument(empty).includes('"sql": ""'));
+});
+
+test('sql follows policyRefusal when both opt-in keys are present', () => {
+  const refusal: PolicyPhaseRefusal = {
+    table: TABLE_ID,
+    policy: 'read_widgets',
+    addedIdentity: 'fresh_column',
+    removedIdentity: 'old_column',
+  };
+  const document = buildJsonDocument(
+    planInput(STEPS, HAZARDS, GROUPS, refusal, 'BEGIN;\n'),
+  ) as Extract<JsonDocument, { command: 'plan' }>;
+  assert.equal(document.command, 'plan');
+  assert.deepEqual(Object.keys(document.result), [
+    'targetVersion',
+    'steps',
+    'groups',
+    'hazards',
+    'policyRefusal',
+    'sql',
+  ]);
+  assert.equal(document.result.sql, 'BEGIN;\n');
 });
 
 test('the workspace is null when neither side used one and a dump path is present only for dumps', () => {

@@ -81,14 +81,18 @@ export type JsonDocumentInput =
       readonly hazards: readonly Hazard[];
       /** A plan the renderer will refuse, when one of its policies has no safe phase. */
       readonly policyRefusal?: PolicyPhaseRefusal;
+      /** The exact rendered Migration SQL bytes, present only under `plan --json-sql`. */
+      readonly sql?: string;
     };
 
-/** The four family counts, in the order `serializeModel` writes them. */
+/** The four v1 family counts in `serializeModel` order, plus the opt-in default-privilege count. */
 export interface JsonModelCounts {
   readonly tables: number;
   readonly sequences: number;
   readonly views: number;
   readonly extensions: number;
+  /** Emitted after `extensions` only under `--json-counts`; 0 when the model declares none. */
+  readonly defaultPrivileges?: number;
 }
 
 /** A side's provenance: `path` is present exactly for a dump, never for a workspace. */
@@ -137,7 +141,7 @@ export interface CompareJsonDocument extends JsonEnvelope {
   readonly result: { readonly changes: readonly object[] };
 }
 
-/** The plan document: semantic plan only; rendered SQL is deliberately not embedded. */
+/** The plan document: the semantic plan, with rendered SQL only under `plan --json-sql`. */
 export interface PlanJsonDocument extends JsonEnvelope {
   readonly command: 'plan';
   readonly result: {
@@ -146,6 +150,8 @@ export interface PlanJsonDocument extends JsonEnvelope {
     readonly groups: readonly JsonGroupDto[];
     readonly hazards: readonly object[];
     readonly policyRefusal?: JsonPolicyRefusalDto;
+    /** Omitted on refusal and unless requested; never `null`. */
+    readonly sql?: string;
   };
 }
 
@@ -163,15 +169,15 @@ export type JsonDocument = CompareJsonDocument | PlanJsonDocument;
  * Builds one document for `input`. Key insertion order is the documented one: the envelope first,
  * then the command-specific result. Empty arrays are kept, never dropped.
  */
-export function buildJsonDocument(input: JsonDocumentInput): JsonDocument {
+export function buildJsonDocument(input: JsonDocumentInput, includeCounts = false): JsonDocument {
   const envelope: JsonEnvelope = {
     schemaVersion: 1,
     command: input.command,
     schemamill: { version },
     workspace: workspaceOf(input),
     sides: {
-      baseline: mapSide(input.baseline),
-      target: mapSide(input.target),
+      baseline: mapSide(input.baseline, includeCounts),
+      target: mapSide(input.target, includeCounts),
     },
     diagnostics: {
       baseline: input.baseline.diagnostics.map(mapDiagnostic),
@@ -192,6 +198,7 @@ export function buildJsonDocument(input: JsonDocumentInput): JsonDocument {
           ...(input.policyRefusal === undefined
             ? {}
             : { policyRefusal: mapPolicyPhaseRefusal(input.policyRefusal) }),
+          ...(input.sql === undefined ? {} : { sql: input.sql }),
         },
       };
 }
@@ -215,18 +222,19 @@ function workspaceOf(input: JsonDocumentInput): { root: string } | null {
   return root === null ? null : { root };
 }
 
-function mapSide(side: JsonSideInput): JsonSideDto {
+function mapSide(side: JsonSideInput, includeCounts: boolean): JsonSideDto {
   return side.source === 'dump'
-    ? { source: 'dump', path: side.path, model: mapModelCounts(side.model) }
-    : { source: 'workspace', model: mapModelCounts(side.model) };
+    ? { source: 'dump', path: side.path, model: mapModelCounts(side.model, includeCounts) }
+    : { source: 'workspace', model: mapModelCounts(side.model, includeCounts) };
 }
 
-function mapModelCounts(model: Model): JsonModelCounts {
+function mapModelCounts(model: Model, includeCounts: boolean): JsonModelCounts {
   return {
     tables: model.tables.length,
     sequences: model.sequences.length,
     views: model.views.length,
     extensions: model.extensions.length,
+    ...(includeCounts ? { defaultPrivileges: model.defaultPrivileges?.length ?? 0 } : {}),
   };
 }
 

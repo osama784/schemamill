@@ -1,0 +1,19 @@
+# 0053 — Optional rendered SQL and default-privilege count in structured JSON
+
+**Date/Status:** 2026-12-05 · accepted
+
+**Context:** [ADR 0033](./0033-json-output-envelope.md) gave `compare --json` and `plan --json` one versioned envelope and fixed its versioning rule. It recorded two limits as named follow-ups: a side's `model` carried "four family counts only" (`:17`), and "The plan document carries the semantic plan, not the rendered SQL" (`:19`), while `plan` still called `renderSql` for validation so a refusal could not vanish under `--json`. [The structured-JSON plan](../plans/structured-json.md) named the same two follow-ups in D6 and in its Deferred section. [#309](https://github.com/osama784/schemamill/issues/309) closes both as strictly opt-in additions to the existing documents. Accepted ADRs are immutable, so this ADR records the additions without editing ADR 0033 or any other accepted record.
+
+**Decision:**
+
+1. **`--json-sql` on `plan` adds an optional `result.sql`.** The key carries the exact rendered Migration SQL bytes for the same input — the existing `renderSql` result the JSON branch already computes for validation, with no second renderer, no Export banner, and no normalization. A zero-step plan therefore yields the empty string, which is the renderer's exact output. The key is present only under `--json-sql`; it is absent by default and absent on a render refusal, where the existing document, stderr line, and exit 1 stay byte-identical so the field never carries bytes the renderer refused. Both paths keep calling `renderSql` for validation whether or not the flag is set.
+
+2. **`--json-counts` on `compare` and `plan` adds an optional integer `sides.*.model.defaultPrivileges`.** It counts the modeled `Model.defaultPrivileges` collection, is `0` when that collection is absent, and is never `null`. The key is inserted after the four v1 counts — `tables`, `sequences`, `views`, `extensions` — and is omitted from the document unless `--json-counts` is set: optional in the document, not a nullable value. It is a plain `.length` count with no identity or comparison semantics and no new modeled family.
+
+3. **No version bump; Export stays bare.** Neither addition bumps `schemaVersion`, which stays `1`: both keys are optional in the document, so [ADR 0033](./0033-json-output-envelope.md):23's additive-optional rule applies, and consumers must ignore unknown keys. `export --format json` stays bare canonical model bytes with no envelope or version under [ADR 0023](./0023-export-projects-the-model.md); neither flag applies to it.
+
+**Consequences:** Machine consumers can ask for the rendered SQL and the fifth family count without taking bytes they did not request. Default stdout bytes, human output, stderr wording, exit codes, the four v1 counts' order and meaning, and `schemaVersion: 1` are unchanged; the new keys are strictly opt-in, so older consumers ignore them under the additive rule. There is no canonical-model, workspace, SQL, or Migration-plan change: `result.sql` reuses the existing renderer and `model.defaultPrivileges` reuses an existing modeled collection's length, so no identity, diff, hazard, or live-scene behavior moves. A consumer that needs the SQL without the flag still runs `plan` without `--json`.
+
+**Rollback:** Revert the commits; the two flags and their optional keys disappear, default bytes and refusals return unchanged, and no stored data or SQL needs migration. Accepted ADRs are immutable, so undoing this partial supersession requires a new ADR, not an edit to ADR 0033, ADR 0032, or this record.
+
+**Supersedes:** [ADR 0033](./0033-json-output-envelope.md):17's "four family counts only" clause and :19's "plan document carries the semantic plan, not the rendered SQL" clause only — now delivered by this ADR; the rest of ADR 0033 stands, and all other accepted ADRs are untouched.
