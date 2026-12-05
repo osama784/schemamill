@@ -15,7 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
 import {
@@ -190,6 +190,35 @@ function observedHandle(handle: WriterFileHandle, tag: string, calls: string[]):
 /** An error carrying an errno code, for fault injection through the seam. */
 function codedError(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code });
+}
+
+/** Injects an errno failure at one ancestor marker through the writer seam. */
+function patchAncestorStat(t: TestContext, marker: string, code: string, text: string): void {
+  const original = writerFs.stat;
+  patchWriterFs(t, {
+    stat: async (path) => {
+      if (path === marker) throw codedError(code, text);
+      return await original(path);
+    },
+  });
+}
+
+/** Pins an init refusal under an injected ancestor-marker errno, with no workspace created. */
+async function assertAncestorRefusal(t: TestContext, errno: 'EACCES' | 'EPERM'): Promise<void> {
+  const dir = await fixtureDir(t);
+  const ancestorMarker = join(dir, WORKSPACE_DIR_NAME);
+  await mkdir(ancestorMarker);
+  const target = join(dir, 'workspace');
+  await mkdir(target);
+  const text = `simulated ${errno} on ancestor marker`;
+  patchAncestorStat(t, ancestorMarker, errno, text);
+
+  const diagnostic = await initFail(target);
+
+  assert.equal(diagnostic.code, 'workspace-ancestor-inaccessible');
+  assert.equal(diagnostic.message, `cannot access ${ancestorMarker}: ${text}`);
+  await assert.rejects(stat(join(target, WORKSPACE_DIR_NAME)), { code: 'ENOENT' });
+  await assert.rejects(stat(modelPath(target)), { code: 'ENOENT' });
 }
 
 /** The minimal valid table payload; `overrides` replace its fields. */
@@ -372,6 +401,68 @@ test('resolveWorkspace reports a marker without a model file', async (t) => {
 
   assert.equal(diagnostic.code, 'workspace-model-missing');
   assert.equal(diagnostic.message, `no model file at ${modelPath(dir)}`);
+});
+
+/**
+ * D4 lexical-resolution guards: GREEN-from-start checks of shipped `path.resolve`/`join`/`dirname`
+ * semantics, not mutation kills. They run on the Linux CI runners; a backslash is a literal
+ * filename character there, so mixed separators are deliberately not used as Windows evidence.
+ * Drive letters, UNC starts, case-insensitive matching, trailing dots/spaces and reserved names
+ * stay open — none is changed or claimed here.
+ */
+test('resolveWorkspace resolves a relative start to the same root as its absolute form', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, {
+    tables: [minimalTable('public', 'relative')],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+  const relativeStart = relative(process.cwd(), dir);
+
+  const fromRelative = await resolveOk(relativeStart);
+  const fromAbsolute = await resolveOk(dir);
+
+  assert.equal(fromRelative.root, dir);
+  assert.equal(fromRelative.root, fromAbsolute.root);
+  assert.deepStrictEqual(fromRelative.model, fromAbsolute.model);
+});
+
+test('resolveWorkspace resolves a nested start path to the nearest workspace root', async (t) => {
+  const dir = await fixtureDir(t);
+  const inner = join(dir, 'inner');
+  const nested = join(inner, 'a', 'b', 'c');
+  await mkdir(nested, { recursive: true });
+  const innerModel: Model = {
+    tables: [minimalTable('public', 'inner')],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+  await writeWorkspace(dir, EMPTY_MODEL_BYTES);
+  await writeWorkspace(inner, serializeModel(innerModel));
+
+  const resolved = await resolveOk(nested);
+
+  assert.equal(resolved.root, inner);
+  assert.deepStrictEqual(resolved.model, innerModel);
+});
+
+test('resolveWorkspace resolves a start path with a trailing separator to the same root', async (t) => {
+  const dir = await fixtureDir(t);
+  await initWithModel(dir, {
+    tables: [minimalTable('public', 'trailing')],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+
+  const fromTrailingSeparator = await resolveOk(`${dir}${sep}`);
+  const fromPlainPath = await resolveOk(dir);
+
+  assert.equal(fromTrailingSeparator.root, fromPlainPath.root);
+  assert.equal(fromTrailingSeparator.root, dir);
+  assert.deepStrictEqual(fromTrailingSeparator.model, fromPlainPath.model);
 });
 
 test('resolveWorkspace reports an unreadable model file with the path and the reason', async (t) => {
@@ -1901,6 +1992,28 @@ test('initWorkspace refuses a directory inside an existing workspace', async (t)
 
   assert.equal(diagnostic.code, 'workspace-inside-workspace');
   assert.equal(diagnostic.message, `${nested} is inside the workspace at ${dir}`);
+});
+
+test('initWorkspace refuses an EACCES ancestor marker without creating a workspace', async (t) => {
+  await assertAncestorRefusal(t, 'EACCES');
+});
+
+test('initWorkspace refuses an EPERM ancestor marker without creating a workspace', async (t) => {
+  await assertAncestorRefusal(t, 'EPERM');
+});
+
+test('initWorkspace still swallows a non-permission ancestor stat error', async (t) => {
+  const dir = await fixtureDir(t);
+  // No real marker: the injected ELOOP is the only reason the walk could stop.
+  const ancestorMarker = join(dir, WORKSPACE_DIR_NAME);
+  const target = join(dir, 'workspace');
+  await mkdir(target);
+  patchAncestorStat(t, ancestorMarker, 'ELOOP', 'simulated ELOOP on ancestor marker');
+
+  const root = await initOk(target);
+
+  assert.equal(root, target);
+  assert.equal(await readFile(modelPath(target), 'utf8'), EMPTY_MODEL_BYTES);
 });
 
 test('initWorkspace allows a workspace that contains another', async (t) => {

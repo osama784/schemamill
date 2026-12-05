@@ -86,6 +86,8 @@ export const WORKSPACE_MODEL_FILE_NAME = 'model.json';
  * - `workspace-target-not-directory` — init's target exists but is not a directory;
  * - `workspace-already-exists` — init's target already holds a `.schemamill` marker;
  * - `workspace-inside-workspace` — init's target sits inside an existing workspace;
+ * - `workspace-ancestor-inaccessible` — init's ancestor marker could not be inspected because
+ *   of EACCES or EPERM;
  * - `workspace-io` — init could not create the target, the marker, or the model file, or a
  *   write could not update an existing model file.
  */
@@ -99,6 +101,7 @@ export type WorkspaceDiagnosticCode =
   | 'workspace-target-not-directory'
   | 'workspace-already-exists'
   | 'workspace-inside-workspace'
+  | 'workspace-ancestor-inaccessible'
   | 'workspace-io';
 
 /** One workspace failure: a stable code and a factual, path-naming message. */
@@ -208,7 +211,10 @@ export async function writeWorkspaceModel(
  *
  * The target is created when absent (recursively). An existing `.schemamill` refuses with a
  * repair hint, and the nearest ancestor holding a `.schemamill` directory refuses nesting —
- * a workspace containing another is allowed, since nearest-wins decides resolution. The
+ * a workspace containing another is allowed, since nearest-wins decides resolution. An ancestor
+ * marker that cannot be inspected because of EACCES or EPERM is refused with
+ * `workspace-ancestor-inaccessible` rather than treated as absent; every other inspection
+ * failure in the ancestor walk remains ignored. The
  * marker is claimed with an atomic `mkdir`, so racing inits cannot both win; a crash between
  * the marker and the model leaves a marker without a model, which resolution reports as
  * `workspace-model-missing` and `init` repairs after `remove <target>/.schemamill`. A failed
@@ -254,10 +260,11 @@ export async function initWorkspace(
   if (markerPresent) return alreadyExists(target, marker);
 
   const ancestor = await findAncestorWorkspace(target);
-  if (ancestor !== undefined) {
+  if (!ancestor.ok) return ancestor;
+  if (ancestor.root !== undefined) {
     return failure(
       'workspace-inside-workspace',
-      `${target} is inside the workspace at ${ancestor}`,
+      `${target} is inside the workspace at ${ancestor.root}`,
     );
   }
 
@@ -382,6 +389,8 @@ export const writerFs = {
     await rm(path, { force: true });
   },
   lstat: async (path: string): Promise<Stats> => await lstat(path),
+  /** Follows symlinks when inspecting an ancestor marker during init. */
+  stat: async (path: string): Promise<Stats> => await stat(path),
   readdir: async (path: string): Promise<string[]> => await readdir(path),
 };
 
@@ -510,22 +519,35 @@ function alreadyExists(
   );
 }
 
+/** The ancestor walk's outcome: a marker's root, no marker, or an unreadable marker. */
+type AncestorResult =
+  | { readonly ok: true; readonly root: string | undefined }
+  | { readonly ok: false; readonly diagnostic: WorkspaceDiagnostic };
+
 /**
  * The nearest ancestor of `target` holding a `.schemamill` directory, or `undefined`. Only
- * ancestors are checked — a workspace may contain another — and a non-directory entry or a
- * stat failure on an ancestor does not block init.
+ * ancestors are checked — a workspace may contain another — and a non-directory entry or an
+ * absent marker does not block init. EACCES or EPERM on an ancestor marker stops the walk with
+ * `workspace-ancestor-inaccessible`; every other inspection failure is swallowed.
  */
-async function findAncestorWorkspace(target: string): Promise<string | undefined> {
+async function findAncestorWorkspace(target: string): Promise<AncestorResult> {
   let ancestor = dirname(target);
   for (;;) {
     const marker = join(ancestor, WORKSPACE_DIR_NAME);
     try {
-      if ((await stat(marker)).isDirectory()) return ancestor;
-    } catch {
-      // A marker that cannot be inspected does not make the target nested.
+      if ((await writerFs.stat(marker)).isDirectory()) return { ok: true, root: ancestor };
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === 'EACCES' || code === 'EPERM') {
+        return failure(
+          'workspace-ancestor-inaccessible',
+          `cannot access ${marker}: ${reason(error)}`,
+        );
+      }
+      // An absent marker — or any other inspection failure — does not make the target nested.
     }
     const parent = dirname(ancestor);
-    if (parent === ancestor) return undefined;
+    if (parent === ancestor) return { ok: true, root: undefined };
     ancestor = parent;
   }
 }

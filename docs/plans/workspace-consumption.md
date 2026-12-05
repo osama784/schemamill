@@ -37,11 +37,12 @@
 
 Usage errors are validated before any filesystem access and emitted through commander's error machinery in the pinned shape: the `error: …` message on stderr, exit 1, empty stdout.
 
-**The failure mapping.** Six of the ten `WorkspaceDiagnostic` codes can surface; `workspace-target-not-directory`, `workspace-already-exists`, and `workspace-inside-workspace` are `init`-only, while `workspace-io` surfaces from `init` or the public writer ([#120](https://github.com/osama784/schemamill/issues/120); [workspace-writer.md](./workspace-writer.md)), which this CLI does not call. Each prints exactly one `schemamill: <message>` line on stderr — core's diagnostic verbatim — and exits 1 with empty stdout: the failure precedes any output, even when an import could otherwise have proceeded. The six, with the construction each pin uses:
+**The failure mapping.** Seven of the eleven `WorkspaceDiagnostic` codes can surface; `workspace-target-not-directory`, `workspace-already-exists`, `workspace-inside-workspace`, and `workspace-ancestor-inaccessible` are `init`-only, while `workspace-io` surfaces from `init` or the public writer ([#120](https://github.com/osama784/schemamill/issues/120); [workspace-writer.md](./workspace-writer.md)), which this CLI does not call. Each prints exactly one `schemamill: <message>` line on stderr — core's diagnostic verbatim — and exits 1 with empty stdout: the failure precedes any output, even when an import could otherwise have proceeded. The seven, with the construction each pin uses:
 
 - `workspace-not-found` — no marker up to the filesystem root; the message names the start path.
 - `workspace-marker-invalid` — `.schemamill` exists but is not a directory (a regular file pins it).
 - `workspace-inaccessible` — the marker cannot be inspected; a self-referential `.schemamill` symlink (ELOOP) pins it.
+- `workspace-ancestor-inaccessible` — `init`-only: an ancestor `.schemamill` marker cannot be inspected because of EACCES or EPERM; the CLI's `init` is its path to the surface, with no CLI spawn pin because the target stat runs first in `initWorkspace` ([#310](https://github.com/osama784/schemamill/issues/310)).
 - `workspace-model-missing` — the marker directory holds no `model.json`.
 - `workspace-model-unreadable` — `model.json` exists but cannot be read; a directory in its place (EISDIR) pins it.
 - `workspace-model-invalid` — the model file does not parse or validate as a model; corrupt JSON and an unknown field each pin it.
