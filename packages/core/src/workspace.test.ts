@@ -192,6 +192,35 @@ function codedError(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code });
 }
 
+/** Injects an errno failure at one ancestor marker through the writer seam. */
+function patchAncestorStat(t: TestContext, marker: string, code: string, text: string): void {
+  const original = writerFs.stat;
+  patchWriterFs(t, {
+    stat: async (path) => {
+      if (path === marker) throw codedError(code, text);
+      return await original(path);
+    },
+  });
+}
+
+/** Pins an init refusal under an injected ancestor-marker errno, with no workspace created. */
+async function assertAncestorRefusal(t: TestContext, errno: 'EACCES' | 'EPERM'): Promise<void> {
+  const dir = await fixtureDir(t);
+  const ancestorMarker = join(dir, WORKSPACE_DIR_NAME);
+  await mkdir(ancestorMarker);
+  const target = join(dir, 'workspace');
+  await mkdir(target);
+  const text = `simulated ${errno} on ancestor marker`;
+  patchAncestorStat(t, ancestorMarker, errno, text);
+
+  const diagnostic = await initFail(target);
+
+  assert.equal(diagnostic.code, 'workspace-ancestor-inaccessible');
+  assert.equal(diagnostic.message, `cannot access ${ancestorMarker}: ${text}`);
+  await assert.rejects(stat(join(target, WORKSPACE_DIR_NAME)), { code: 'ENOENT' });
+  await assert.rejects(stat(modelPath(target)), { code: 'ENOENT' });
+}
+
 /** The minimal valid table payload; `overrides` replace its fields. */
 function tablePayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -1901,6 +1930,28 @@ test('initWorkspace refuses a directory inside an existing workspace', async (t)
 
   assert.equal(diagnostic.code, 'workspace-inside-workspace');
   assert.equal(diagnostic.message, `${nested} is inside the workspace at ${dir}`);
+});
+
+test('initWorkspace refuses an EACCES ancestor marker without creating a workspace', async (t) => {
+  await assertAncestorRefusal(t, 'EACCES');
+});
+
+test('initWorkspace refuses an EPERM ancestor marker without creating a workspace', async (t) => {
+  await assertAncestorRefusal(t, 'EPERM');
+});
+
+test('initWorkspace still swallows a non-permission ancestor stat error', async (t) => {
+  const dir = await fixtureDir(t);
+  // No real marker: the injected ELOOP is the only reason the walk could stop.
+  const ancestorMarker = join(dir, WORKSPACE_DIR_NAME);
+  const target = join(dir, 'workspace');
+  await mkdir(target);
+  patchAncestorStat(t, ancestorMarker, 'ELOOP', 'simulated ELOOP on ancestor marker');
+
+  const root = await initOk(target);
+
+  assert.equal(root, target);
+  assert.equal(await readFile(modelPath(target), 'utf8'), EMPTY_MODEL_BYTES);
 });
 
 test('initWorkspace allows a workspace that contains another', async (t) => {
