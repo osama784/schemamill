@@ -82,6 +82,7 @@ import type {
   View,
   ViewCheckOption,
   ViewDependency,
+  ViewIdentity,
   ViewOutputColumn,
 } from '@schemamill/core';
 import { canonicalIntType, effectiveIdentity, effectiveSequence } from '@schemamill/core';
@@ -451,6 +452,7 @@ SELECT json_build_object(
         namespace.nspname AS schema,
         relation.relname AS "tableName",
         index_relation.relname AS "indexName",
+        relation.relkind = 'm' AS materialized,
         pg_catalog.pg_get_indexdef(index_relation.oid) AS definition,
         index.indisvalid AS valid,
         index.indisready AS ready,
@@ -467,7 +469,7 @@ SELECT json_build_object(
       )
       LEFT JOIN pg_catalog.pg_tablespace AS tablespace
         ON tablespace.oid = index_relation.reltablespace
-      WHERE relation.relkind = 'r'
+      WHERE relation.relkind IN ('r', 'm')
         AND NOT relation.relispartition
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
@@ -799,6 +801,8 @@ interface IndexRow {
   readonly schema: string;
   readonly tableName: string;
   readonly indexName: string;
+  /** The owner discriminator: true for a materialized-view parent, false for an ordinary table. */
+  readonly materialized: boolean;
   readonly valid: boolean;
   readonly ready: boolean;
   readonly tablespace: string | null;
@@ -1105,26 +1109,59 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
     tableNotNull.push(row);
   }
 
+  const viewsByKey = new Map<string, ViewRow>();
+  for (const row of viewRows) {
+    viewsByKey.set(tableKey(row.schema, row.name), row);
+  }
+
   const indexesByTable = new Map<string, IndexRow[]>();
+  const indexesByView = new Map<string, IndexRow[]>();
   const indexIdentities = new Set<string>();
   for (const row of indexRows) {
     const key = tableKey(row.schema, row.tableName);
-    requireOrdinaryTable(tablesByKey, key, row.schema, row.tableName, 'index row');
+    const viewRow = viewsByKey.get(key);
+    const ownedByView = row.materialized || viewRow?.materialized === true;
+    if (ownedByView) {
+      if (viewRow === undefined) {
+        throw new Error(
+          `catalog payload: index row for "${row.schema}.${row.tableName}" references an unknown materialized view`,
+        );
+      }
+      if (!viewRow.materialized) {
+        throw new Error(
+          `catalog payload: index row for "${row.schema}.${row.tableName}" belongs to a plain view, not a materialized view`,
+        );
+      }
+    } else {
+      requireOrdinaryTable(tablesByKey, key, row.schema, row.tableName, 'index row');
+    }
     const identityKey = tableKey(row.schema, row.indexName);
     if (indexIdentities.has(identityKey)) {
       throw new Error(`catalog payload: duplicate index "${row.schema}.${row.indexName}"`);
     }
     indexIdentities.add(identityKey);
-    const tableIndexes = indexesByTable.get(key);
-    if (tableIndexes === undefined) {
-      indexesByTable.set(key, [row]);
+    const ownerIndexes = ownedByView ? indexesByView : indexesByTable;
+    const indexes = ownerIndexes.get(key);
+    if (indexes === undefined) {
+      ownerIndexes.set(key, [row]);
       continue;
     }
-    tableIndexes.push(row);
+    indexes.push(row);
   }
 
   const sequenceMapping = mapSequences(sequenceRows, tablesByKey, columnsByTable);
-  const modelViews = [...viewRows].sort(compareViewRows).map(viewFromRow);
+  const viewIndexFindings: IndexFinding[] = [];
+  const modelViews = [...viewRows].sort(compareViewRows).map((row) => {
+    const identity: ViewIdentity = { schema: row.schema, name: row.name };
+    const indexRowsForView = indexesByView.get(tableKey(row.schema, row.name));
+    let indexes: Index[] | undefined;
+    if (indexRowsForView !== undefined) {
+      const mapped = mapIndexRows(indexRowsForView, 'view');
+      viewIndexFindings.push(...mapped.findings);
+      indexes = canonicalizeIndexNames(identity, mapped.namedIndexes).sort(compareIndexes);
+    }
+    return viewFromRow(row, indexes);
+  });
   const modelExtensions = extensionRows
     .filter((row) => BigInt(row.oid) > LAST_BUILT_IN_EXTENSION_OID)
     .sort(compareExtensionRows)
@@ -1273,60 +1310,10 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
       ...(exclusionConstraints.length === 0 ? {} : { exclusionConstraints }),
     });
 
-    const tableIndexRows = [...(indexesByTable.get(tableKey(row.schema, row.name)) ?? [])].sort(
-      compareIndexRowNames,
+    const { namedIndexes, findings: indexFindings } = mapIndexRows(
+      indexesByTable.get(tableKey(row.schema, row.name)) ?? [],
+      'table',
     );
-    const namedIndexes: NamedIndex[] = [];
-    const indexFindings: IndexFinding[] = [];
-    for (const indexRow of tableIndexRows) {
-      const indexObject = `${indexRow.schema}.${indexRow.indexName}`;
-      if (!indexRow.valid || !indexRow.ready) {
-        indexFindings.push({
-          indexName: indexRow.indexName,
-          diagnostic: {
-            kind: 'skip',
-            code: 'unsupported-statement',
-            object: indexObject,
-            message: `index ${indexObject} is not valid and ready; invalid indexes are not represented yet`,
-          },
-        });
-        continue;
-      }
-      const envelope = classifyIndexEnvelope(indexRow.create, indexRow.definition, 'table');
-      if (envelope.kind === 'skip') {
-        indexFindings.push({
-          indexName: indexRow.indexName,
-          diagnostic: {
-            kind: 'skip',
-            code: 'unsupported-statement',
-            object: indexObject,
-            message: `skipped CREATE INDEX ${indexObject} (${envelope.reason})`,
-          },
-        });
-        continue;
-      }
-      if (indexRow.tablespace !== null) {
-        indexFindings.push({
-          indexName: indexRow.indexName,
-          diagnostic: {
-            kind: 'flag',
-            code: 'unsupported-attribute',
-            object: indexObject,
-            message: `index ${indexObject} is on tablespace ${indexRow.tablespace}; tablespaces are not represented yet`,
-          },
-        });
-      }
-      namedIndexes.push({
-        indexName: indexRow.indexName,
-        index: {
-          unique: envelope.unique,
-          columns: envelope.columns,
-          ...(envelope.include === undefined ? {} : { include: envelope.include }),
-          ...(envelope.where === undefined ? {} : { where: envelope.where }),
-          ...(indexRow.comment === null ? {} : { comment: indexRow.comment }),
-        },
-      });
-    }
     indexFindings.push(...consumedIndexComments);
     indexFindings.sort(compareIndexRowNames);
     diagnostics.push(...indexFindings.map((finding) => finding.diagnostic));
@@ -1373,6 +1360,7 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
   }
 
   diagnostics.push(...sequenceMapping.diagnostics);
+  diagnostics.push(...viewIndexFindings.map((finding) => finding.diagnostic));
 
   return {
     ...(detected.detectedMajor === undefined ? {} : { detectedMajor: detected.detectedMajor }),
@@ -1619,12 +1607,77 @@ function sequenceFromRow(row: SequenceRow, ownedBy?: SequenceOwner): Sequence {
 }
 
 /**
+ * One owner's index rows in stored-name order: the named model indexes beside the diagnostics
+ * they raise. Tables and materialized views share this path; only the envelope's owner kind
+ * differs, so both keep the valid/ready skip, the tablespace flag while the index is still
+ * modeled, and the comment copied onto the modeled index.
+ */
+function mapIndexRows(
+  rows: readonly IndexRow[],
+  ownerKind: 'table' | 'view',
+): { readonly namedIndexes: NamedIndex[]; readonly findings: IndexFinding[] } {
+  const namedIndexes: NamedIndex[] = [];
+  const findings: IndexFinding[] = [];
+  for (const indexRow of [...rows].sort(compareIndexRowNames)) {
+    const indexObject = `${indexRow.schema}.${indexRow.indexName}`;
+    if (!indexRow.valid || !indexRow.ready) {
+      findings.push({
+        indexName: indexRow.indexName,
+        diagnostic: {
+          kind: 'skip',
+          code: 'unsupported-statement',
+          object: indexObject,
+          message: `index ${indexObject} is not valid and ready; invalid indexes are not represented yet`,
+        },
+      });
+      continue;
+    }
+    const envelope = classifyIndexEnvelope(indexRow.create, indexRow.definition, ownerKind);
+    if (envelope.kind === 'skip') {
+      findings.push({
+        indexName: indexRow.indexName,
+        diagnostic: {
+          kind: 'skip',
+          code: 'unsupported-statement',
+          object: indexObject,
+          message: `skipped CREATE INDEX ${indexObject} (${envelope.reason})`,
+        },
+      });
+      continue;
+    }
+    if (indexRow.tablespace !== null) {
+      findings.push({
+        indexName: indexRow.indexName,
+        diagnostic: {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: indexObject,
+          message: `index ${indexObject} is on tablespace ${indexRow.tablespace}; tablespaces are not represented yet`,
+        },
+      });
+    }
+    namedIndexes.push({
+      indexName: indexRow.indexName,
+      index: {
+        unique: envelope.unique,
+        columns: envelope.columns,
+        ...(envelope.include === undefined ? {} : { include: envelope.include }),
+        ...(envelope.where === undefined ? {} : { where: envelope.where }),
+        ...(indexRow.comment === null ? {} : { comment: indexRow.comment }),
+      },
+    });
+  }
+  return { namedIndexes, findings };
+}
+
+/**
  * One view row as the model spells it: `pg_get_viewdef`'s statement terminator dropped and
  * the body whitespace-normalized with the dump importer's canonicalizer, so both sides of the
- * import congruence agree. `checkOption` and `comment` are present exactly when the catalog
- * states them, never as undefined keys.
+ * import congruence agree. `indexes` is present only when the view owned index rows; ordinary
+ * views and index-less materialized views keep no field. `checkOption` and `comment` are present
+ * exactly when the catalog states them, never as undefined keys.
  */
-function viewFromRow(row: ViewRow): View {
+function viewFromRow(row: ViewRow, indexes?: readonly Index[]): View {
   return {
     schema: row.schema,
     name: row.name,
@@ -1636,6 +1689,7 @@ function viewFromRow(row: ViewRow): View {
     ...(row.dependsOn === undefined || row.dependsOn.length === 0
       ? {}
       : { dependsOn: row.dependsOn.map((dependency) => ({ ...dependency })) }),
+    ...(indexes === undefined ? {} : { indexes: [...indexes] }),
     ...(row.checkOption === null ? {} : { checkOption: row.checkOption }),
     ...(row.comment === null ? {} : { comment: row.comment }),
   };
@@ -2767,13 +2821,17 @@ function parseNotNullConstraintRow(value: unknown, path: string): NotNullConstra
   };
 }
 
-/** An `indexes` row, validated field by field, with its definition parsed. */
+/**
+ * An `indexes` row, validated field by field, with its definition parsed. The live read always
+ * projects the owner discriminator; recorded payloads written before it default to a table owner.
+ */
 async function parseIndexRow(value: unknown, path: string): Promise<IndexRow> {
   const row = expectObject(value, path);
   expectFields(row, path, [
     'schema',
     'tableName',
     'indexName',
+    'materialized',
     'definition',
     'valid',
     'ready',
@@ -2785,6 +2843,7 @@ async function parseIndexRow(value: unknown, path: string): Promise<IndexRow> {
     schema: expectString(row, path, 'schema'),
     tableName: expectString(row, path, 'tableName'),
     indexName: expectString(row, path, 'indexName'),
+    materialized: row.materialized === undefined ? false : expectBoolean(row, path, 'materialized'),
     valid: expectBoolean(row, path, 'valid'),
     ready: expectBoolean(row, path, 'ready'),
     tablespace: expectNullableString(row, path, 'tablespace'),
