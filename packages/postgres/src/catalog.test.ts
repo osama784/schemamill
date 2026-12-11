@@ -2819,6 +2819,61 @@ test('skips out-of-envelope indexes with the pinned grammar', async () => {
   }
 });
 
+test('maps a matview-owned index into model.views with its conventional name stripped', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [viewRow('public', 'mv', { materialized: true })],
+      indexes: [index('public', 'mv', 'mv_id_idx', definition('public', 'mv', 'mv_id_idx', 'id'))],
+    }),
+  );
+
+  assert.deepEqual(read.model.views[0]?.indexes, [{ unique: false, columns: ['id'] }]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('skips a matview index outside the view envelope with the importer reason', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [viewRow('public', 'mv', { materialized: true })],
+      indexes: [
+        index(
+          'public',
+          'mv',
+          'mv_expr_idx',
+          'CREATE INDEX mv_expr_idx ON public.mv USING btree ((id + 1))',
+        ),
+        index(
+          'public',
+          'mv',
+          'mv_include_idx',
+          'CREATE INDEX mv_include_idx ON public.mv USING btree (id) INCLUDE (label)',
+        ),
+      ],
+    }),
+  );
+
+  // The importer's view envelope refuses INCLUDE and expression elements whole; the catalog
+  // read names each skip with the same fully qualified grammar it uses for table indexes.
+  assert.deepEqual(read.model.views[0]?.indexes, []);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.mv_expr_idx',
+      message: 'skipped CREATE INDEX public.mv_expr_idx (expression element)',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.mv_include_idx',
+      message: 'skipped CREATE INDEX public.mv_include_idx (INCLUDE)',
+    },
+  ]);
+  for (const diagnostic of read.diagnostics) {
+    assert.equal('position' in diagnostic, false, 'introspection diagnostics carry no position');
+  }
+});
+
 test('catalog and dump imports agree on expression, partial, and covering index shapes', async () => {
   const clauses = [
     ['t_expr_idx', 'lower(b)', ''],
