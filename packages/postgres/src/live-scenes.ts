@@ -6849,6 +6849,7 @@ const viewRoundTripScene = (): LiveScene => {
               )}`,
       },
     ],
+    introspection: { assert: 'matches-import' },
     introspectionIgnore: ['view.columns', 'view.dependsOn'],
   };
 };
@@ -6862,7 +6863,7 @@ const viewRoundTripScene = (): LiveScene => {
  * without confusing it with the rewrite target. Both dumps describe a database that ends in the
  * target state, so `importChecks` pin the exact imported index inventory on each side and
  * `crossImportChecks` compare the two server-derived imports rather than a catalog read, whose
- * index coverage is table-scoped.
+ * `view.columns` and `view.dependsOn` the scene ignores.
  */
 const matviewIndexRoundTripScene = (): LiveScene => {
   const baseline: Model = {
@@ -7069,6 +7070,7 @@ const matviewIndexRoundTripScene = (): LiveScene => {
         },
       },
     ],
+    introspection: { assert: 'matches-import' },
     introspectionIgnore: ['view.columns', 'view.dependsOn'],
   };
 };
