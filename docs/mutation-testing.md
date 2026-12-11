@@ -23,6 +23,8 @@ From the repo root:
 
 Both scripts also exist directly on `packages/core` as `mutation` and `mutation:check`. Reports land in `packages/core/reports/mutation/` (`mutation.json` for machines, `mutation.html` for a browser); the incremental cache is `packages/core/reports/stryker-incremental.json`; both are gitignored, and CI always runs cold. The scoped check writes its own report to `packages/core/reports/mutation/check.json`.
 
+**Windows.** The scoped `pnpm mutation:check` is runnable on Windows. `packages/core/scripts/mutation-sanity.mjs` selects the pnpm launcher with a small exported `pnpmInvocation` helper: a JS `npm_execpath` runs through `process.execPath`, a native launcher path runs directly, `pnpm.cmd` with `shell: true` is the win32 fallback, and bare `pnpm` is the fallback elsewhere. The spawn site adds `windowsHide: true` so the child Stryker process does not open a console window. All four launch-selection branches are pinned by descriptor tests in `packages/core/scripts/mutation-sanity.test.mjs`; those tests prove launch selection, not a real spawn. This is the scoped sanity check only — the full `pnpm mutation:core` run is not claimed as verified on Windows, and Ubuntu CI remains its venue.
+
 **Memory-constrained machines.** Stryker's default concurrency is `cpuCount - 1` above four cores and `cpuCount` at four or fewer; on a small VM that is more Node processes than the machine can hold, and a full run can exhaust memory before it writes a report. The documented `pnpm mutation:core` invocation stays the CI contract, but local runs on constrained machines should cap the workers — from `packages/core`, `node_modules/.bin/stryker run --concurrency 2` — which also approximates CI wall-clock: GitHub's four-vCPU runner runs a concurrency of 4, split by the typescript checker into two checker and two test-runner processes. Observed 2026-10-07 on the 8 GiB / 20-vCPU WSL2 dev VM: two default-concurrency runs collapsed the host under memory pressure before a report was written; the same run at `--concurrency 2` finished in about 15 minutes. `pnpm mutation:check` now caps its derived config's `concurrency` at 2 for the same reason, so the cheap targeted audit cannot exhaust a constrained VM; a test asserts the cap unconditionally before the scoped Stryker run. `pnpm mutation:core` stays the documented CI contract and is unchanged.
 
 ## Scoping a run
@@ -96,6 +98,12 @@ A copy outside the repo does not work for this: the test imports its sibling mod
 - **Triggers:** pull requests into `dev` or `main` touching `packages/core/**`, the root manifests, the lockfile, or the workflow itself; `workflow_dispatch`; and a weekly `schedule` (Mondays 06:00 UTC). The schedule and dispatch triggers arm only once the file is on the default branch (`main`); a PR runs its own copy of the workflow before that.
 - **Job:** `mutation (core)` on `ubuntu-24.04`, Node 24, `timeout-minutes: 60`. It runs `pnpm install --frozen-lockfile`, then `pnpm mutation:check`, then `pnpm mutation:core`, and uploads `packages/core/reports/` as the `mutation-report` artifact (`if-no-files-found: error`, retained 14 days).
 - **Tighten later:** the 60-minute timeout is a stated budget, not a measurement; the first full run's wall-clock is recorded on the slice's tracker issue, and the timeout tightens from that evidence.
+
+### Recorded CI diagnosis (2026-11-26)
+
+The 2026-11-26 `mutation (core)` job was not deadlocked. Step-level records for run `45868967347` / job `140079078921` show setup ending at 17:35:45Z and one `Full mutation run` step running continuously from 17:35:45Z to 18:05:44Z and succeeding in 29m58s. The check-run record (`output: {title: null, summary: null, text: null}`) carried no title, summary, or text, which explains why the Checks view offered no log/details blob while live job logs existed — the symptom was an empty check-run summary, not a stalled process. Later `mutation (core)` jobs on #303, #306, and #313 were `cancelled` by the `timeout-minutes: 60` budget at 91–97% progress as mutant counts grew from 4219 to 6724: budget exhaustion, not a deadlock.
+
+No deadlock was reproduced, so no spawn timeout or workflow change was made on the strength of it. Shortening the run and reconsidering a score gate stay deferred to [#82](https://github.com/osama784/schemamill/issues/82).
 
 ## Survivor triage
 
