@@ -96,6 +96,27 @@ export function buildDerivedConfig(config, { mutateScope, reportRelativePath }) 
   };
 }
 
+/**
+ * Choose how to launch pnpm, mirroring the four branches of
+ * `.github/scripts/release-check.mjs:165-179`: a JS `npm_execpath` runs via `process.execPath`,
+ * a native launcher runs directly, then the platform's launcher binary is the fallback.
+ * @param {string[]} args
+ * @param {{ platform?: string, env?: Record<string, string | undefined> }} [context]
+ */
+export function pnpmInvocation(args, { platform = process.platform, env = process.env } = {}) {
+  const launcher = env.npm_execpath;
+  if (launcher) {
+    if (/\.(?:c|m)?js$/i.test(launcher)) {
+      return { command: process.execPath, args: [launcher, ...args], options: {} };
+    }
+    return { command: launcher, args: [...args], options: {} };
+  }
+  if (platform === 'win32') {
+    return { command: 'pnpm.cmd', args: [...args], options: { shell: true } };
+  }
+  return { command: 'pnpm', args: [...args], options: {} };
+}
+
 async function main() {
   // (a) The committed config declares the wiring this check depends on.
   const configModule = await import(pathToFileURL(configPath).href);
@@ -138,9 +159,12 @@ async function main() {
 
   console.error(`mutation-sanity: anchor ${anchorLabel} at ${mutateScope}`);
   console.error('mutation-sanity: running the scoped Stryker mutation run (json reporter)…');
-  const run = spawnSync('pnpm', ['exec', 'stryker', 'run', derivedConfigPath, '--force'], {
+  const invocation = pnpmInvocation(['exec', 'stryker', 'run', derivedConfigPath, '--force']);
+  const run = spawnSync(invocation.command, invocation.args, {
     cwd: packageRoot,
     stdio: 'inherit',
+    windowsHide: true,
+    ...invocation.options,
   });
   if (run.error !== undefined || run.status !== 0) {
     const reason = run.error !== undefined ? run.error.message : `exit status ${run.status}`;
