@@ -1158,7 +1158,9 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
     if (indexRowsForView !== undefined) {
       const mapped = mapIndexRows(indexRowsForView, 'view');
       viewIndexFindings.push(...mapped.findings);
-      indexes = canonicalizeIndexNames(identity, mapped.namedIndexes).sort(compareIndexes);
+      const named = canonicalizeIndexNames(identity, mapped.namedIndexes).sort(compareIndexes);
+      // An index-less view keeps the importer's shape: the field is absent, not an empty array.
+      if (named.length > 0) indexes = named;
     }
     return viewFromRow(row, indexes);
   });
@@ -1673,9 +1675,9 @@ function mapIndexRows(
 /**
  * One view row as the model spells it: `pg_get_viewdef`'s statement terminator dropped and
  * the body whitespace-normalized with the dump importer's canonicalizer, so both sides of the
- * import congruence agree. `indexes` is present only when the view owned index rows; ordinary
- * views and index-less materialized views keep no field. `checkOption` and `comment` are present
- * exactly when the catalog states them, never as undefined keys.
+ * import congruence agree. `indexes` is present only when at least one index row mapped into the
+ * model; ordinary views and index-less materialized views keep no field. `checkOption` and
+ * `comment` are present exactly when the catalog states them, never as undefined keys.
  */
 function viewFromRow(row: ViewRow, indexes?: readonly Index[]): View {
   return {

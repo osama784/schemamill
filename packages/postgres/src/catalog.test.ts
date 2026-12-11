@@ -2852,9 +2852,11 @@ test('skips a matview index outside the view envelope with the importer reason',
     }),
   );
 
-  // The importer's view envelope refuses INCLUDE and expression elements whole; the catalog
-  // read names each skip with the same fully qualified grammar it uses for table indexes.
-  assert.deepEqual(read.model.views[0]?.indexes, []);
+  // Both rows fall outside the view envelope, so the catalog names each skip with the same
+  // fully qualified grammar it uses for table indexes and leaves the view index-less, matching
+  // the dump importer's shape.
+  const view = read.model.views[0]!;
+  assert.equal(Object.hasOwn(view, 'indexes'), false);
   assert.deepEqual(read.diagnostics, [
     {
       kind: 'skip',
@@ -2872,6 +2874,15 @@ test('skips a matview index outside the view envelope with the importer reason',
   for (const diagnostic of read.diagnostics) {
     assert.equal('position' in diagnostic, false, 'introspection diagnostics carry no position');
   }
+
+  const dumped = await importDump(
+    [
+      'CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS one;',
+      'CREATE INDEX mv_expr_idx ON public.mv USING btree ((id + 1));',
+      'CREATE INDEX mv_include_idx ON public.mv USING btree (id) INCLUDE (label);',
+    ].join('\n'),
+  );
+  assert.equal(Object.hasOwn(dumped.model.views[0]!, 'indexes'), false);
 });
 
 test('catalog and dump imports agree on expression, partial, and covering index shapes', async () => {
