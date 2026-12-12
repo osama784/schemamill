@@ -1143,6 +1143,30 @@ test('plan prints the display before a render refusal, then one stderr line, exi
   assert.equal(result.code, 1);
 });
 
+test('plan pins a comment-target collision refusal on stderr, in human and JSON, exit 1', async () => {
+  // The baseline carries an unnamed index on t1/a and a differently shaped index named
+  // t1_a_idx on t2/b, with a comment on t1's unnamed index. Changing t2's index to (c) drops
+  // and recreates the name, and changing the comment emits a comment step: the create now
+  // names a different object than the comment target, so the renderer refuses it. The exact
+  // stderr bytes live in the golden, captured from the implementation, not restated here.
+  const baseline = fixturePath('comment-target-collision.baseline.sql');
+  const target = fixturePath('comment-target-collision.target.sql');
+  const refusal = testText('goldens/comment-target-collision.stderr.txt');
+
+  const human = await runCli('plan', baseline, target);
+  assert.equal(human.stderr, refusal, 'human: one refusal line');
+  assert.equal(human.code, 1, 'human: exit 1');
+  assert.equal(human.stdout.includes('BEGIN;'), false, 'human: no SQL emitted');
+
+  const json = await runCli('plan', baseline, target, '--json', '--json-sql');
+  assert.equal(json.stderr, refusal, 'JSON: the same refusal line');
+  assert.equal(json.code, 1, 'JSON: exit 1');
+  const document = JSON.parse(json.stdout) as JsonEnvelopeProbe;
+  assert.deepEqual(Object.keys(document.result), ['targetVersion', 'steps', 'groups', 'hazards']);
+  assert.equal('sql' in document.result, false, 'JSON: a refused render carries no sql bytes');
+  assert.equal(json.stdout.includes('BEGIN;'), false, 'JSON: no SQL emitted');
+});
+
 test('human compare prints the render-refusal hazard without rendering or changing exit', async () => {
   const baseline = fixturePath('index-name-twin.baseline.sql');
   const target = fixturePath('index-name-twin.target.sql');
