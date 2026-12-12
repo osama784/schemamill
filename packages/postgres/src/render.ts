@@ -624,9 +624,7 @@ function assertNamesUnique(plan: Plan, baseline: Model | undefined, targetVersio
   // Compare full identities on both sides; baseline occupancy is target existence, and drops
   // are irrelevant. This check lives only here: comments add no claims and no hazard, so the
   // collector, the hazard analyzer, and hazard output stay byte-identical.
-  const creates = claims.filter(
-    (claim) => claim.polarity === 'create' && claim.baseline !== true,
-  );
+  const creates = claims.filter((claim) => claim.polarity === 'create' && claim.baseline !== true);
   for (const planStep of plan.steps) {
     if (planStep.kind !== 'comment') continue;
     const target = wholeNodeCommentTarget(planStep.target);
@@ -653,8 +651,14 @@ function wholeNodeCommentTarget(target: CommentTarget): WholeNodeCommentTarget |
     case 'foreign-key':
     case 'exclusion-constraint':
       return target;
-    default:
+    case 'table':
+    case 'column':
+    case 'sequence':
+    case 'view':
+    case 'extension':
       return undefined;
+    default:
+      return assertNever(target, 'comment target');
   }
 }
 
@@ -677,9 +681,7 @@ function commentTargetClaimKey(target: WholeNodeCommentTarget, resolved: Resolve
  * `['constraint', schema, table, name, detailKind]`. Both sides use the same arity, so tuple
  * equality decides whether a comment targets the object the plan creates.
  */
-function claimIdentityTuple(
-  claim: NameClaim,
-): readonly [string, string, string, string, string] {
+function claimIdentityTuple(claim: NameClaim): readonly [string, string, string, string, string] {
   if (claim.scope === 'index') {
     let shape: 'standalone' | 'backing';
     if (claim.index !== undefined && claim.detail === undefined) shape = 'standalone';

@@ -191,9 +191,7 @@ export function commentTargetServerName(target: WholeNodeCommentTarget): Resolve
         synthesizedNotNullName(target.table.name, target.column.name),
       );
     case 'index':
-      return resolveName(target.index.name, () =>
-        synthesizedIndexName(target.table, target.index),
-      );
+      return resolveName(target.index.name, () => synthesizedIndexName(target.table, target.index));
     case 'primary-key':
       return resolveName(target.primaryKey.name, () => synthesizedPrimaryKeyName(target.table));
     case 'unique-constraint':
