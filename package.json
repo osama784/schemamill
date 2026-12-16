@@ -20,6 +20,9 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "mutation:core": "pnpm --filter @schemamill/core mutation",
+    "mutation:postgres": "pnpm --filter @schemamill/postgres mutation",
+    "mutation:cli": "pnpm --filter @schemamill/cli mutation",
+    "mutation:server": "pnpm --filter @schemamill/server mutation",
     "mutation:check": "pnpm --filter @schemamill/core mutation:check"
   },
   "devDependencies": {

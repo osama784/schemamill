@@ -1,8 +1,10 @@
 # Mutation-testing harness — scoped to core, CI-gated
 
-**Status:** built · **Last updated:** 2026-10-08
+**Status:** built with rollout · **Last updated:** 2026-12-16
 
 Issue #37's triage found that the repo had no mutation-testing harness: design briefs hand-rolled mutation seeds (m1–m5), recorded survival checks in issue comments, and relied on reviewers to repeat the exercise per slice. That did not scale — later slices never re-checked earlier rules — and it left repo discipline's "a surviving mutation is an untested rule" a manual promise instead of a gate. This slice evaluated and wired a mutation-testing tool for TypeScript — StrykerJS was the presumed candidate, evaluated rather than assumed — scoped to `packages/core` first, with a budget-conscious CI job and a written triage process for survivors. It shipped in [#52](https://github.com/osama784/schemamill/issues/52) (merge commit `9cef780`). The operating guide is [`docs/mutation-testing.md`](../mutation-testing.md): tool evaluation record, the `pnpm mutation:core` and `pnpm mutation:check` commands, the shared config, the CI shape, the survivor-triage protocol, and the sanity-check anchor all live there and are not duplicated here.
+
+The rollout on [#82](https://github.com/osama784/schemamill/issues/82) extended the harness to the other packages: postgres and cli use core's tap-runner shape (cli scoped to its in-process modules because its remaining suite spawns the built binary), and server uses Stryker's built-in command runner (`pnpm exec vitest run`) under the owner's accepted attribution trade-off, with a seeded-kill proving the command loads mutated sandbox code. Root `pnpm mutation:postgres|cli|server` commands and per-package CI jobs were added; report uploads use `if: always()`, and each scoped sanity check takes an explicit spawn timeout (default 180 s, `MUTATION_SPAWN_TIMEOUT_MS` override). The score-gate deferral was confirmed as intended, full-run Windows behavior stays an unverified residual, and native runners remain deferred. Baselines and survivor dispositions for the new packages are recorded on that tracker issue with their actual completion state; no cancelled run is claimed as a green baseline. The guide carries the commands, CI shape, and residual table — nothing here duplicates them.
 
 ## Goal
 
@@ -36,6 +38,10 @@ One documented command mutates `packages/core` against its existing `node:test` 
 
 Named for the slices that own them, never silent — the guide's [`§Deferred`](../mutation-testing.md#deferred) is the live list, and these are the slice-owned subset:
 
-- **Repo-wide rollout** — `@schemamill/postgres`, `@schemamill/cli`, and `@schemamill/server` each get their own scoping pass once core's signal and runtime are known.
-- **Per-package gates** — mutation scores as required per-package gates, with thresholds and ratchets, once a baseline is trustworthy.
-- **Performance tuning** — incremental mode, sharding, per-mutant timeouts, and any effort to shorten the run beyond the first budget.
+- **Repo-wide rollout** — landed on [#82](https://github.com/osama784/schemamill/issues/82): postgres/cli/server configs, per-package commands and CI jobs, and a seeded-kill proving server loads mutated sandbox code. Server's baseline is scaffold-only and low-value, with no behavioral kill claimed.
+- **Per-package gates** — mutation scores as required per-package gates, with thresholds and ratchets, once a baseline is trustworthy; every config keeps `thresholds.break: null`.
+- **Native `node:test` runner** — adopt StrykerJS's first-party runner when upstream PR #6020 lands.
+- **Native vitest runner / per-file attribution for server** — the named residual of the accepted command-runner trade-off.
+- **PR-scoped changed-files runs** — mutate only what a PR touched, once report consumption justifies it.
+- **Performance tuning** — sharding, per-mutant timeouts, and any effort to shorten a full run beyond the 60-minute budget.
+- **Windows full runs** — the scoped sanity check is portable; full runs remain unsupported off Ubuntu CI.

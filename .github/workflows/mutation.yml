@@ -7,6 +7,9 @@ on:
     branches: [dev, main]
     paths:
       - 'packages/core/**'
+      - 'packages/postgres/**'
+      - 'packages/cli/**'
+      - 'packages/server/**'
       - 'package.json'
       - 'pnpm-workspace.yaml'
       - 'pnpm-lock.yaml'
@@ -21,6 +24,7 @@ permissions:
 jobs:
   # The mutation harness is deliberately not part of the required `verify` matrix: it runs on a
   # 60-minute budget, path-filtered and scheduled, and publishes its report as an artifact.
+  # Each package is a separate job (not a matrix) so one package's run cannot mask another.
   mutation:
     name: mutation (core)
     runs-on: ubuntu-24.04
@@ -48,10 +52,163 @@ jobs:
       - name: Full mutation run
         run: pnpm mutation:core
 
+      # A completed run that wrote no report is a failure, not a silently skipped package. This
+      # step stays on the success path so a pre-report failure is not masked by an assert failure.
+      - name: Assert mutation report exists and is non-empty
+        run: |
+          report='packages/core/reports/mutation/mutation.json'
+          if [ ! -s "$report" ]; then
+            echo "::error::mutation report missing or empty: $report"
+            exit 1
+          fi
+
       - name: Upload mutation report
+        # Always upload so reports from successful runs survive for survivor dispositions; a
+        # failure-only log would discard the very reports the guide asks reviewers to classify.
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mutation-report
           path: packages/core/reports/
-          if-no-files-found: error
+          # Warn rather than error: a pre-report failure must not be masked by an upload failure.
+          if-no-files-found: warn
+          retention-days: 14
+
+  mutation-postgres:
+    name: mutation (postgres)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # One-time build: the sanity check's typescript-checker needs the workspace .d.ts files.
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Scoped mutation sanity check
+        run: pnpm --filter @schemamill/postgres mutation:check
+
+      - name: Full mutation run
+        run: pnpm mutation:postgres
+
+      - name: Assert mutation report exists and is non-empty
+        run: |
+          report='packages/postgres/reports/mutation/mutation.json'
+          if [ ! -s "$report" ]; then
+            echo "::error::mutation report missing or empty: $report"
+            exit 1
+          fi
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report-postgres
+          path: packages/postgres/reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  mutation-cli:
+    name: mutation (cli)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Scoped mutation sanity check
+        run: pnpm --filter @schemamill/cli mutation:check
+
+      - name: Full mutation run
+        run: pnpm mutation:cli
+
+      - name: Assert mutation report exists and is non-empty
+        run: |
+          report='packages/cli/reports/mutation/mutation.json'
+          if [ ! -s "$report" ]; then
+            echo "::error::mutation report missing or empty: $report"
+            exit 1
+          fi
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report-cli
+          path: packages/cli/reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  mutation-server:
+    name: mutation (server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Scoped mutation sanity check
+        run: pnpm --filter @schemamill/server mutation:check
+
+      - name: Full mutation run
+        run: pnpm mutation:server
+
+      - name: Assert mutation report exists and is non-empty
+        run: |
+          report='packages/server/reports/mutation/mutation.json'
+          if [ ! -s "$report" ]; then
+            echo "::error::mutation report missing or empty: $report"
+            exit 1
+          fi
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-report-server
+          path: packages/server/reports/
+          if-no-files-found: warn
           retention-days: 14
