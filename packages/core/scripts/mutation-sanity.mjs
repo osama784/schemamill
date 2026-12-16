@@ -117,6 +117,29 @@ export function pnpmInvocation(args, { platform = process.platform, env = proces
   return { command: 'pnpm', args: [...args], options: {} };
 }
 
+// A hung scoped Stryker run must fail loudly instead of consuming the CI job's whole 60-minute
+// budget. The scoped check normally finishes well inside this default; MUTATION_SPAWN_TIMEOUT_MS
+// is the human override of #320's speculative decline (see docs/mutation-testing.md).
+const DEFAULT_SPAWN_TIMEOUT_MS = 30000;
+
+/**
+ * Read the Stryker spawn timeout in milliseconds. An invalid override throws rather than
+ * silently disabling the guard; the caller routes that error through fail().
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {number} a positive integer timeout in milliseconds
+ */
+export function spawnTimeoutMs(env = process.env) {
+  const raw = env.MUTATION_SPAWN_TIMEOUT_MS;
+  if (raw === undefined || raw === '') return DEFAULT_SPAWN_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `MUTATION_SPAWN_TIMEOUT_MS must be a positive integer, found ${JSON.stringify(raw)}`,
+    );
+  }
+  return parsed;
+}
+
 async function main() {
   // (a) The committed config declares the wiring this check depends on.
   const configModule = await import(pathToFileURL(configPath).href);
@@ -159,11 +182,18 @@ async function main() {
 
   console.error(`mutation-sanity: anchor ${anchorLabel} at ${mutateScope}`);
   console.error('mutation-sanity: running the scoped Stryker mutation run (json reporter)…');
+  let spawnTimeout;
+  try {
+    spawnTimeout = spawnTimeoutMs();
+  } catch (error) {
+    fail('spawn timeout', error.message);
+  }
   const invocation = pnpmInvocation(['exec', 'stryker', 'run', derivedConfigPath, '--force']);
   const run = spawnSync(invocation.command, invocation.args, {
     cwd: packageRoot,
     stdio: 'inherit',
     windowsHide: true,
+    timeout: spawnTimeout,
     ...invocation.options,
   });
   if (run.error !== undefined || run.status !== 0) {

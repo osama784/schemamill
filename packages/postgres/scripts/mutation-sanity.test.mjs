@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildDerivedConfig, pnpmInvocation } from './mutation-sanity.mjs';
+import { buildDerivedConfig, pnpmInvocation, spawnTimeoutMs } from './mutation-sanity.mjs';
 
 const REPORT_PATH = 'reports/mutation/check.json';
 const MUTATE_SCOPE = 'src/catalog.ts:2262-2292';
@@ -89,4 +89,28 @@ test('pnpmInvocation off Windows falls back to bare pnpm without shell', () => {
     options: {},
   });
   assert.equal('windowsHide' in invocation.options, false);
+});
+
+// D9 (#320): an explicit spawn timeout with a clear failure on a bad override. The timeout lives
+// in the spawn options at the call site, so the pnpmInvocation descriptors and windowsHide
+// placement stay untouched.
+test('spawnTimeoutMs defaults to 30000 when the override is unset or empty', () => {
+  assert.equal(spawnTimeoutMs({}), 30000);
+  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: undefined }), 30000);
+  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: '' }), 30000);
+});
+
+test('spawnTimeoutMs honors a positive integer override', () => {
+  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: '45000' }), 45000);
+  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: '1000' }), 1000);
+});
+
+test('spawnTimeoutMs rejects non-positive, fractional, and non-numeric overrides', () => {
+  for (const value of ['0', '-1', '1.5', 'abc', 'Infinity', '9007199254740993']) {
+    assert.throws(
+      () => spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: value }),
+      /MUTATION_SPAWN_TIMEOUT_MS must be a positive integer/,
+      `expected ${value} to be rejected`,
+    );
+  }
 });
