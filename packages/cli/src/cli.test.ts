@@ -1027,6 +1027,7 @@ function runCliWithInput(
     input,
     encoding: 'utf8',
     cwd: options.cwd,
+    env: options.env,
   });
   return { stdout: result.stdout, stderr: result.stderr, code: result.status ?? undefined };
 }
@@ -4450,6 +4451,24 @@ test('introspect with no positional and no env URL is one reason line, empty std
   assert.equal(spawned.stdout, '');
   assert.equal(spawned.stderr, 'schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
   assert.equal(spawned.code, 1);
+});
+
+test('introspect with an empty positional URL treats it as unset, empty stdout, exit 1', async () => {
+  const result = await runCliWithoutUrl('introspect', '');
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
+  assert.equal(result.code, 1);
+});
+
+test('introspect with an empty env URL treats it as unset, empty stdout, exit 1', async () => {
+  const result = await runCli('introspect', {
+    env: { ...process.env, SCHEMAMILL_TEST_PG_URL: '' },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
+  assert.equal(result.code, 1);
 });
 
 test('introspect maps a thrown catalog read failure to one stderr line, empty stdout, exit 1', async () => {

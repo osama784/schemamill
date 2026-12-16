@@ -14,7 +14,7 @@ The optional positional `url` is a libpq connection URI. `--verbose` adds per-fi
 
 ## URL source
 
-The positional `[url]` wins when supplied; otherwise the command reads `SCHEMAMILL_TEST_PG_URL` from the environment. The variable is named for the gated test harness but is also the CLI's production fallback; the reader itself reads no environment variable and the caller supplies the URI. With no positional and no variable, the command fails loudly instead of treating an unset URL as a no-op; see [Streams and exit status](#streams-and-exit-status).
+The positional `[url]` wins when supplied; otherwise the command reads `SCHEMAMILL_TEST_PG_URL` from the environment. An empty string in either position counts as unset — it is not a libpq-default connection. The variable is named for the gated test harness but is also the CLI's production fallback; the reader itself reads no environment variable and the caller supplies the URI. With no positional and no variable, the command fails loudly instead of treating an unset URL as a no-op; see [Streams and exit status](#streams-and-exit-status).
 
 ## Output
 
@@ -33,7 +33,7 @@ Catalog findings go to stderr through `formatDiagnostics('database', …)`: a `d
 | Read succeeds without an `error` finding | bare model JSON | `database:` findings, with skip/flag detail only under `--verbose` | 0 |
 | Read succeeds with an `error` finding | bare model JSON | `database:` findings, including the error line | 1 |
 
-A set-but-dead URL is not relabelled: the command prints the thrown error's own text under `catalog read failed:` and never asserts that the database is unreachable on its own. The reserved `SCHEMAMILL_TEST_PG_URL is set but PostgreSQL is unreachable` wording belongs to the live harness reachability probe, not to this command.
+Both failure rows are single `schemamill:`-prefixed stderr reports, not promises of one physical line: a thrown read carries the error's own text verbatim under `catalog read failed:`, and that text may itself span lines. A set-but-dead URL is not relabelled: the command prints the thrown error's own text and never asserts that the database is unreachable on its own. The reserved `SCHEMAMILL_TEST_PG_URL is set but PostgreSQL is unreachable` wording belongs to the live harness reachability probe, not to this command.
 
 ## Credentials
 

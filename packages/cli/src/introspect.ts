@@ -10,11 +10,13 @@ import { formatDiagnostics, hasErrors } from './diagnostics.ts';
  *
  * The read goes through the one connection path `@schemamill/postgres` already exposes —
  * `catalogReader.introspect` — taking the optional `url` positional when given and otherwise
- * the `SCHEMAMILL_TEST_PG_URL` environment variable. An unset URL is not a no-op: it prints one
- * `schemamill:` reason line and exits 1, the same discipline `report` uses for a missing dump.
- * A thrown read (transport, unparseable payload, or payload-contract violation) prints one
- * `schemamill: catalog read failed: <message>` line; the thrown error's own wording is carried
- * verbatim, so the CLI never claims a provenance or a failure class it did not establish.
+ * the `SCHEMAMILL_TEST_PG_URL` environment variable; an empty value in either position counts as
+ * unset. An unset URL is not a no-op: it prints one `schemamill:` reason line and exits 1, the
+ * same discipline `report` uses for a missing dump. A thrown read (transport, unparseable payload,
+ * or payload-contract violation) emits a single `schemamill:`-prefixed stderr report,
+ * `schemamill: catalog read failed: <message>`; the thrown error's own wording is carried verbatim
+ * and may itself span lines, so the CLI never claims a provenance or a failure class it did not
+ * establish.
  *
  * stdout carries only the bare `serializeModel` bytes — the canonical model JSON, byte-identical
  * to `export --format json`, with no envelope. Catalog findings go to stderr through
@@ -35,7 +37,7 @@ export function registerIntrospect(
     .argument('[url]', 'libpq connection URI (default: SCHEMAMILL_TEST_PG_URL)')
     .option('--verbose', 'list every catalog diagnostic')
     .action(async (url: string | undefined, options: { verbose?: boolean }) => {
-      const connection = url ?? process.env.SCHEMAMILL_TEST_PG_URL;
+      const connection = url || process.env.SCHEMAMILL_TEST_PG_URL || undefined;
       if (connection === undefined) {
         process.stderr.write('schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
         process.exitCode = 1;
