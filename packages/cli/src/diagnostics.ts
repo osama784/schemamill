@@ -1,26 +1,30 @@
 import type { Diagnostic } from '@schemamill/core';
 
 /**
- * Import diagnostics as the stderr lines the commands print.
+ * Import and catalog diagnostics as the stderr lines the commands print.
  *
  * Diagnostics never share a stream with the artifact: the commands write these lines to
- * stderr, while stdout carries only the diff, the plan, or init's success line. A side labels
- * every line it prints: `baseline` and `target` for a comparison, and `source` for the single
- * dump `init --from` imports into a new workspace. For each side — baseline first, then
- * target — a side with any diagnostics prints one counts line (`2 skipped, 1 failed`, zero
- * categories left out, fixed skipped/flagged/failed order) and then one line per diagnostic in
- * dump order: every `error` always, and every `skip` and `flag` only under `--verbose`.
+ * stderr, while stdout carries only the artifact — the diff, the plan, the model JSON, or
+ * init's success line. A side labels every line it prints: `baseline` and `target` for a
+ * comparison, `source` for the single dump `init --from` imports into a new workspace, and
+ * `database` for the catalog read `introspect` performs against a live connection. For each
+ * comparison side — baseline first, then target — a side with any diagnostics prints one
+ * counts line (`2 skipped, 1 failed`, zero categories left out, fixed skipped/flagged/failed
+ * order) and then one line per diagnostic in dump order: every `error` always, and every
+ * `skip` and `flag` only under `--verbose`.
  *
  * A line names its side and kind, carries the diagnostic's message verbatim, and appends the
  * `line:column` position when the diagnostic has one; the machine-readable `code` stays out
- * of human output.
+ * of human output. Catalog findings name database objects rather than source text, so a
+ * `database` line never carries a position suffix.
  */
 
 /**
- * Which side a diagnostic came from: a comparison's `baseline` or `target`, or `source` for
- * the single dump `init --from` imports.
+ * Which side a diagnostic came from: a comparison's `baseline` or `target`, `source` for the
+ * single dump `init --from` imports, or `database` for a live catalog read `introspect` makes.
+ * `source` names an import source, so a catalog read gets its own label rather than that one.
  */
-export type Side = 'baseline' | 'target' | 'source';
+export type Side = 'baseline' | 'target' | 'source' | 'database';
 
 /**
  * `side`'s diagnostics as stderr lines, or the empty string when it has none. `verbose` adds

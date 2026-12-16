@@ -1,0 +1,10 @@
+Usage: schemamill introspect [options] [url]
+
+Print the canonical model of one live PostgreSQL database.
+
+Arguments:
+  url         libpq connection URI (default: SCHEMAMILL_TEST_PG_URL)
+
+Options:
+  --verbose   list every catalog diagnostic
+  -h, --help  display help for command
