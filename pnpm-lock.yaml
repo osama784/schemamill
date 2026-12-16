@@ -319,6 +319,12 @@ importers:
       '@nestjs/testing':
         specifier: ^12.0.4
         version: 12.0.4(@nestjs/common@12.0.4(reflect-metadata@0.2.2)(rxjs@7.8.2))(@nestjs/core@12.0.4)(@nestjs/platform-express@12.0.4)
+      '@stryker-mutator/core':
+        specifier: 10.0.0
+        version: 10.0.0(@types/node@24.13.6)
+      '@stryker-mutator/typescript-checker':
+        specifier: 10.0.0
+        version: 10.0.0(@stryker-mutator/core@10.0.0(@types/node@24.13.6))(typescript@6.0.3)
       '@types/node':
         specifier: 'catalog:'
         version: 24.13.6

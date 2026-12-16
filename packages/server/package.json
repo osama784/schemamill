@@ -13,7 +13,9 @@
     "start": "node dist/main.js",
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "pnpm --filter @schemamill/core --filter @schemamill/postgres run build && vitest run"
+    "test": "pnpm --filter @schemamill/core --filter @schemamill/postgres run build && vitest run",
+    "mutation": "stryker run",
+    "mutation:check": "node --test scripts/mutation-sanity.test.mjs && node scripts/mutation-sanity.mjs"
   },
   "dependencies": {
     "@nestjs/common": "^12.0.4",
@@ -27,6 +29,8 @@
   "devDependencies": {
     "@nestjs/cli": "^12.0.3",
     "@nestjs/testing": "^12.0.4",
+    "@stryker-mutator/core": "10.0.0",
+    "@stryker-mutator/typescript-checker": "10.0.0",
     "@types/node": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",
