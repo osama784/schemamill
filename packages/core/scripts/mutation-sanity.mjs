@@ -118,9 +118,11 @@ export function pnpmInvocation(args, { platform = process.platform, env = proces
 }
 
 // A hung scoped Stryker run must fail loudly instead of consuming the CI job's whole 60-minute
-// budget. The scoped check normally finishes well inside this default; MUTATION_SPAWN_TIMEOUT_MS
-// is the human override of #320's speculative decline (see docs/mutation-testing.md).
-const DEFAULT_SPAWN_TIMEOUT_MS = 30000;
+// budget. The 180000 ms (3-minute) default is measured, not speculative: scoped sanity takes
+// ~50 s on core and ~78 s on postgres, so the old 30 s default false-failed on cold CI/Windows;
+// 3 minutes leaves headroom while staying far below the 60-minute job budget.
+// MUTATION_SPAWN_TIMEOUT_MS is the human override (see docs/mutation-testing.md).
+const DEFAULT_SPAWN_TIMEOUT_MS = 180000;
 
 /**
  * Read the Stryker spawn timeout in milliseconds. An invalid override throws rather than

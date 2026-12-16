@@ -140,10 +140,10 @@ test('pnpmInvocation off Windows falls back to bare pnpm without shell', () => {
 // D9 (#320): an explicit spawn timeout with a clear failure on a bad override. The timeout lives
 // in the spawn options at the call site, so the pnpmInvocation descriptors and windowsHide
 // placement stay untouched.
-test('spawnTimeoutMs defaults to 30000 when the override is unset or empty', () => {
-  assert.equal(spawnTimeoutMs({}), 30000);
-  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: undefined }), 30000);
-  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: '' }), 30000);
+test('spawnTimeoutMs defaults to 180000 when the override is unset or empty', () => {
+  assert.equal(spawnTimeoutMs({}), 180000);
+  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: undefined }), 180000);
+  assert.equal(spawnTimeoutMs({ MUTATION_SPAWN_TIMEOUT_MS: '' }), 180000);
 });
 
 test('spawnTimeoutMs honors a positive integer override', () => {
