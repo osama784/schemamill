@@ -20,8 +20,19 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { diff, initWorkspace, resolveWorkspace, serializeModel, version } from '@schemamill/core';
-import type { CheckConstraint, Column, ForeignKey, Model } from '@schemamill/core';
+import type {
+  CatalogReader,
+  CheckConstraint,
+  Column,
+  Diagnostic,
+  ForeignKey,
+  Model,
+  ReadResult,
+} from '@schemamill/core';
 import { importDump } from '@schemamill/postgres';
+import { Command } from 'commander';
+
+import { registerIntrospect } from './introspect.ts';
 
 /**
  * End-to-end tests for the `schemamill` binary.
@@ -762,6 +773,7 @@ const USAGE = [
   '  compare [options] [baseline] [target]  Print the diff and any hazards between a baseline and a target.',
   '  export [options]                       Print the workspace model as DDL, Markdown, or canonical JSON.',
   '  init [options] [path]                  Create a workspace in a directory.',
+  '  introspect [options] [url]             Print the canonical model of one live PostgreSQL database.',
   '  plan [options] [baseline] [target]     Print the migration plan and its SQL between a baseline and a target.',
   '  report <dump>                          Report the import fidelity findings for one DDL dump.',
   '  help [command]                         display help for command',
@@ -801,6 +813,21 @@ const REPORT_HELP = [
   '  dump        path to the DDL dump (- for stdin)',
   '',
   'Options:',
+  '  -h, --help  display help for command',
+  '',
+].join('\n');
+
+/** What `introspect --help` prints to stdout. */
+const INTROSPECT_HELP = [
+  'Usage: schemamill introspect [options] [url]',
+  '',
+  'Print the canonical model of one live PostgreSQL database.',
+  '',
+  'Arguments:',
+  '  url         libpq connection URI (default: SCHEMAMILL_TEST_PG_URL)',
+  '',
+  'Options:',
+  '  --verbose   list every catalog diagnostic',
   '  -h, --help  display help for command',
   '',
 ].join('\n');
@@ -953,7 +980,7 @@ async function declarationWorkspace(
 interface RunOptions {
   /** Working directory for the spawned CLI; defaults to the test process's own. */
   readonly cwd?: string;
-  /** Extra environment variables layered over the inherited environment. */
+  /** The complete child environment, when a test must remove an inherited variable. */
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -970,13 +997,20 @@ async function runCli(...args: readonly (string | RunOptions)[]): Promise<CliRes
     const { stdout, stderr } = await execFileAsync(process.execPath, [CLI, ...argv], {
       encoding: 'utf8',
       cwd: options.cwd,
-      env: options.env === undefined ? undefined : { ...process.env, ...options.env },
+      env: options.env,
     });
     return { stdout, stderr, code: 0 };
   } catch (error) {
     const failure = error as { stdout?: string; stderr?: string; code?: number };
     return { stdout: failure.stdout ?? '', stderr: failure.stderr ?? '', code: failure.code };
   }
+}
+
+/** Spawns the built CLI with `SCHEMAMILL_TEST_PG_URL` removed from the child environment. */
+function runCliWithoutUrl(...args: readonly string[]): Promise<CliResult> {
+  const env = { ...process.env };
+  delete env.SCHEMAMILL_TEST_PG_URL;
+  return runCli(...args, { env });
 }
 
 /**
@@ -4283,4 +4317,216 @@ test('report is byte-identical across reruns and a copy at another path', async 
   assert.equal(first.stdout, testText('goldens/report.report.txt'));
   assert.equal(first.stderr, '');
   assert.equal(first.code, 1);
+});
+
+// ---------------------------------------------------------------------------
+// introspect: one live catalog read → bare canonical model JSON on stdout and catalog findings
+// on stderr. The offline pins inject a fake `CatalogReader` into the real command wiring, so no
+// live database and no `psql` are involved; the spawned pins cover help and the two failure paths.
+// ---------------------------------------------------------------------------
+
+/** The empty model a fake catalog read returns; `serializeModel` prints exactly `EMPTY_MODEL`. */
+const INTROSPECT_EMPTY_MODEL: Model = {
+  tables: [],
+  sequences: [],
+  views: [],
+  extensions: [],
+};
+
+/** Catalog findings are skip/flag only, and neither carries a source position. */
+const CATALOG_SKIP: Diagnostic = {
+  kind: 'skip',
+  code: 'unsupported-statement',
+  object: 'public.legacy',
+  message: 'skipped partitioned table public.legacy',
+};
+const CATALOG_FLAG: Diagnostic = {
+  kind: 'flag',
+  code: 'unsupported-attribute',
+  object: 'public.t',
+  message: 'flagged temporary persistence on public.t',
+};
+
+/** One fake reader's answer: either a result or a thrown read failure. */
+type CatalogAnswer = { readonly result: ReadResult<Model, Diagnostic> } | { readonly error: Error };
+
+/** A fake reader that records every connection it was handed, plus those records. */
+function fakeCatalogReader(answer: CatalogAnswer): {
+  readonly reader: CatalogReader<string, Model, Diagnostic>;
+  readonly connections: string[];
+} {
+  const connections: string[] = [];
+  const reader: CatalogReader<string, Model, Diagnostic> = {
+    introspect(connection: string): Promise<ReadResult<Model, Diagnostic>> {
+      connections.push(connection);
+      return 'error' in answer ? Promise.reject(answer.error) : Promise.resolve(answer.result);
+    },
+  };
+  return { reader, connections };
+}
+
+interface IntrospectRun {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | undefined;
+  readonly connections: string[];
+}
+
+/**
+ * Runs the registered `introspect` command in this process against a fake reader. Commander
+ * parses the same `introspect [url] --verbose` surface the spawned CLI exposes; only the reader
+ * is swapped, so the URL fallback, stream split, and exit predicate are the real command's own.
+ */
+async function runIntrospectInProcess(
+  argv: readonly string[],
+  envUrl: string | undefined,
+  answer: CatalogAnswer,
+): Promise<IntrospectRun> {
+  const { reader, connections } = fakeCatalogReader(answer);
+  const program = new Command();
+  program.exitOverride();
+  registerIntrospect(program, reader);
+
+  const originalOut = process.stdout.write.bind(process.stdout);
+  const originalErr = process.stderr.write.bind(process.stderr);
+  const originalExitCode = process.exitCode;
+  const originalUrl = process.env.SCHEMAMILL_TEST_PG_URL;
+  let stdout = '';
+  let stderr = '';
+  process.stdout.write = (chunk: string | Uint8Array): boolean => {
+    stdout += String(chunk);
+    return true;
+  };
+  process.stderr.write = (chunk: string | Uint8Array): boolean => {
+    stderr += String(chunk);
+    return true;
+  };
+  if (envUrl === undefined) delete process.env.SCHEMAMILL_TEST_PG_URL;
+  else process.env.SCHEMAMILL_TEST_PG_URL = envUrl;
+  process.exitCode = 0;
+  try {
+    await program.parseAsync(['node', 'schemamill', 'introspect', ...argv]);
+    return { stdout, stderr, exitCode: process.exitCode, connections };
+  } finally {
+    process.stdout.write = originalOut;
+    process.stderr.write = originalErr;
+    process.exitCode = originalExitCode;
+    if (originalUrl === undefined) delete process.env.SCHEMAMILL_TEST_PG_URL;
+    else process.env.SCHEMAMILL_TEST_PG_URL = originalUrl;
+  }
+}
+
+test('introspect --help documents the url positional and --verbose, exit 0', async () => {
+  const result = await runCli('introspect', '--help');
+
+  assert.equal(result.stdout, INTROSPECT_HELP);
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+});
+
+test('introspect success prints bare canonical model JSON on stdout, empty stderr, exit 0', async () => {
+  const result = await runIntrospectInProcess([], 'postgresql://example/db', {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  });
+
+  assert.equal(result.stdout, serializeModel(INTROSPECT_EMPTY_MODEL));
+  assert.equal(result.stdout, EMPTY_MODEL, 'no envelope: byte-identical to export --format json');
+  assert.equal(result.stderr, '');
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.connections, ['postgresql://example/db']);
+});
+
+test('introspect with no positional and no env URL is one reason line, empty stdout, exit 1', async () => {
+  const result = await runIntrospectInProcess([], undefined, {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
+  assert.equal(result.exitCode, 1, 'a no-op must not look successful');
+  assert.deepEqual(result.connections, [], 'no read is attempted when the URL is unset');
+
+  const spawned = await runCliWithoutUrl('introspect');
+  assert.equal(spawned.stdout, '');
+  assert.equal(spawned.stderr, 'schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
+  assert.equal(spawned.code, 1);
+});
+
+test('introspect maps a thrown catalog read failure to one stderr line, empty stdout, exit 1', async () => {
+  const failure = new Error('psql failed: exit 1: connection refused');
+  const result = await runIntrospectInProcess([], 'postgresql://example/db', { error: failure });
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    'schemamill: catalog read failed: psql failed: exit 1: connection refused\n',
+  );
+  assert.equal(result.stderr.split('\n').length, 2, 'no stack trace');
+  assert.equal(result.exitCode, 1);
+});
+
+test('introspect with a dead URL prints one catalog read failure line and never a false label', async () => {
+  const result = await runCliWithoutUrl('introspect', 'postgresql://127.0.0.1:1/nope');
+
+  assert.equal(result.stdout, '');
+  // psql's own stderr may span lines; only the CLI's prefix and its provenance are pinned here.
+  assert.match(result.stderr.split('\n')[0]!, /^schemamill: catalog read failed: /u);
+  assert.equal(result.stderr.includes('SCHEMAMILL_TEST_PG_URL is not set'), false);
+  assert.equal(result.code, 1);
+});
+
+test('introspect uses the positional URL instead of the SCHEMAMILL_TEST_PG_URL fallback', async () => {
+  const result = await runIntrospectInProcess(
+    ['postgresql://from-arg/db'],
+    'postgresql://from-env/db',
+    {
+      result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+    },
+  );
+
+  assert.deepEqual(result.connections, ['postgresql://from-arg/db']);
+  assert.equal(result.exitCode, 0);
+});
+
+test('introspect prints catalog counts on stderr and --verbose adds the skip and flag lines', async () => {
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [CATALOG_SKIP, CATALOG_FLAG] },
+  };
+
+  const quiet = await runIntrospectInProcess([], 'postgresql://example/db', answer);
+  assert.equal(quiet.stdout, EMPTY_MODEL);
+  assert.equal(quiet.stderr, 'database: 1 skipped, 1 flagged\n');
+  assert.equal(quiet.exitCode, 0);
+
+  const verbose = await runIntrospectInProcess(['--verbose'], 'postgresql://example/db', answer);
+  assert.equal(verbose.stdout, EMPTY_MODEL);
+  assert.equal(
+    verbose.stderr,
+    [
+      'database: 1 skipped, 1 flagged',
+      'database: [skip] skipped partitioned table public.legacy',
+      'database: [flag] flagged temporary persistence on public.t',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(verbose.exitCode, 0);
+  assert.doesNotMatch(verbose.stderr, /\(\d+:\d+\)/u, 'catalog findings carry no line:column');
+});
+
+test('introspect exits 1 when a catalog read carries an error diagnostic', async () => {
+  const errorDiagnostic: Diagnostic = {
+    kind: 'error',
+    code: 'parse-failure',
+    message: 'catalog payload could not be mapped',
+  };
+  const result = await runIntrospectInProcess([], 'postgresql://example/db', {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [errorDiagnostic] },
+  });
+
+  assert.equal(result.stdout, EMPTY_MODEL);
+  assert.equal(
+    result.stderr,
+    'database: 1 failed\ndatabase: [error] catalog payload could not be mapped\n',
+  );
+  assert.equal(result.exitCode, 1);
 });

@@ -216,6 +216,14 @@ test('report prints exactly the report-fidelity golden', async () => {
   assert.equal(result.stderr, '');
 });
 
+test('introspect --help prints exactly the introspect help golden', async () => {
+  const result = await runCli('introspect', '--help');
+
+  assert.equal(result.code, 0, `schemamill introspect --help exited ${String(result.code)}`);
+  assert.equal(result.stdout, readText('../test/goldens/introspect.help.txt'));
+  assert.equal(result.stderr, '');
+});
+
 test('JSON goldens are byte-stable across repeated renders', async () => {
   const baseline = fixturePath(`../test/fixtures/json-rich.baseline.sql`);
   const target = fixturePath(`../test/fixtures/json-rich.target.sql`);
