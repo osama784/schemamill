@@ -85,7 +85,7 @@
 <path d="M552.1 351.4 C554.7 346.9 556.9 342.2 560.5 336.1" fill="none" stroke="#1c1f23" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="560.0" y="348.4" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.0" font-weight="700" fill="#1c1f23" text-anchor="middle">!</text>
 <text x="580.0" y="354.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#1c1f23" text-anchor="start">rewrites orders · locks writes</text>
-<text x="580.0" y="372.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9b9fa4" text-anchor="start">expand/contract: add, backfill, swap</text>
+<text x="580.0" y="372.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#9b9fa4" text-anchor="start">user-run expand/contract: add, backfill, swap</text>
 <path d="M83.2 388.0 C89.8 388.5 96.4 388.4 105.1 388.0" fill="none" stroke="#1c1f23" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M104.0 387.2 C104.1 393.8 104.0 400.4 104.0 409.1" fill="none" stroke="#1c1f23" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M104.8 408.0 C98.2 408.0 91.6 407.8 82.9 408.0" fill="none" stroke="#1c1f23" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>

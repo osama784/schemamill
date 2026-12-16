@@ -327,7 +327,7 @@ A bound the plan tightens that may fail depending on the sequence's stored value
 A persistence flip that rewrites the table under an ACCESS EXCLUSIVE lock at apply. See Hazard.
 
 **Expand/contract**:
-The sequencing pattern for safe change: expand (add the new alongside the old), migrate, contract (remove the old).
+The sequencing pattern for safe change: expand (add the new alongside the old), migrate, contract (remove the old). You perform this pattern; schemamill only annotates its phases and reports hazards, never generating or applying backfill DML.
 
 **Round-trip fidelity**:
 Importing, editing, and re-exporting a real schema without losing meaning. The make-or-break quality bar.
