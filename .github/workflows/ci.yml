@@ -106,3 +106,8 @@ jobs:
         env:
           SCHEMAMILL_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: PATH="/usr/lib/postgresql/${{ matrix.postgres }}/bin:$PATH" pnpm --filter @schemamill/postgres test
+
+      - name: Test CLI against live PostgreSQL
+        env:
+          SCHEMAMILL_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/postgres
+        run: PATH="/usr/lib/postgresql/${{ matrix.postgres }}/bin:$PATH" pnpm --filter @schemamill/cli test
