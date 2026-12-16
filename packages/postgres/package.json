@@ -22,13 +22,18 @@
     "build": "tsc -b",
     "lint": "eslint .",
     "typecheck": "tsc -b",
-    "test": "pnpm run build && node --test \"src/**/*.test.ts\""
+    "test": "pnpm run build && node --test \"src/**/*.test.ts\"",
+    "mutation": "stryker run",
+    "mutation:check": "node --test scripts/mutation-sanity.test.mjs && node scripts/mutation-sanity.mjs"
   },
   "dependencies": {
     "@schemamill/core": "workspace:*",
     "libpg-query": "catalog:"
   },
   "devDependencies": {
+    "@stryker-mutator/core": "10.0.0",
+    "@stryker-mutator/tap-runner": "10.0.0",
+    "@stryker-mutator/typescript-checker": "10.0.0",
     "@types/node": "catalog:",
     "typescript": "catalog:"
   }
