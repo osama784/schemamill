@@ -1,5 +1,13 @@
 import { assertNever } from '@schemamill/core';
-import type { Index, IndexOwner, Model, Plan, Table, TableIdentity } from '@schemamill/core';
+import type {
+  CommentTarget,
+  Index,
+  IndexOwner,
+  Model,
+  Plan,
+  Table,
+  TableIdentity,
+} from '@schemamill/core';
 
 import {
   expressionColumnIdentifiers,
@@ -8,6 +16,7 @@ import {
   synthesizedExclusionConstraintName,
   synthesizedForeignKeyName,
   synthesizedIndexName,
+  synthesizedNotNullName,
   synthesizedPrimaryKeyName,
   synthesizedUniqueConstraintName,
   truncateIdentifier,
@@ -136,7 +145,7 @@ export function nameClaimIdentity(claim: NameClaim): string {
 }
 
 /** The result of resolving an explicit-or-unnamed name into its server form. */
-interface ResolvedName {
+export interface ResolvedName {
   readonly name: string;
   readonly synthesized: boolean;
   readonly originalName?: string;
@@ -152,6 +161,58 @@ function resolveName(explicit: string | undefined, synthesize: () => string): Re
 /** The server form of a name the model stated explicitly. */
 function statedName(explicit: string): ResolvedName {
   return { name: truncateIdentifier(explicit), synthesized: false, originalName: explicit };
+}
+
+/** The `CommentTarget` variants that name a server-side index or constraint object. */
+export type WholeNodeCommentTarget = Extract<
+  CommentTarget,
+  {
+    readonly kind:
+      | 'not-null'
+      | 'index'
+      | 'primary-key'
+      | 'unique-constraint'
+      | 'check-constraint'
+      | 'foreign-key'
+      | 'exclusion-constraint';
+  }
+>;
+
+/**
+ * The server-form name a whole-node comment target addresses: an explicit name clipped to its
+ * stored form (keeping the as-written name for rendering), or the same conventional prediction
+ * `renderCommentTarget` has always used for an unnamed node. Rendering and the comment-target
+ * collision guard both go through this one derivation.
+ */
+export function commentTargetServerName(target: WholeNodeCommentTarget): ResolvedName {
+  switch (target.kind) {
+    case 'not-null':
+      return resolveName(target.column.notNullName, () =>
+        synthesizedNotNullName(target.table.name, target.column.name),
+      );
+    case 'index':
+      return resolveName(target.index.name, () => synthesizedIndexName(target.table, target.index));
+    case 'primary-key':
+      return resolveName(target.primaryKey.name, () => synthesizedPrimaryKeyName(target.table));
+    case 'unique-constraint':
+      return resolveName(target.uniqueConstraint.name, () =>
+        synthesizedUniqueConstraintName(target.table, target.uniqueConstraint),
+      );
+    case 'check-constraint':
+      return resolveName(target.checkConstraint.name, () =>
+        synthesizedCheckConstraintName(target.table, target.checkConstraint),
+      );
+    case 'foreign-key':
+      return resolveName(target.foreignKey.name, () =>
+        synthesizedForeignKeyName(target.table, target.foreignKey),
+      );
+    case 'exclusion-constraint':
+      return resolveName(target.exclusionConstraint.name, () =>
+        synthesizedExclusionConstraintName(target.table, target.exclusionConstraint),
+      );
+    default:
+      return assertNever(target, 'comment target');
+  }
 }
 
 /**

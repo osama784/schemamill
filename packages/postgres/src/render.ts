@@ -47,17 +47,22 @@ import { collectGeneratedRewriteFacts } from './generated-rewrite.ts';
 import {
   collectBaselineClaims,
   collectNameClaims,
+  commentTargetServerName,
   nameClaimIdentity,
   nameClaimKey,
   releasedBaselineKeys,
 } from './name-claims.ts';
-import type { ConstraintClaimDetail, NameClaim } from './name-claims.ts';
+import type {
+  ConstraintClaimDetail,
+  NameClaim,
+  ResolvedName,
+  WholeNodeCommentTarget,
+} from './name-claims.ts';
 import {
   synthesizedCheckConstraintName,
   synthesizedExclusionConstraintName,
   synthesizedForeignKeyName,
   synthesizedIndexName,
-  synthesizedNotNullName,
   synthesizedPrimaryKeyName,
   synthesizedUniqueConstraintName,
 } from './names.ts';
@@ -597,21 +602,155 @@ function assertNamesUnique(plan: Plan, baseline: Model | undefined, targetVersio
     }
     claimed.set(key, claim);
   }
-  if (baseline === undefined) return;
-  const released = releasedBaselineKeys(plan, baseline, version);
-  const occupied = new Map<string, NameClaim>();
-  for (const claim of collectBaselineClaims(baseline, version)) {
-    const identity = nameClaimIdentity(claim);
-    if (released.has(identity)) continue;
-    if (!occupied.has(identity)) occupied.set(identity, claim);
-  }
-  for (const claim of claims) {
-    if (claim.polarity !== 'create') continue;
-    const earlier = occupied.get(nameClaimIdentity(claim));
-    if (earlier !== undefined) {
-      throw new RenderRefusalError(baselineCollisionMessage(claim, earlier));
+  if (baseline !== undefined) {
+    const released = releasedBaselineKeys(plan, baseline, version);
+    const occupied = new Map<string, NameClaim>();
+    for (const claim of collectBaselineClaims(baseline, version)) {
+      const identity = nameClaimIdentity(claim);
+      if (released.has(identity)) continue;
+      if (!occupied.has(identity)) occupied.set(identity, claim);
+    }
+    for (const claim of claims) {
+      if (claim.polarity !== 'create') continue;
+      const earlier = occupied.get(nameClaimIdentity(claim));
+      if (earlier !== undefined) {
+        throw new RenderRefusalError(baselineCollisionMessage(claim, earlier));
+      }
     }
   }
+
+  // #327: a comment names an object that already exists. A plan create that claims the same
+  // scope/schema/name key for a *different* object would redirect the comment at apply time.
+  // Compare full identities on both sides; baseline occupancy is target existence, and drops
+  // are irrelevant. This check lives only here: comments add no claims and no hazard, so the
+  // collector, the hazard analyzer, and hazard output stay byte-identical.
+  const creates = claims.filter((claim) => claim.polarity === 'create' && claim.baseline !== true);
+  for (const planStep of plan.steps) {
+    if (planStep.kind !== 'comment') continue;
+    const target = wholeNodeCommentTarget(planStep.target);
+    if (target === undefined) continue;
+    const resolved = commentTargetServerName(target);
+    const key = commentTargetClaimKey(target, resolved);
+    const identity = JSON.stringify(commentIdentityTuple(target, resolved));
+    for (const claim of creates) {
+      if (nameClaimKey(claim) !== key) continue;
+      if (JSON.stringify(claimIdentityTuple(claim)) === identity) continue;
+      throw new RenderRefusalError(commentTargetCollisionMessage(target, resolved, claim));
+    }
+  }
+}
+
+/** The `CommentTarget` variants whose name a guard compares against plan claims. */
+function wholeNodeCommentTarget(target: CommentTarget): WholeNodeCommentTarget | undefined {
+  switch (target.kind) {
+    case 'not-null':
+    case 'index':
+    case 'primary-key':
+    case 'unique-constraint':
+    case 'check-constraint':
+    case 'foreign-key':
+    case 'exclusion-constraint':
+      return target;
+    case 'table':
+    case 'column':
+    case 'sequence':
+    case 'view':
+    case 'extension':
+      return undefined;
+    default:
+      return assertNever(target, 'comment target');
+  }
+}
+
+/** A claim key for a comment target, with the polarity a create would use. */
+function commentTargetClaimKey(target: WholeNodeCommentTarget, resolved: ResolvedName): string {
+  return target.kind === 'index'
+    ? JSON.stringify(['index', target.table.schema, resolved.name, 'create'])
+    : JSON.stringify([
+        'constraint',
+        target.table.schema,
+        target.table.name,
+        resolved.name,
+        'create',
+      ]);
+}
+
+/**
+ * The full identity of a plan claim: `['index', schema, relation, name, shape]` — with `shape`
+ * separating a standalone index from a constraint's backing index — or
+ * `['constraint', schema, table, name, detailKind]`. Both sides use the same arity, so tuple
+ * equality decides whether a comment targets the object the plan creates.
+ */
+function claimIdentityTuple(claim: NameClaim): readonly [string, string, string, string, string] {
+  if (claim.scope === 'index') {
+    let shape: 'standalone' | 'backing';
+    if (claim.index !== undefined && claim.detail === undefined) shape = 'standalone';
+    else if (claim.index === undefined && claim.detail !== undefined) shape = 'backing';
+    else throw new Error(`internal error: index claim at step ${claim.step} has no unique shape`);
+    return [
+      'index',
+      claim.schema,
+      JSON.stringify([claim.relation.schema, claim.relation.name]),
+      claim.name,
+      shape,
+    ];
+  }
+  return [
+    'constraint',
+    claim.schema,
+    JSON.stringify([claim.tableIdentity.schema, claim.tableIdentity.name]),
+    claim.name,
+    claim.detail.kind,
+  ];
+}
+
+/** The comment target's identity, with the same arity as {@link claimIdentityTuple}. */
+function commentIdentityTuple(
+  target: WholeNodeCommentTarget,
+  resolved: ResolvedName,
+): readonly [string, string, string, string, string] {
+  const owner = JSON.stringify([target.table.schema, target.table.name]);
+  if (target.kind === 'index') {
+    return ['index', target.table.schema, owner, resolved.name, 'standalone'];
+  }
+  let detailKind: ConstraintClaimDetail['kind'];
+  switch (target.kind) {
+    case 'not-null':
+      detailKind = 'not-null';
+      break;
+    case 'primary-key':
+      detailKind = 'primary-key';
+      break;
+    case 'foreign-key':
+      detailKind = 'foreign-key';
+      break;
+    case 'unique-constraint':
+      detailKind = 'unique';
+      break;
+    case 'check-constraint':
+      detailKind = 'check';
+      break;
+    case 'exclusion-constraint':
+      detailKind = 'exclusion';
+      break;
+    default:
+      return assertNever(target, 'comment target constraint kind');
+  }
+  return ['constraint', target.table.schema, owner, resolved.name, detailKind];
+}
+
+/** The refusal shape: the existing prefix, the earlier create, then the comment target. */
+function commentTargetCollisionMessage(
+  target: WholeNodeCommentTarget,
+  resolved: ResolvedName,
+  earlier: NameClaim,
+): string {
+  const scope = target.kind === 'index' ? 'index' : 'constraint';
+  return (
+    `refusing to render: ${scope} creates on ${renderTable(target.table)} would share the name ` +
+    `${JSON.stringify(resolved.name)}: ${describeNameClaim(earlier)} and ` +
+    `a comment on ${scope} ${JSON.stringify(resolved.originalName ?? resolved.name)}`
+  );
 }
 
 /**
@@ -1324,11 +1463,10 @@ function renderCommentTarget(target: CommentTarget): string {
     case 'column':
       return `COLUMN ${renderTable(target.table)}.${quoteIdentifier(target.column)}`;
     case 'not-null': {
-      // An explicit name is modeled; a generated one was stripped on import, so synthesize the
+      // An explicit name is modeled; a generated one was stripped on import, so resolve the
       // name the server keeps for the not-null fact on this column.
-      const name =
-        target.column.notNullName ?? synthesizedNotNullName(target.table.name, target.column.name);
-      return `CONSTRAINT ${quoteIdentifier(name)} ON ${renderTable(target.table)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `CONSTRAINT ${quoteIdentifier(originalName ?? name)} ON ${renderTable(target.table)}`;
     }
     case 'sequence':
       return `SEQUENCE ${renderSequence(target.sequence)}`;
@@ -1337,35 +1475,28 @@ function renderCommentTarget(target: CommentTarget): string {
     case 'extension':
       return `EXTENSION ${quoteIdentifier(target.extension.name)}`;
     case 'index': {
-      const name = target.index.name ?? synthesizedIndexName(target.table, target.index);
-      return `INDEX ${quoteIdentifier(target.table.schema)}.${quoteIdentifier(name)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `INDEX ${quoteIdentifier(target.table.schema)}.${quoteIdentifier(originalName ?? name)}`;
     }
     case 'primary-key': {
-      const name = target.primaryKey.name ?? synthesizedPrimaryKeyName(target.table);
-      return `CONSTRAINT ${quoteIdentifier(name)} ON ${renderTable(target.table)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `CONSTRAINT ${quoteIdentifier(originalName ?? name)} ON ${renderTable(target.table)}`;
     }
     case 'unique-constraint': {
-      const name =
-        target.uniqueConstraint.name ??
-        synthesizedUniqueConstraintName(target.table, target.uniqueConstraint);
-      return `CONSTRAINT ${quoteIdentifier(name)} ON ${renderTable(target.table)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `CONSTRAINT ${quoteIdentifier(originalName ?? name)} ON ${renderTable(target.table)}`;
     }
     case 'check-constraint': {
-      const name =
-        target.checkConstraint.name ??
-        synthesizedCheckConstraintName(target.table, target.checkConstraint);
-      return `CONSTRAINT ${quoteIdentifier(name)} ON ${renderTable(target.table)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `CONSTRAINT ${quoteIdentifier(originalName ?? name)} ON ${renderTable(target.table)}`;
     }
     case 'foreign-key': {
-      const name =
-        target.foreignKey.name ?? synthesizedForeignKeyName(target.table, target.foreignKey);
-      return `CONSTRAINT ${quoteIdentifier(name)} ON ${renderTable(target.table)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `CONSTRAINT ${quoteIdentifier(originalName ?? name)} ON ${renderTable(target.table)}`;
     }
     case 'exclusion-constraint': {
-      const name =
-        target.exclusionConstraint.name ??
-        synthesizedExclusionConstraintName(target.table, target.exclusionConstraint);
-      return `CONSTRAINT ${quoteIdentifier(name)} ON ${renderTable(target.table)}`;
+      const { name, originalName } = commentTargetServerName(target);
+      return `CONSTRAINT ${quoteIdentifier(originalName ?? name)} ON ${renderTable(target.table)}`;
     }
   }
 }

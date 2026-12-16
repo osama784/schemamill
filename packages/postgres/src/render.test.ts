@@ -30,7 +30,7 @@ import type {
   View,
 } from '@schemamill/core';
 
-import { importDump, RenderRefusalError, renderSql, sqlRenderer } from './index.ts';
+import { analyzeHazards, importDump, RenderRefusalError, renderSql, sqlRenderer } from './index.ts';
 import type { RenderOptions } from './index.ts';
 
 /**
@@ -5769,4 +5769,351 @@ test('a refused source form refuses rendering with the pinned message', () => {
       error instanceof RenderRefusalError &&
       error.message === 'unsupported member on public.t cannot be planned or rendered',
   );
+});
+
+/**
+ * #327 — a comment target names an object that already exists. A plan create that claims the same
+ * scope/schema/name key for a *different* object (another relation, or another constraint shape)
+ * would make the comment attach to the wrong object, so `assertNamesUnique` refuses it. The guard
+ * reads `plan.steps` itself and never adds claims to the collector or a hazard.
+ */
+
+/** A standalone create-index step, for the comment-target collision cases. */
+const createIndex = (table: TableIdentity, index: Index): Step => ({
+  kind: 'create-index',
+  owner: { kind: 'table', table },
+  index,
+});
+
+/** An explicit name whose server form is its first 63 bytes. */
+const LONG_COMMENT_NAME = 'c'.repeat(70);
+const LONG_COMMENT_STORED = 'c'.repeat(63);
+
+test('a comment on an unnamed index collides with a same-named create on another table', () => {
+  assertRefusal(
+    () =>
+      renderSql(
+        planOf(
+          createIndex(identity('t2'), tableIndex(['b'], { name: 't1_a_idx' })),
+          commentStep({ kind: 'index', table: identity('t1'), index: tableIndex(['a']) }, 'note'),
+        ),
+      ),
+    'refusing to render: index creates on public.t1 would share the name "t1_a_idx": an index named "t1_a_idx" on (b) and a comment on index "t1_a_idx"',
+  );
+});
+
+test('a comment on an index created in the same plan renders unchanged', () => {
+  assert.equal(
+    renderSql(
+      planOf(
+        createIndex(identity('t'), tableIndex(['a'], { name: 't_a_idx' })),
+        commentStep(
+          { kind: 'index', table: identity('t'), index: tableIndex(['a'], { name: 't_a_idx' }) },
+          'note',
+        ),
+      ),
+    ),
+    [
+      'BEGIN;',
+      'CREATE INDEX t_a_idx ON public.t USING btree (a);',
+      "COMMENT ON INDEX public.t_a_idx IS 'note';",
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('an explicit comment target clipped to its stored name collides', () => {
+  assertRefusal(
+    () =>
+      renderSql(
+        planOf(
+          createIndex(identity('t2'), tableIndex(['b'], { name: LONG_COMMENT_STORED })),
+          commentStep(
+            {
+              kind: 'index',
+              table: identity('t1'),
+              index: tableIndex(['a'], { name: LONG_COMMENT_NAME }),
+            },
+            'note',
+          ),
+        ),
+      ),
+    `refusing to render: index creates on public.t1 would share the name ${JSON.stringify(LONG_COMMENT_STORED)}: an index named ${JSON.stringify(LONG_COMMENT_STORED)} on (b) and a comment on index ${JSON.stringify(LONG_COMMENT_NAME)}`,
+  );
+});
+
+test('a baseline-supplied plan treats a comment target as existence, not a collision', () => {
+  const baseline = model(table('t1', { indexes: [tableIndex(['a'], { name: 't1_a_idx' })] }));
+  assert.equal(
+    renderSql(
+      planOf(
+        createIndex(identity('t2'), tableIndex(['b'], { name: 'other_idx' })),
+        commentStep(
+          {
+            kind: 'index',
+            table: identity('t1'),
+            index: tableIndex(['a'], { name: 't1_a_idx' }),
+          },
+          'note',
+        ),
+      ),
+      { baseline, targetVersion: 18 },
+    ),
+    [
+      'BEGIN;',
+      'CREATE INDEX other_idx ON public.t2 USING btree (b);',
+      "COMMENT ON INDEX public.t1_a_idx IS 'note';",
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a drop claim for the same name does not count as a comment-target collision', () => {
+  const sql = renderSql(
+    planOf(
+      {
+        kind: 'drop-index',
+        owner: { kind: 'table', table: identity('t2') },
+        index: tableIndex(['b'], { name: 't1_a_idx' }),
+      },
+      commentStep({ kind: 'index', table: identity('t1'), index: tableIndex(['a']) }, 'note'),
+    ),
+  );
+  assert.ok(sql.includes('DROP INDEX public.t1_a_idx;'), sql);
+  assert.ok(sql.includes("COMMENT ON INDEX public.t1_a_idx IS 'note';"), sql);
+});
+
+test('the same index name in another schema does not collide with a comment target', () => {
+  const sql = renderSql(
+    planOf(
+      createIndex(identity('t', 'other'), tableIndex(['b'], { name: 'shared_idx' })),
+      commentStep(
+        { kind: 'index', table: identity('t'), index: tableIndex(['a'], { name: 'shared_idx' }) },
+        'note',
+      ),
+    ),
+  );
+  assert.ok(sql.includes('CREATE INDEX shared_idx ON other.t USING btree (b);'), sql);
+  assert.ok(sql.includes("COMMENT ON INDEX public.shared_idx IS 'note';"), sql);
+});
+
+test('all seven whole-node comment-target variants use the shared name helper and are guarded', () => {
+  const cases: readonly {
+    target: CommentTarget;
+    stored: string;
+    create: Step;
+    description: string;
+  }[] = [
+    {
+      target: { kind: 'not-null', table: identity('t'), column: column('a') },
+      stored: 't_a_not_null',
+      create: {
+        kind: 'add-unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['b'], { name: 't_a_not_null' }),
+      },
+      description: 'a unique constraint named "t_a_not_null" on (b)',
+    },
+    {
+      target: { kind: 'index', table: identity('t'), index: tableIndex(['a']) },
+      stored: 't_a_idx',
+      create: createIndex(identity('t2'), tableIndex(['b'], { name: 't_a_idx' })),
+      description: 'an index named "t_a_idx" on (b)',
+    },
+    {
+      target: { kind: 'primary-key', table: identity('t'), primaryKey: { columns: ['id'] } },
+      stored: 't_pkey',
+      create: {
+        kind: 'add-unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['b'], { name: 't_pkey' }),
+      },
+      description: 'a unique constraint named "t_pkey" on (b)',
+    },
+    {
+      target: {
+        kind: 'unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['a']),
+      },
+      stored: 't_a_key',
+      create: {
+        kind: 'add-check-constraint',
+        table: identity('t'),
+        checkConstraint: checkConstraint('a > 0', { name: 't_a_key' }),
+      },
+      description: 'a check constraint named "t_a_key" on (a > 0)',
+    },
+    {
+      target: {
+        kind: 'check-constraint',
+        table: identity('t'),
+        checkConstraint: checkConstraint('a > 0'),
+      },
+      stored: 't_a_check',
+      create: {
+        kind: 'add-unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['b'], { name: 't_a_check' }),
+      },
+      description: 'a unique constraint named "t_a_check" on (b)',
+    },
+    {
+      target: {
+        kind: 'foreign-key',
+        table: identity('t'),
+        foreignKey: foreignKey(['a'], identity('parent'), { referencedColumns: ['id'] }),
+      },
+      stored: 't_a_fkey',
+      create: {
+        kind: 'add-unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['b'], { name: 't_a_fkey' }),
+      },
+      description: 'a unique constraint named "t_a_fkey" on (b)',
+    },
+    {
+      target: {
+        kind: 'exclusion-constraint',
+        table: identity('t'),
+        exclusionConstraint: exclusionConstraint('a WITH ='),
+      },
+      stored: 't_a_excl',
+      create: {
+        kind: 'add-unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['b'], { name: 't_a_excl' }),
+      },
+      description: 'a unique constraint named "t_a_excl" on (b)',
+    },
+  ];
+  for (const { target, stored, create, description } of cases) {
+    const scope = target.kind === 'index' ? 'index' : 'constraint';
+    assertRefusal(
+      () => renderSql(planOf(create, commentStep(target, 'note')), { targetVersion: 18 }),
+      `refusing to render: ${scope} creates on public.t would share the name ${JSON.stringify(stored)}: ${description} and a comment on ${scope} ${JSON.stringify(stored)}`,
+    );
+  }
+});
+
+test('identity-only comment targets are skipped and still render unchanged', () => {
+  const cases: readonly { target: CommentTarget; statement: string }[] = [
+    {
+      target: { kind: 'table', table: identity('t') },
+      statement: "COMMENT ON TABLE public.t IS 'note';",
+    },
+    {
+      target: { kind: 'column', table: identity('t'), column: 'a' },
+      statement: "COMMENT ON COLUMN public.t.a IS 'note';",
+    },
+    {
+      target: { kind: 'sequence', sequence: identity('s') },
+      statement: "COMMENT ON SEQUENCE public.s IS 'note';",
+    },
+    {
+      target: { kind: 'view', view: identity('v'), materialized: false },
+      statement: "COMMENT ON VIEW public.v IS 'note';",
+    },
+    {
+      target: { kind: 'extension', extension: { name: 'hstore' } },
+      statement: "COMMENT ON EXTENSION hstore IS 'note';",
+    },
+  ];
+  for (const { target, statement } of cases) {
+    assert.equal(
+      renderSql(planOf(commentStep(target, 'note')), { targetVersion: 18 }),
+      ['BEGIN;', statement, 'COMMIT;', ''].join('\n'),
+    );
+  }
+});
+
+test('two simultaneous comment collisions report the first one and its exact earlier claimant', () => {
+  assertRefusal(
+    () =>
+      renderSql(
+        planOf(
+          createIndex(identity('t2'), tableIndex(['b'], { name: 't1_a_idx' })),
+          commentStep({ kind: 'index', table: identity('t1'), index: tableIndex(['a']) }, 'note'),
+          createIndex(identity('t4'), tableIndex(['c'], { name: 't3_a_idx' })),
+          commentStep({ kind: 'index', table: identity('t3'), index: tableIndex(['a']) }, 'note'),
+        ),
+      ),
+    'refusing to render: index creates on public.t1 would share the name "t1_a_idx": an index named "t1_a_idx" on (b) and a comment on index "t1_a_idx"',
+  );
+});
+
+test('a colliding comment target keeps no-baseline output byte-identical and adds no hazard', () => {
+  const sameObject = planOf(
+    createIndex(identity('t'), tableIndex(['a'], { name: 't_a_idx' })),
+    commentStep(
+      { kind: 'index', table: identity('t'), index: tableIndex(['a'], { name: 't_a_idx' }) },
+      'note',
+    ),
+  );
+  assert.equal(
+    renderSql(sameObject),
+    [
+      'BEGIN;',
+      'CREATE INDEX t_a_idx ON public.t USING btree (a);',
+      "COMMENT ON INDEX public.t_a_idx IS 'note';",
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+
+  const colliding = planOf(
+    createIndex(identity('u'), tableIndex(['b'], { name: 't_a_idx' })),
+    commentStep({ kind: 'index', table: identity('t'), index: tableIndex(['a']) }, 'note'),
+  );
+  assertRefusal(
+    () => renderSql(colliding),
+    'refusing to render: index creates on public.t would share the name "t_a_idx": an index named "t_a_idx" on (b) and a comment on index "t_a_idx"',
+  );
+  // The seam: the guard refuses, but the hazard analyzer sees no comment collision.
+  assert.deepEqual(analyzeHazards(model(), model(), colliding, { targetVersion: 18 }), []);
+});
+
+test('a standalone index comment target collides with a backing index create on its relation', () => {
+  const cases: readonly { create: Step; stored: string; description: string }[] = [
+    {
+      create: { kind: 'add-primary-key', table: identity('t'), primaryKey: { columns: ['id'] } },
+      stored: 't_pkey',
+      description: 'the backing index of a primary key on (id)',
+    },
+    {
+      create: {
+        kind: 'add-unique-constraint',
+        table: identity('t'),
+        uniqueConstraint: uniqueConstraint(['a']),
+      },
+      stored: 't_a_key',
+      description: 'the backing index of a unique constraint on (a)',
+    },
+    {
+      create: {
+        kind: 'add-exclusion-constraint',
+        table: identity('t'),
+        exclusionConstraint: exclusionConstraint('a WITH ='),
+      },
+      stored: 't_a_excl',
+      description: 'the backing index of an exclusion constraint on (a WITH =)',
+    },
+  ];
+  for (const { create, stored, description } of cases) {
+    assertRefusal(
+      () =>
+        renderSql(
+          planOf(
+            create,
+            commentStep(
+              { kind: 'index', table: identity('t'), index: tableIndex(['a'], { name: stored }) },
+              'note',
+            ),
+          ),
+        ),
+      `refusing to render: index creates on public.t would share the name "${stored}": ${description} and a comment on index "${stored}"`,
+    );
+  }
 });
