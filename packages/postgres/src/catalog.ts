@@ -1150,6 +1150,14 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
   }
 
   const sequenceMapping = mapSequences(sequenceRows, tablesByKey, columnsByTable);
+  const viewKeys = new Set<string>();
+  for (const row of viewRows) {
+    const key = tableKey(row.schema, row.name);
+    if (viewKeys.has(key)) {
+      throw new Error(`catalog payload: duplicate view "${row.schema}.${row.name}"`);
+    }
+    viewKeys.add(key);
+  }
   const viewIndexFindings: IndexFinding[] = [];
   const modelViews = [...viewRows].sort(compareViewRows).map((row) => {
     const identity: ViewIdentity = { schema: row.schema, name: row.name };
@@ -2545,6 +2553,24 @@ function expectNullableString(
   throw new Error(`${path}.${field} must be a string or null`);
 }
 
+/**
+ * The field as catalog comment text: `expectNullableString` validates the type first so its
+ * contract message stays byte-identical, then a NUL is a throw (PostgreSQL text never carries
+ * one), and finally an empty string is the model's absent state. Shared by every comment family,
+ * including both backing-index comment fields.
+ */
+function expectCommentText(
+  row: Record<string, unknown>,
+  path: string,
+  field: string,
+): string | null {
+  const value = expectNullableString(row, path, field);
+  if (value !== null && value.includes('\u0000')) {
+    throw new Error(`${path}.${field} must not contain a NUL character`);
+  }
+  return value === '' ? null : value;
+}
+
 /** The field as a boolean or null, or a contract throw. */
 function expectNullableBoolean(
   row: Record<string, unknown>,
@@ -2620,7 +2646,7 @@ function parseTableRow(value: unknown, path: string): TableRow {
     relkind,
     relispartition: expectBoolean(row, path, 'relispartition'),
     relpersistence,
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
   };
 }
 
@@ -2665,7 +2691,7 @@ function parseColumnRow(value: unknown, path: string): ColumnRow {
     typstorage: expectString(row, path, 'typstorage'),
     attcompression: expectString(row, path, 'attcompression'),
     attstattarget: expectNullableInteger(row, path, 'attstattarget'),
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
   };
 }
 
@@ -2694,9 +2720,9 @@ function parsePrimaryKeyRow(value: unknown, path: string): PrimaryKeyRow {
     deferrable: expectBoolean(row, path, 'deferrable'),
     deferred: expectBoolean(row, path, 'deferred'),
     period: expectBoolean(row, path, 'period'),
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
     backingIndexName: expectString(row, path, 'backingIndexName'),
-    backingIndexComment: expectNullableString(row, path, 'backingIndexComment'),
+    backingIndexComment: expectCommentText(row, path, 'backingIndexComment'),
   };
 }
 
@@ -2757,9 +2783,9 @@ async function parseConstraintRow(value: unknown, path: string): Promise<Constra
     nullsNotDistinct: expectNullableBoolean(row, path, 'nullsNotDistinct'),
     including: expectNullableBoolean(row, path, 'including'),
     period: expectNullableBoolean(row, path, 'period'),
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
     backingIndexName: expectNullableString(row, path, 'backingIndexName'),
-    backingIndexComment: expectNullableString(row, path, 'backingIndexComment'),
+    backingIndexComment: expectCommentText(row, path, 'backingIndexComment'),
     ...(kind === 'exclusion' ? { exclusion: await parseExclusionRowDefinition(row) } : {}),
   };
 }
@@ -2819,7 +2845,7 @@ function parseNotNullConstraintRow(value: unknown, path: string): NotNullConstra
     conname: expectString(row, path, 'conname'),
     validated: expectBoolean(row, path, 'validated'),
     noInherit: expectBoolean(row, path, 'noInherit'),
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
   };
 }
 
@@ -2851,7 +2877,7 @@ async function parseIndexRow(value: unknown, path: string): Promise<IndexRow> {
     tablespace: expectNullableString(row, path, 'tablespace'),
     definition,
     create: await parseIndexDefinition(definition, path),
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
   };
 }
 
@@ -2902,7 +2928,7 @@ function parseSequenceRow(value: unknown, path: string): SequenceRow {
     ownerSchema: expectNullableString(row, path, 'ownerSchema'),
     ownerTable: expectNullableString(row, path, 'ownerTable'),
     ownerColumn: expectNullableString(row, path, 'ownerColumn'),
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
   };
 }
 
@@ -2956,7 +2982,7 @@ function parseViewRow(value: unknown, path: string): ViewRow {
     materialized,
     definition: expectString(row, path, 'definition'),
     checkOption,
-    comment: expectNullableString(row, path, 'comment'),
+    comment: expectCommentText(row, path, 'comment'),
     columns,
     dependsOn,
   };
@@ -2992,8 +3018,8 @@ function parseViewColumnRow(
 
 /**
  * An `extensions` row, validated field by field. The OID must be the canonical decimal text
- * PostgreSQL's `oidout` emits, checked before any conversion; an empty comment is the model's
- * absent state, and a NUL is a contract throw because PostgreSQL text never carries one.
+ * PostgreSQL's `oidout` emits, checked before any conversion; the comment then follows the shared
+ * catalog comment-text posture (empty is absent, NUL is a contract throw).
  */
 function parseExtensionRow(value: unknown, path: string): ExtensionRow {
   const row = expectObject(value, path);
@@ -3002,15 +3028,11 @@ function parseExtensionRow(value: unknown, path: string): ExtensionRow {
   if (!/^(0|[1-9][0-9]*)$/.test(oid)) {
     throw new Error(`${path}.oid must be a canonical decimal string`);
   }
-  const comment = expectNullableString(row, path, 'comment');
-  if (comment !== null && comment.includes('\u0000')) {
-    throw new Error(`${path}.comment must not contain a NUL character`);
-  }
   return {
     oid,
     name: expectString(row, path, 'name'),
     schema: expectString(row, path, 'schema'),
-    comment: comment === '' ? null : comment,
+    comment: expectCommentText(row, path, 'comment'),
   };
 }
 

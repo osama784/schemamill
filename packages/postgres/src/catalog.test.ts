@@ -1915,6 +1915,202 @@ test('omits the comment key when a row states none, never an empty string or und
   assert.deepEqual(read.diagnostics, []);
 });
 
+test('normalizes empty comment text and refuses NUL in every catalog comment family', async () => {
+  type CatalogRead = Awaited<ReturnType<typeof mapCatalog>>;
+  type CommentCase = {
+    readonly name: string;
+    readonly path: string;
+    readonly modelKey: string;
+    readonly build: (comment: string) => ReturnType<typeof payload>;
+    readonly entry: (read: CatalogRead) => object;
+  };
+  const cases: readonly CommentCase[] = [
+    {
+      name: 'table',
+      path: 'catalog payload.tables[0].comment',
+      modelKey: 'comment',
+      build: (comment) => payload({ tables: [table('public', 't', { comment })] }),
+      entry: (read) => read.model.tables[0]!,
+    },
+    {
+      name: 'column',
+      path: 'catalog payload.columns[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a', { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.columns[0]!,
+    },
+    {
+      name: 'primary key',
+      path: 'catalog payload.primaryKeys[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 'users')],
+          columns: [column('public', 'users', 1, 'id')],
+          primaryKeys: [key('public', 'users', 'users_primary', 1, 'id', { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.primaryKey!,
+    },
+    {
+      name: 'constraint',
+      path: 'catalog payload.constraints[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a')],
+          constraints: [uniqueConstraint('public', 't', 't_a_unique', ['a'], { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.uniqueConstraints[0]!,
+    },
+    {
+      name: 'not-null constraint',
+      path: 'catalog payload.notNullConstraints[0].comment',
+      modelKey: 'notNullComment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a', { attnotnull: true })],
+          notNullConstraints: [notNull('public', 't', 'a', 't_a_not_null', { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.columns[0]!,
+    },
+    {
+      name: 'index',
+      path: 'catalog payload.indexes[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a')],
+          indexes: [
+            index('public', 't', 't_a_idx', definition('public', 't', 't_a_idx', 'a'), { comment }),
+          ],
+        }),
+      entry: (read) => read.model.tables[0]!.indexes[0]!,
+    },
+    {
+      name: 'sequence',
+      path: 'catalog payload.sequences[0].comment',
+      modelKey: 'comment',
+      build: (comment) => payload({ sequences: [sequence('public', 's', { comment })] }),
+      entry: (read) => read.model.sequences[0]!,
+    },
+    {
+      name: 'view',
+      path: 'catalog payload.views[0].comment',
+      modelKey: 'comment',
+      build: (comment) => payload({ views: [viewRow('public', 'v', { comment })] }),
+      entry: (read) => read.model.views[0]!,
+    },
+    {
+      name: 'extension',
+      path: 'catalog payload.extensions[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({ extensions: [extensionRow('a', 'public', 16384, { comment })] }),
+      entry: (read) => read.model.extensions[0]!,
+    },
+  ];
+
+  for (const { name, path, modelKey, build, entry } of cases) {
+    const empty = await mapCatalog(build(''));
+    assert.equal(
+      Object.hasOwn(entry(empty), modelKey),
+      false,
+      `${name}: an empty comment leaves no ${modelKey} key`,
+    );
+    const kept = await mapCatalog(build('kept'));
+    assert.equal(
+      (entry(kept) as Record<string, unknown>)[modelKey],
+      'kept',
+      `${name}: a non-empty comment is kept verbatim`,
+    );
+    await assert.rejects(
+      () => mapCatalog(build('nul\u0000inside')),
+      (error: unknown) =>
+        error instanceof Error && error.message === `${path} must not contain a NUL character`,
+      `${name}: a NUL is a contract throw at ${path}`,
+    );
+  }
+
+  // Both backing-index comment fields: empty is absent, non-empty is the exact dropped flag.
+  const backingBase = () => ({
+    tables: [table('public', 't')],
+    columns: [column('public', 't', 1, 'a')],
+  });
+  const primaryKeyBacking = (comment: string) =>
+    payload({
+      ...backingBase(),
+      primaryKeys: [key('public', 't', 't_pkey', 1, 'a', { backingIndexComment: comment })],
+    });
+  const uniqueBacking = (comment: string) =>
+    payload({
+      ...backingBase(),
+      constraints: [
+        uniqueConstraint('public', 't', 't_a_key', ['a'], { backingIndexComment: comment }),
+      ],
+    });
+  for (const [label, build, indexName, path] of [
+    [
+      'primary key',
+      primaryKeyBacking,
+      't_pkey',
+      'catalog payload.primaryKeys[0].backingIndexComment',
+    ],
+    [
+      'unique constraint',
+      uniqueBacking,
+      't_a_key',
+      'catalog payload.constraints[0].backingIndexComment',
+    ],
+  ] as const) {
+    const empty = await mapCatalog(build(''));
+    assert.deepEqual(empty.diagnostics, [], `${label}: an empty backing comment emits no finding`);
+    const kept = await mapCatalog(build('kept'));
+    assert.deepEqual(
+      kept.diagnostics,
+      [
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: `public.${indexName}`,
+          message: `dropped comment from public.${indexName}`,
+        },
+      ],
+      `${label}: a non-empty backing comment emits the dropped-comment flag`,
+    );
+    await assert.rejects(
+      () => mapCatalog(build('nul\u0000inside')),
+      (error: unknown) =>
+        error instanceof Error && error.message === `${path} must not contain a NUL character`,
+      `${label}: a NUL backing comment is a contract throw at ${path}`,
+    );
+  }
+
+  // An empty and a null comment on two rows of one primary key are the same absent state.
+  const mixed = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a'), column('public', 't', 2, 'b')],
+      primaryKeys: [
+        key('public', 't', 't_pkey', 1, 'a', { comment: '' }),
+        key('public', 't', 't_pkey', 2, 'b', { comment: null }),
+      ],
+    }),
+  );
+  assert.deepEqual(
+    mixed.model.tables[0]?.primaryKey,
+    { columns: ['a', 'b'] },
+    'an empty and a null primary-key comment agree after normalization',
+  );
+  assert.deepEqual(mixed.diagnostics, []);
+});
+
 test('preserves constraint comments through conventional-name canonicalization', () => {
   const accounts: TableIdentity = { schema: 'public', name: 'accounts' };
   const canonical = canonicalizeConstraintNames(accounts, {
@@ -3388,6 +3584,11 @@ test('throws on duplicate rows', async () => {
       ),
     /catalog payload: duplicate index "public\.shared_idx"/,
     'one index name on two tables of one schema',
+  );
+  await assert.rejects(
+    () => mapCatalog(payload({ views: [viewRow('public', 'v'), viewRow('public', 'v')] })),
+    /catalog payload: duplicate view "public\.v"/,
+    'two view rows for one identity',
   );
 });
 
