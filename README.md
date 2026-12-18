@@ -14,7 +14,7 @@ schemamill is a local-first studio for PostgreSQL schema change: one canonical m
 
 Early. The engine and the CLI are released through v0.7.0: DDL import (tables, columns, primary and foreign keys, sequences, identity columns, constraints, indexes, comments, views, and extensions), semantic diff, deterministic migration SQL with hazards and transaction boundaries, a workspace (`init`, `compare`, `plan`, `export`), and live catalog introspection in the engine, verified against live PostgreSQL locally and in CI.
 
-Not released yet: a CLI command for live-database introspection (the engine exposes a live-tested `catalogReader`, but no command consumes it yet), snapshots, and the studio UI. Nothing is published to npm.
+Not released yet: snapshots and the studio UI. Nothing is published to npm.
 
 ## Install from source
 
@@ -33,7 +33,7 @@ pnpm build
 node packages/cli/dist/index.js --help
 ```
 
-The last command prints the usage and the five commands the CLI carries:
+The last command prints the usage and the six commands the CLI carries:
 
 ```text
 Usage: schemamill [options] [command]
@@ -42,6 +42,7 @@ Commands:
   compare [options] [baseline] [target]  Print the diff and any hazards between a baseline and a target.
   export [options]                       Print the workspace model as DDL, Markdown, or canonical JSON.
   init [options] [path]                  Create a workspace in a directory.
+  introspect [options] [url]             Print the canonical model of one live PostgreSQL database.
   plan [options] [baseline] [target]     Print the migration plan and its SQL between a baseline and a target.
   report <dump>                          Report the import fidelity findings for one DDL dump.
 ```
@@ -117,6 +118,10 @@ node "$SCHEMAMILL" export
 ```
 
 `plan` prints the same two-step migration, and `export` prints a projection of the workspace model: `--format ddl` (the default) prints the DDL that builds it, `--format json` prints the canonical JSON model, and `--format markdown` prints a readable Markdown projection.
+
+### From a live database
+
+`schemamill init [path] --from-url <uri>` reads a live PostgreSQL catalog (Introspection, not Import) and writes its canonical model into a new workspace at `<path>`, so `compare` and `plan` can consume it. The URI is a libpq connection string passed verbatim to the catalog reader; a password-free URI is the supported posture because the URI is visible in the process table. `--from-url` is mutually exclusive with `--from`: supplying both is a usage error. Catalog findings print on stderr under a `database:` label, and a catalog read failure or any `error` finding prints a `schemamill:` report and exits 1 before the workspace is created.
 
 ## Scope and refusals
 
