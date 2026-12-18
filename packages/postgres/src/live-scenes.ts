@@ -6862,8 +6862,7 @@ const viewRoundTripScene = (): LiveScene => {
  * post-migration `pg_indexes` read proves the index disappeared with its view under RESTRICT
  * without confusing it with the rewrite target. Both dumps describe a database that ends in the
  * target state, so `importChecks` pin the exact imported index inventory on each side and
- * `crossImportChecks` compare the two server-derived imports rather than a catalog read, whose
- * `view.columns` and `view.dependsOn` the scene ignores.
+ * `crossImportChecks` compare the two server-derived imports rather than a catalog read, which still reports `view.columns` and `view.dependsOn` facts the scene declines to claim parity on.
  */
 const matviewIndexRoundTripScene = (): LiveScene => {
   const baseline: Model = {
