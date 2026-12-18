@@ -121,7 +121,7 @@ node "$SCHEMAMILL" export
 
 ### From a live database
 
-`schemamill init [path] --from-url <uri>` reads a live PostgreSQL catalog (Introspection, not Import) and writes its canonical model into a new workspace at `<path>`, so `compare` and `plan` can consume it. The URI is a libpq connection string passed verbatim to the catalog reader; a password-free URI is the supported posture because the URI is visible in the process table. `--from-url` is mutually exclusive with `--from`: supplying both is a usage error. Catalog findings print on stderr under a `database:` label, and a catalog read failure or any `error` finding prints a `schemamill:` report and exits 1 before the workspace is created.
+`schemamill init [path] --from-url <uri>` reads a live PostgreSQL catalog (Introspection, not Import) and writes its canonical model into a new workspace at `<path>`, so `compare` and `plan` can consume it. The URI is a libpq connection string passed verbatim to the catalog reader; a password-free URI is the supported posture because the URI is visible in the process table. `--from-url` is mutually exclusive with `--from`: supplying both is a usage error. Catalog findings print on stderr under a `database:` label, and a catalog read failure prints `schemamill: catalog read failed: <message>`; either a read failure or any `error` finding (printed as `database: [error] …`) exits 1 before the workspace is created.
 
 ## Scope and refusals
 
