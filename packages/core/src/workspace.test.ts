@@ -2378,6 +2378,7 @@ test('serializeModel round-trips identity and view output column comments withou
   assert.equal(serializeModel(resolved.model), bytes);
 });
 
+// shipped-behavior guard, NOT red-first evidence
 test('serializeModel keeps identity and view output columns byte-identical when comments are absent', async (t) => {
   const model = commentCarrierModel(undefined, undefined);
   const bytes = serializeModel(model);
@@ -2407,6 +2408,7 @@ test('serializeModel keeps identity and view output columns byte-identical when 
   assert.equal(serializeModel(resolved.model), bytes);
 });
 
+// shipped-behavior guard, NOT red-first evidence
 test('resolveWorkspace fails closed on an unknown key inside an identity or view output column', async (t) => {
   const identityDiagnostic = await resolvePayload(t, {
     tables: [tablePayload({ columns: [columnWithIdentity({ bogus: true })] })],
