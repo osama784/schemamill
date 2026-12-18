@@ -178,10 +178,20 @@ async function dropDatabase(baseUrl: string, database: string): Promise<void> {
   }
 }
 
-/** `pg_dump --schema-only --no-owner --no-privileges`, with Windows CRLF normalized back to LF. */
+/**
+ * Normalizes a raw dump before comparison: CRLF to LF, then drop the `\restrict`/`\unrestrict`
+ * meta-command pair. `pg_dump` 13/18 wraps every dump with that pair, and its psql sandbox token
+ * is freshly random per invocation, so two dumps of an unchanged database are not byte-equal
+ * until those two lines are stripped.
+ */
+function normalizeDump(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/^\\(?:un)?restrict [A-Za-z0-9_-]+\n/gm, '');
+}
+
+/** `pg_dump --schema-only --no-owner --no-privileges`, with sandbox nonces and CRLF normalized. */
 async function dump(url: string): Promise<string> {
   const text = await run('pg_dump', ['--schema-only', '--no-owner', '--no-privileges', '-d', url]);
-  return text.replace(/\r\n/g, '\n');
+  return normalizeDump(text);
 }
 
 /** `psql` with client-local settings off and error stops on. */

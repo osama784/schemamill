@@ -32,6 +32,7 @@ import type {
 import { importDump } from '@schemamill/postgres';
 import { Command } from 'commander';
 
+import { registerInit } from './init.ts';
 import { registerIntrospect } from './introspect.ts';
 
 /**
@@ -877,13 +878,14 @@ const INIT_HELP = [
   'Create a workspace in a directory.',
   '',
   'Arguments:',
-  '  path           directory for the workspace (default: the current directory)',
-  '                 (default: ".")',
+  '  path              directory for the workspace (default: the current directory)',
+  '                    (default: ".")',
   '',
   'Options:',
-  '  --from <dump>  import a DDL dump into the new workspace (- for stdin)',
-  '  --verbose      list every import diagnostic',
-  '  -h, --help     display help for command',
+  '  --from <dump>     import a DDL dump into the new workspace (- for stdin)',
+  '  --from-url <uri>  populate the new workspace from a live PostgreSQL database',
+  '  --verbose         list every import diagnostic',
+  '  -h, --help        display help for command',
   '',
 ].join('\n');
 
@@ -2547,7 +2549,7 @@ test('init --from without a value is a usage error before any filesystem access,
   await assert.rejects(access(join(dir, '.schemamill')));
 });
 
-test('init --help documents --from and --verbose, exit 0', async () => {
+test('init --help documents --from, --from-url, and --verbose, exit 0', async () => {
   const result = await runCli('init', '--help');
 
   assert.equal(result.stdout, INIT_HELP);
@@ -4548,4 +4550,238 @@ test('introspect exits 1 when a catalog read carries an error diagnostic', async
     'database: 1 failed\ndatabase: [error] catalog payload could not be mapped\n',
   );
   assert.equal(result.exitCode, 1);
+});
+
+// ---------------------------------------------------------------------------
+// init --from-url: offline pins for the injected catalog-reader seam. The in-process runner
+// swaps only the reader; Commander parses the real `init [path] --from-url <uri> [--verbose]`
+// surface, so the empty-URI guard, verbatim failure text, `database` label, exit predicate,
+// and workspace write are the command's own. No live database and no `psql` are involved.
+// ---------------------------------------------------------------------------
+
+/**
+ * States the injectable reader seam explicitly at the call site: only the reader is swapped,
+ * so the command's parsing, stream split, exit predicate, and workspace write are the real ones.
+ */
+const registerInitWithReader: (
+  program: Command,
+  reader: CatalogReader<string, Model, Diagnostic>,
+) => void = registerInit;
+
+/** A model that is not the empty one, so a written model.json proves the read result was used. */
+const FROM_URL_MODEL: Model = {
+  tables: [
+    {
+      schema: 'public',
+      name: 'widgets',
+      columns: [{ name: 'id', type: 'integer', notNull: true }],
+      foreignKeys: [],
+      uniqueConstraints: [],
+      checkConstraints: [],
+      indexes: [],
+      policies: [],
+    },
+  ],
+  sequences: [],
+  views: [],
+  extensions: [],
+};
+
+interface InitFromUrlRun {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | undefined;
+  readonly connections: string[];
+}
+
+/** Runs the registered `init` command in this process against the fake catalog reader. */
+async function runInitWithUrlInProcess(
+  argv: readonly string[],
+  answer: CatalogAnswer,
+): Promise<InitFromUrlRun> {
+  const { reader, connections } = fakeCatalogReader(answer);
+  const program = new Command();
+  program.exitOverride();
+  registerInitWithReader(program, reader);
+
+  const originalOut = process.stdout.write.bind(process.stdout);
+  const originalErr = process.stderr.write.bind(process.stderr);
+  const originalExitCode = process.exitCode;
+  let stdout = '';
+  let stderr = '';
+  process.stdout.write = (chunk: string | Uint8Array): boolean => {
+    stdout += String(chunk);
+    return true;
+  };
+  process.stderr.write = (chunk: string | Uint8Array): boolean => {
+    stderr += String(chunk);
+    return true;
+  };
+  process.exitCode = 0;
+  try {
+    await program.parseAsync(['node', 'schemamill', 'init', ...argv]);
+    return { stdout, stderr, exitCode: process.exitCode, connections };
+  } finally {
+    process.stdout.write = originalOut;
+    process.stderr.write = originalErr;
+    process.exitCode = originalExitCode;
+  }
+}
+
+test('init --from-url conflicts with --from: one usage error, no workspace created', async (t) => {
+  const dir = await fixtureDir(t);
+  const dump = await writeDump(dir, 'dump.sql', IMPORTABLE_DUMP);
+  const target = join(dir, 'root');
+
+  const result = await runCli(
+    'init',
+    target,
+    '--from',
+    dump,
+    '--from-url',
+    'postgresql://example/db',
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    "error: option '--from-url <uri>' cannot be used with option '--from <dump>'\n",
+  );
+  assert.equal(result.code, 1);
+  await assert.rejects(access(join(target, '.schemamill')));
+});
+
+test('init --from-url with an empty value is one reason line, empty stdout, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+
+  const result = await runInitWithUrlInProcess([target, '--from-url', ''], {
+    result: { model: FROM_URL_MODEL, diagnostics: [] },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'schemamill: --from-url requires a connection URI\n');
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.connections, [], 'no read is attempted for an empty URI');
+  await assert.rejects(access(join(target, '.schemamill')));
+});
+
+test('init --from-url with a whitespace-only value is one reason line, empty stdout, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+
+  const result = await runInitWithUrlInProcess([target, '--from-url', '  \t  '], {
+    result: { model: FROM_URL_MODEL, diagnostics: [] },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'schemamill: --from-url requires a connection URI\n');
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.connections, [], 'no read is attempted for a whitespace-only URI');
+  await assert.rejects(access(join(target, '.schemamill')));
+});
+
+test('init --from-url maps a thrown catalog read failure to one verbatim stderr report, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+  const failure = new Error('psql failed:\nconnection refused');
+
+  const result = await runInitWithUrlInProcess([target, '--from-url', 'postgresql://example/db'], {
+    error: failure,
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    'schemamill: catalog read failed: psql failed:\nconnection refused\n',
+  );
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.connections, ['postgresql://example/db']);
+  await assert.rejects(access(join(target, '.schemamill')));
+});
+
+test('init --from-url exits 1 on an error diagnostic, labels it database, writes no workspace', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+  const errorDiagnostic: Diagnostic = {
+    kind: 'error',
+    code: 'parse-failure',
+    message: 'catalog payload could not be mapped',
+  };
+
+  const result = await runInitWithUrlInProcess([target, '--from-url', 'postgresql://example/db'], {
+    result: { model: FROM_URL_MODEL, diagnostics: [errorDiagnostic] },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    'database: 1 failed\ndatabase: [error] catalog payload could not be mapped\n',
+  );
+  assert.equal(result.exitCode, 1);
+  await assert.rejects(access(join(target, '.schemamill')));
+});
+
+test('init --from-url --verbose prints database flags and writes the read model, exit 0', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+  const flags: Diagnostic[] = [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.widgets',
+      message: 'first flag',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.widgets',
+      message: 'second flag',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.widgets',
+      message: 'third flag',
+    },
+  ];
+
+  const result = await runInitWithUrlInProcess(
+    [target, '--from-url', 'postgresql://example/db', '--verbose'],
+    { result: { model: FROM_URL_MODEL, diagnostics: flags } },
+  );
+
+  assert.equal(result.stdout, `Initialized workspace at ${target}\n`);
+  assert.equal(
+    result.stderr,
+    [
+      'database: 3 flagged',
+      'database: [flag] first flag',
+      'database: [flag] second flag',
+      'database: [flag] third flag',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(result.exitCode, 0);
+  const modelBytes = await readFile(join(target, '.schemamill', 'model.json'), 'utf8');
+  assert.equal(modelBytes, serializeModel(FROM_URL_MODEL));
+  assert.notEqual(modelBytes, EMPTY_MODEL, 'the written model comes from the catalog read');
+});
+
+test('init --from-url writes the read model into a fresh workspace, exit 0', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+
+  const result = await runInitWithUrlInProcess([target, '--from-url', 'postgresql://example/db'], {
+    result: { model: FROM_URL_MODEL, diagnostics: [] },
+  });
+
+  assert.equal(result.stdout, `Initialized workspace at ${target}\n`);
+  assert.equal(result.stderr, '');
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.connections, ['postgresql://example/db']);
+  assert.equal(
+    await readFile(join(target, '.schemamill', 'model.json'), 'utf8'),
+    serializeModel(FROM_URL_MODEL),
+  );
 });
