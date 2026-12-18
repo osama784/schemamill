@@ -1282,7 +1282,7 @@ test('attaches standalone and owned sequence comments after effective values', a
   assert.deepEqual(read.diagnostics, []);
 });
 
-test('ignores a comment on an identity row, which has no model slot', async () => {
+test('reads a comment on an identity sequence into the identity descriptor', async () => {
   const read = await mapCatalog(
     payload({
       tables: [table('public', 't')],
@@ -1304,11 +1304,7 @@ test('ignores a comment on an identity row, which has no model slot', async () =
   assert.deepEqual(read.model.sequences, []);
   const identity = read.model.tables[0]?.columns[0]?.identity;
   assert.notEqual(identity, undefined);
-  assert.equal(
-    Object.hasOwn(identity!, 'comment'),
-    false,
-    'the identity descriptor carries no comment',
-  );
+  assert.equal(identity!.comment, 'identity comment');
   assert.deepEqual(read.diagnostics, []);
 });
 
@@ -1368,8 +1364,8 @@ test('maps view output columns in attnum order with their catalog type text', as
         viewRow('public', 'v', {
           definition: 'SELECT 1 AS one, 2 AS two',
           columns: [
-            { attnum: 2, name: 'two', type: 'text' },
-            { attnum: 1, name: 'one', type: 'integer' },
+            { attnum: 2, name: 'two', type: 'text', comment: null },
+            { attnum: 1, name: 'one', type: 'integer', comment: null },
           ],
         }),
       ],
@@ -1388,6 +1384,45 @@ test('maps view output columns in attnum order with their catalog type text', as
       ],
     },
   ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('reads a view output-column comment verbatim, absent for empty text and refusing NUL', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [
+        viewRow('public', 'a', {
+          columns: [{ attnum: 1, name: 'one', type: 'integer', comment: 'column comment' }],
+        }),
+        viewRow('public', 'b', {
+          columns: [{ attnum: 1, name: 'one', type: 'integer', comment: '' }],
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.views[0]?.columns, [
+    { name: 'one', type: 'integer', comment: 'column comment' },
+  ]);
+  assert.deepEqual(read.model.views[1]?.columns, [{ name: 'one', type: 'integer' }]);
+  assert.equal(
+    Object.hasOwn(read.model.views[1]?.columns?.[0] ?? {}, 'comment'),
+    false,
+    'an empty view output-column comment carries no comment key',
+  );
+
+  await assert.rejects(
+    mapCatalog(
+      payload({
+        views: [
+          viewRow('public', 'v', {
+            columns: [{ attnum: 1, name: 'one', type: 'integer', comment: 'nul\u0000inside' }],
+          }),
+        ],
+      }),
+    ),
+    /catalog payload\.views\[0\]\.columns\[0\]\.comment must not contain a NUL character/,
+  );
   assert.deepEqual(read.diagnostics, []);
 });
 
@@ -2006,6 +2041,42 @@ test('normalizes empty comment text and refuses NUL in every catalog comment fam
       modelKey: 'comment',
       build: (comment) => payload({ views: [viewRow('public', 'v', { comment })] }),
       entry: (read) => read.model.views[0]!,
+    },
+    {
+      name: 'identity sequence',
+      path: 'catalog payload.sequences[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'id', { type: 'integer', attidentity: 'a' })],
+          sequences: [
+            sequence('public', 't_id_seq', {
+              dataType: 'integer',
+              maxValue: '2147483647',
+              ownerKind: 'identity',
+              ownerSchema: 'public',
+              ownerTable: 't',
+              ownerColumn: 'id',
+              comment,
+            }),
+          ],
+        }),
+      entry: (read) => read.model.tables[0]!.columns[0]!.identity!,
+    },
+    {
+      name: 'view output column',
+      path: 'catalog payload.views[0].columns[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          views: [
+            viewRow('public', 'v', {
+              columns: [{ attnum: 1, name: 'one', type: 'integer', comment }],
+            }),
+          ],
+        }),
+      entry: (read) => read.model.views[0]!.columns![0]!,
     },
     {
       name: 'extension',
@@ -3024,6 +3095,27 @@ test('maps a matview-owned index into model.views with its conventional name str
   );
 
   assert.deepEqual(read.model.views[0]?.indexes, [{ unique: false, columns: ['id'] }]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+// Shipped-behavior guard, NOT red-first evidence: ADR 0055 already reads matview-owned index
+// comments (the index query's `relkind IN ('r','m')` and `mapIndexRows`' `comment` copy), so this
+// pin is expected to pass before any change in this workstream.
+test('shipped-behavior guard: maps a matview-owned index comment through Index.comment', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [viewRow('public', 'mv', { materialized: true })],
+      indexes: [
+        index('public', 'mv', 'mv_id_idx', definition('public', 'mv', 'mv_id_idx', 'id'), {
+          comment: 'matview index comment',
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.views[0]?.indexes, [
+    { unique: false, columns: ['id'], comment: 'matview index comment' },
+  ]);
   assert.deepEqual(read.diagnostics, []);
 });
 
