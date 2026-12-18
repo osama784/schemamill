@@ -543,7 +543,8 @@ SELECT json_build_object(
             SELECT
               attribute.attnum AS attnum,
               attribute.attname AS name,
-              pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS type
+              pg_catalog.format_type(attribute.atttypid, attribute.atttypmod) AS type,
+              pg_catalog.col_description(relation.oid, attribute.attnum) AS comment
             FROM pg_catalog.pg_attribute AS attribute
             WHERE attribute.attrelid = relation.oid
               AND attribute.attnum > 0
@@ -1695,7 +1696,13 @@ function viewFromRow(row: ViewRow, indexes?: readonly Index[]): View {
     definition: viewDefinition(row.definition),
     ...(row.columns === undefined || row.columns.length === 0
       ? {}
-      : { columns: row.columns.map((column) => ({ name: column.name, type: column.type })) }),
+      : {
+          columns: row.columns.map((column) => ({
+            name: column.name,
+            type: column.type,
+            ...(column.comment === undefined ? {} : { comment: column.comment }),
+          })),
+        }),
     ...(row.dependsOn === undefined || row.dependsOn.length === 0
       ? {}
       : { dependsOn: row.dependsOn.map((dependency) => ({ ...dependency })) }),
@@ -1773,16 +1780,27 @@ function identityFor(
       `catalog payload: identity column "${place}" has type "${column.type}", which is not an integer type`,
     );
   }
-  return effectiveIdentity(dataType, {
-    generated: identityGeneration(column.attidentity, place),
-    sequenceName: { schema: mapped.row.schema, name: mapped.row.name },
-    increment: mapped.row.increment,
-    minValue: mapped.row.minValue,
-    maxValue: mapped.row.maxValue,
-    start: mapped.row.start,
-    cache: mapped.row.cache,
-    cycle: mapped.row.cycle,
-  });
+  // The sequence row's comment is already normalized by `parseSequenceRow`; reading it again
+  // keeps the shared comment posture at the attach site. `effectiveIdentity` never carries the
+  // key, so a conditional spread here keeps uncommented identities byte-identical.
+  const comment = expectCommentText(
+    mapped.row as unknown as Record<string, unknown>,
+    `catalog payload sequence "${mapped.row.schema}.${mapped.row.name}"`,
+    'comment',
+  );
+  return {
+    ...effectiveIdentity(dataType, {
+      generated: identityGeneration(column.attidentity, place),
+      sequenceName: { schema: mapped.row.schema, name: mapped.row.name },
+      increment: mapped.row.increment,
+      minValue: mapped.row.minValue,
+      maxValue: mapped.row.maxValue,
+      start: mapped.row.start,
+      cache: mapped.row.cache,
+      cycle: mapped.row.cycle,
+    }),
+    ...(comment === null ? {} : { comment }),
+  };
 }
 
 /** The model mode an `attidentity` letter states (`'a'` always, `'d'` by default). */
@@ -2958,7 +2976,11 @@ function parseViewRow(value: unknown, path: string): ViewRow {
       : expectArray(row, 'columns', path)
           .map((value, index) => parseViewColumnRow(value, `${path}.columns[${index}]`))
           .sort((left, right) => left.attnum - right.attnum)
-          .map(({ name: columnName, type }) => ({ name: columnName, type }));
+          .map(({ name: columnName, type, comment }) => ({
+            name: columnName,
+            type,
+            ...(comment === null ? {} : { comment }),
+          }));
   const dependsOn =
     row.dependsOn === undefined
       ? undefined
@@ -3006,14 +3028,20 @@ function parseViewDependencyRow(value: unknown, path: string): ViewDependency {
 function parseViewColumnRow(
   value: unknown,
   path: string,
-): { readonly attnum: number; readonly name: string; readonly type: string } {
+): {
+  readonly attnum: number;
+  readonly name: string;
+  readonly type: string;
+  readonly comment: string | null;
+} {
   const row = expectObject(value, path);
-  expectFields(row, path, ['attnum', 'name', 'type']);
-  return {
-    attnum: expectInteger(row, path, 'attnum', 1),
-    name: expectString(row, path, 'name'),
-    type: expectString(row, path, 'type'),
-  };
+  expectFields(row, path, ['attnum', 'name', 'type', 'comment']);
+  const attnum = expectInteger(row, path, 'attnum', 1);
+  const name = expectString(row, path, 'name');
+  const type = expectString(row, path, 'type');
+  // Validate the comment only after `type` so a non-string type keeps its pinned diagnostic.
+  const comment = expectCommentText(row, path, 'comment');
+  return { attnum, name, type, comment };
 }
 
 /**

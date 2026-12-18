@@ -779,6 +779,7 @@ function serializeIdentity(identity: Identity): object {
     start: identity.start,
     cache: identity.cache,
     cycle: identity.cycle,
+    ...(identity.comment === undefined ? {} : { comment: identity.comment }),
   };
 }
 
@@ -902,7 +903,11 @@ function serializeOwner(owner: SequenceOwner): object {
 }
 
 function serializeViewColumn(column: ViewOutputColumn): object {
-  return { name: column.name, type: column.type };
+  return {
+    name: column.name,
+    type: column.type,
+    ...(column.comment === undefined ? {} : { comment: column.comment }),
+  };
 }
 
 function serializeViewDependency(dependency: ViewDependency): object {
@@ -1027,6 +1032,7 @@ const IDENTITY_KEYS = [
   'start',
   'cache',
   'cycle',
+  'comment',
 ] as const;
 const KEY_KEYS = ['name', 'columns', 'deferrable', 'initiallyDeferred', 'comment'] as const;
 const CHECK_CONSTRAINT_KEYS = ['name', 'expression', 'enforcement', 'comment'] as const;
@@ -1088,7 +1094,7 @@ const VIEW_KEYS = [
   'checkOption',
   'comment',
 ] as const;
-const VIEW_COLUMN_KEYS = ['name', 'type'] as const;
+const VIEW_COLUMN_KEYS = ['name', 'type', 'comment'] as const;
 const VIEW_DEPENDENCY_KEYS = ['kind', 'schema', 'name'] as const;
 const EXTENSION_KEYS = ['schema', 'name', 'comment'] as const;
 const NAME_KEYS = ['schema', 'name'] as const;
@@ -1905,6 +1911,8 @@ function parseIdentity(value: unknown, path: string): Parsed<Identity> {
     if (!cache.ok) return cache;
     const cycle = parseBoolean(object.cycle, fieldPath(path, 'cycle'));
     if (!cycle.ok) return cycle;
+    const comment = parseOptional(object.comment, fieldPath(path, 'comment'), parseComment);
+    if (!comment.ok) return comment;
     return parsed({
       generated: generated.value,
       ...(sequenceName.value === undefined ? {} : { sequenceName: sequenceName.value }),
@@ -1914,6 +1922,7 @@ function parseIdentity(value: unknown, path: string): Parsed<Identity> {
       start: start.value,
       cache: cache.value,
       cycle: cycle.value,
+      ...(comment.value === undefined ? {} : { comment: comment.value }),
     });
   });
 }
@@ -2268,7 +2277,13 @@ function parseViewOutputColumn(value: unknown, path: string): Parsed<ViewOutputC
     if (!name.ok) return name;
     const type = parseString(object.type, fieldPath(path, 'type'));
     if (!type.ok) return type;
-    return parsed({ name: name.value, type: type.value });
+    const comment = parseOptional(object.comment, fieldPath(path, 'comment'), parseComment);
+    if (!comment.ok) return comment;
+    return parsed({
+      name: name.value,
+      type: type.value,
+      ...(comment.value === undefined ? {} : { comment: comment.value }),
+    });
   });
 }
 

@@ -2308,6 +2308,127 @@ test('serializeModel round-trips view output columns, including unknown types, w
   assert.doesNotMatch(serialized.slice(serialized.indexOf('"name": "unknown"')), /"columns"/);
 });
 
+/** A model whose identity column and view output column may each carry a comment. */
+function commentCarrierModel(
+  identityComment: string | undefined,
+  viewColumnComment: string | undefined,
+): Model {
+  return {
+    tables: [
+      {
+        schema: 'public',
+        name: 't',
+        columns: [
+          {
+            name: 'id',
+            type: 'bigint',
+            notNull: true,
+            identity: {
+              generated: 'always',
+              increment: '1',
+              minValue: '1',
+              maxValue: '9223372036854775807',
+              start: '1',
+              cache: '1',
+              cycle: false,
+              ...(identityComment === undefined ? {} : { comment: identityComment }),
+            },
+          },
+        ],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [],
+      },
+    ],
+    sequences: [],
+    views: [
+      {
+        schema: 'public',
+        name: 'v',
+        materialized: false,
+        definition: 'SELECT id AS a FROM t',
+        columns: [
+          {
+            name: 'a',
+            type: 'bigint',
+            ...(viewColumnComment === undefined ? {} : { comment: viewColumnComment }),
+          },
+        ],
+      },
+    ],
+    extensions: [],
+  };
+}
+
+test('serializeModel round-trips identity and view output column comments without loss', async (t) => {
+  const model = commentCarrierModel('identity comment', 'view column comment');
+  const bytes = serializeModel(model);
+
+  assert.match(bytes, /"comment": "identity comment"/);
+  assert.match(bytes, /"comment": "view column comment"/);
+
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, bytes);
+
+  const resolved = await resolveOk(dir);
+
+  assert.deepStrictEqual(resolved.model, model);
+  assert.equal(serializeModel(resolved.model), bytes);
+});
+
+// shipped-behavior guard, NOT red-first evidence
+test('serializeModel keeps identity and view output columns byte-identical when comments are absent', async (t) => {
+  const model = commentCarrierModel(undefined, undefined);
+  const bytes = serializeModel(model);
+
+  assert.equal(bytes.includes('"comment"'), false);
+  const payload = JSON.parse(bytes) as {
+    tables: Array<{ columns: Array<{ identity: Record<string, unknown> }> }>;
+    views: Array<{ columns: Array<Record<string, unknown>> }>;
+  };
+  assert.deepStrictEqual(Object.keys(payload.tables[0]!.columns[0]!.identity), [
+    'generated',
+    'increment',
+    'minValue',
+    'maxValue',
+    'start',
+    'cache',
+    'cycle',
+  ]);
+  assert.deepStrictEqual(Object.keys(payload.views[0]!.columns[0]!), ['name', 'type']);
+
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, bytes);
+  const resolved = await resolveOk(dir);
+
+  assert.equal('comment' in resolved.model.tables[0]!.columns[0]!.identity!, false);
+  assert.equal('comment' in resolved.model.views[0]!.columns![0]!, false);
+  assert.equal(serializeModel(resolved.model), bytes);
+});
+
+// shipped-behavior guard, NOT red-first evidence
+test('resolveWorkspace fails closed on an unknown key inside an identity or view output column', async (t) => {
+  const identityDiagnostic = await resolvePayload(t, {
+    tables: [tablePayload({ columns: [columnWithIdentity({ bogus: true })] })],
+    sequences: [],
+  });
+  assert.equal(identityDiagnostic.code, 'workspace-model-invalid');
+  assert.equal(
+    identityDiagnostic.message,
+    'invalid model: unknown field tables[0].columns[0].identity.bogus',
+  );
+
+  const columnDiagnostic = await resolvePayload(t, {
+    tables: [],
+    sequences: [],
+    views: [viewPayload({ columns: [{ name: 'a', type: 'integer', bogus: true }] })],
+  });
+  assert.equal(columnDiagnostic.code, 'workspace-model-invalid');
+  assert.equal(columnDiagnostic.message, 'invalid model: unknown field views[0].columns[0].bogus');
+});
+
 test('serializeModel round-trips view dependencies and rejects an unknown dependency kind', async (t) => {
   const dir = await fixtureDir(t);
   const model: Model = {

@@ -664,6 +664,11 @@ export interface ViewOutputColumn {
   readonly name: string;
   /** The canonical `format_type` text, or `''` when the type is unknown. */
   readonly type: string;
+  /**
+   * The output column's PostgreSQL comment, stored verbatim; absent means none. An empty string is
+   * not a comment (`COMMENT … IS ''` removes it), text is never whitespace-normalized, and no NUL.
+   */
+  readonly comment?: string;
 }
 
 /**
