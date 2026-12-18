@@ -195,6 +195,24 @@ test(
   },
 );
 
+test('offline: dump normalization strips fresh restrict nonces but keeps real content differences', () => {
+  const wrapped = (token: string, body: string): string =>
+    `\\restrict ${token}\n${body}\\unrestrict ${token}\n`;
+  const body = 'CREATE TABLE public.widgets (\n    id integer NOT NULL\n);\n';
+  const changed = 'CREATE TABLE public.widgets (\n    id bigint NOT NULL\n);\n';
+
+  assert.equal(
+    normalizeDump(wrapped('AAAAAAAAAAAAAAAA', body)),
+    normalizeDump(wrapped('BBBBBBBBBBBBBBBB', body)),
+    'a fresh sandbox token is not a database write',
+  );
+  assert.notEqual(
+    normalizeDump(wrapped('AAAAAAAAAAAAAAAA', body)),
+    normalizeDump(wrapped('AAAAAAAAAAAAAAAA', changed)),
+    'a real content difference is still detected',
+  );
+});
+
 /** The root from a success line, with line endings normalized, for a platform-stable compare. */
 function normalizedRoot(stdout: string): string {
   const prefix = 'Initialized workspace at ';
@@ -266,10 +284,20 @@ async function dropDatabase(baseUrl: string, database: string): Promise<void> {
   }
 }
 
-/** `pg_dump --schema-only --no-owner --no-privileges`, with Windows CRLF normalized back to LF. */
+/**
+ * Normalizes a raw dump before comparison: CRLF to LF, then drop the `\restrict`/`\unrestrict`
+ * meta-command pair. `pg_dump` 13/18 wraps every dump with that pair, and its psql sandbox token
+ * is freshly random per invocation, so two dumps of an unchanged database are not byte-equal
+ * until those two lines are stripped.
+ */
+function normalizeDump(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/^\\(?:un)?restrict [A-Za-z0-9_-]+\n/gm, '');
+}
+
+/** `pg_dump --schema-only --no-owner --no-privileges`, with sandbox nonces and CRLF normalized. */
 async function dump(url: string): Promise<string> {
   const text = await run('pg_dump', ['--schema-only', '--no-owner', '--no-privileges', '-d', url]);
-  return text.replace(/\r\n/g, '\n');
+  return normalizeDump(text);
 }
 
 /** `psql` with client-local settings off and error stops on. */
