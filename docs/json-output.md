@@ -20,12 +20,12 @@ Every document starts with these fields in this order. The example is a `compare
     "baseline": {
       "source": "dump",
       "path": "baseline.sql",
-      "model": { "tables": 2, "sequences": 0, "views": 1, "extensions": 0 }
+      "model": { "tables": 2, "sequences": 0, "views": 1, "extensions": 0, "routines": 0, "triggers": 0, "rules": 0 }
     },
     "target": {
       "source": "dump",
       "path": "target.sql",
-      "model": { "tables": 2, "sequences": 1, "views": 2, "extensions": 1 }
+      "model": { "tables": 2, "sequences": 1, "views": 2, "extensions": 1, "routines": 0, "triggers": 0, "rules": 0 }
     }
   },
   "diagnostics": { "baseline": [], "target": [] },
@@ -49,8 +49,8 @@ A side object has:
 | --- | --- | --- |
 | `source` | `"dump"` \| `"workspace"` | How the side was sourced. |
 | `path` | string, optional | Present exactly for a dump, with the path the command received; omitted for a workspace. |
-| `model.tables`, `model.sequences`, `model.views`, `model.extensions` | integer | Counts of the four v1 modeled families, written in that order. |
-| `model.defaultPrivileges?` | integer, optional | Count of the modeled cluster-wide default privileges — `0` when the model declares none. Present only under `--json-counts`, after the four v1 counts; omitted otherwise. No identity or comparison semantics. |
+| `model.tables`, `model.sequences`, `model.views`, `model.extensions`, `model.routines`, `model.triggers`, `model.rules` | integer | Counts of the modeled families, written in that order; an absent optional family counts as `0`. |
+| `model.defaultPrivileges?` | integer, optional | Count of the modeled cluster-wide default privileges — `0` when the model declares none. Present only under `--json-counts`, after `extensions`; omitted otherwise. No identity or comparison semantics. |
 
 A `plan` result carries the semantic plan in this order; `result.sql` is absent unless `--json-sql` and then holds the exact human Migration SQL bytes (`plan` still renders for validation — see [Streams, verbose, and exit status](#streams-verbose-and-exit-status)):
 
@@ -65,7 +65,7 @@ A group is `{ "start": number, "end": number, "transactional": boolean }`: a hal
 
 ## DTOs
 
-Each DTO is built explicitly by `packages/cli/src/json.ts`; no internal class crosses the boundary. A `?` in a field list marks an optional key that is omitted when absent, never emitted as `null`. Embedded model values — a table, column, sequence, view, extension, index, constraint (including an exclusion constraint's optional `elements`, `accessMethod`, `where`, `deferrable`, `initiallyDeferred`, and `comment`), identity, generated-column descriptor, storage-parameter map, policy, or row-level-security state — reuse the field names and optional-field omission of `serializeModel`; step payloads are flattened exactly as the core union reads. An embedded table always carries `policies` (in model order, which is name order on imported models) and carries `rowLevelSecurity` only when either bit is set. A `policy` is `{ "name", "command", "permissive", "roles", "using?", "withCheck?" }`, with `command` one of `all`, `select`, `insert`, `update`, `delete`, `roles` empty for `PUBLIC`, and both expressions omitted when the source stated none. A `rowLevelSecurity` is `{ "enabled", "forced" }`. The recursive key set of each kind is pinned by the mapper's contract checks, and the dispatch is exhaustive: a new core kind fails the build until it is mapped here too. A `render-refusal` entity may be either a `name-collision` or an additive `unsupported-declaration` (`schema`, `table?`, `declaration`, `targetVersion`, `floor`); both go through the same `mapHazardEntity` dispatch, so the new form adds no envelope key.
+Each DTO is built explicitly by `packages/cli/src/json.ts`; no internal class crosses the boundary. A `?` in a field list marks an optional key that is omitted when absent, never emitted as `null`. Embedded model values — a table, column, sequence, view, extension, index, constraint (including an exclusion constraint's optional `elements`, `accessMethod`, `where`, `deferrable`, `initiallyDeferred`, and `comment`), identity, generated-column descriptor, storage-parameter map, policy, routine, trigger, rule, or row-level-security state — reuse the field names and optional-field omission of `serializeModel`; step payloads are flattened exactly as the core union reads. An embedded table always carries `policies` (in model order, which is name order on imported models) and carries `rowLevelSecurity` only when either bit is set. A `policy` is `{ "name", "command", "permissive", "roles", "using?", "withCheck?" }`, with `command` one of `all`, `select`, `insert`, `update`, `delete`, `roles` empty for `PUBLIC`, and both expressions omitted when the source stated none. A `rowLevelSecurity` is `{ "enabled", "forced" }`. The recursive key set of each kind is pinned by the mapper's contract checks, and the dispatch is exhaustive: a new core kind fails the build until it is mapped here too. A `render-refusal` entity may be either a `name-collision` or an additive `unsupported-declaration` (`schema`, `table?`, `declaration`, `targetVersion`, `floor`); both go through the same `mapHazardEntity` dispatch, so the new form adds no envelope key.
 
 ### Change
 
@@ -83,9 +83,15 @@ Each DTO is built explicitly by `packages/cli/src/json.ts`; no internal class cr
 | `view-index-changed` | `owner`, `before`, `after` |
 | `extension-added`, `extension-removed` | `extension` |
 | `extension-changed` | `extension`, `changes` |
+| `routine-added`, `routine-removed` | `routine` |
+| `routine-changed` | `routine`, `changes`, `before`, `after` |
+| `trigger-added`, `trigger-removed` | `trigger` |
+| `trigger-changed` | `trigger`, `changes`, `before`, `after` |
+| `rule-added`, `rule-removed` | `rule` |
+| `rule-changed` | `rule`, `changes`, `before`, `after` |
 | `comment-changed` | `target`, `before?`, `after?` |
 
-On an added or removed family, `table`, `sequence`, `view`, and `extension` carry the full model payload. On a `*-changed` change they carry just the identity (`schema` and `name`; an extension is identified by `name` alone). The `changes` array of `table-changed` holds TableChange objects; the `changes` array of `sequence-changed`, `view-changed`, and `extension-changed` holds field pairs `{ field, before?, after?, converted? }`, where `converted` appears only on identity and sequence field changes.
+On an added or removed family, `table`, `sequence`, `view`, `extension`, `routine`, `trigger`, and `rule` carry the full model payload. On a `*-changed` change they carry just the identity (`schema` and `name`; an extension is identified by `name` alone; a routine also carries its canonical `args` and `kind`, and a trigger or rule its target `table`). The `changes` array of `table-changed` holds TableChange objects; the `changes` array of `sequence-changed`, `view-changed`, `extension-changed`, `routine-changed`, `trigger-changed`, and `rule-changed` holds field pairs `{ field, before?, after?, converted? }`, where `converted` appears only on identity and sequence field changes.
 
 TableChange objects, nested under `table-changed`:
 
@@ -127,6 +133,9 @@ An `identity` on `column-changed` is an IdentityChange: `added`, `removed`, and 
 | `check-constraint` | `table`, `checkConstraint` |
 | `exclusion-constraint` | `table`, `exclusionConstraint` |
 | `foreign-key` | `table`, `foreignKey` |
+| `routine` | `routine` |
+| `trigger` | `trigger` |
+| `rule` | `rule` |
 
 An embedded `column` payload carries the optional `notNullComment` field beside `notNullName` when the column declares a not-null constraint comment ([ADR 0038](./adr/0038-not-null-constraint-comments-travel-the-model.md)); both keys are omitted when absent. It also carries `generated` as `{ "expression", "stored" }` when the column is generated, omitted when it is not; `expression` is the opaque generation text and `stored` distinguishes `STORED` from `VIRTUAL`. An embedded `table` carries `storageParameters` as a map of opaque parameter names to textual values when the source stated any, omitted when none were stated. The `not-null` target carries the whole column, not just its name, so a renderer can resolve the constraint by `notNullName ?? synthesizedNotNullName` when a generated name was stripped on import; its comment key is `[schema, table, 'not-null', column]`, distinct from the plain column target's key.
 
@@ -164,12 +173,18 @@ A view-index change or index step names its owner with `kind: "table"` (`table`)
 | `create-extension` | `extension` |
 | `alter-extension` | `extension`, `fields` |
 | `drop-extension` | `extension` |
+| `create-routine` | `routine`, `replace?` |
+| `drop-routine` | `routine` |
+| `create-trigger` | `trigger` |
+| `drop-trigger` | `trigger` |
+| `create-rule` | `rule`, `replace?` |
+| `drop-rule` | `rule` |
 | `create-view`, `replace-view` | `view` |
 | `drop-view` | `view`, `materialized` |
 | `comment` | `target`, `text?` |
 
 On an `alter-row-level-security` step, `field` is `enabled` or `forced` and `value` is the target boolean for that one bit; a `create-policy` or `drop-policy` step's `table` is an identity and its `policy` is the full policy payload. An `alter-policy` step's `before` and `after` are both full policy payloads: it replaces the name-matched pair's drop+create when the pair keeps its identity, command, permissive, and clause presence. The diff's `inPlace` eligibility marker stays internal and never appears in compare JSON.
-A `table`, `sequence`, `view`, or `extension` field on a create step carries the full model payload; on the matching drop or alter step it carries the identity. A `fields` array holds field pairs as described under Change. `alter-sequence` and `alter-extension` carry field pairs in their `fields` arrays, and `alter-identity` carries identity field pairs (which may include `converted`).
+A `table`, `sequence`, `view`, `extension`, `routine`, `trigger`, or `rule` field on a create step carries the full model payload; on the matching drop or alter step it carries the identity (a routine's `RoutineReference`, a trigger's or rule's `ProgrammableObjectIdentity`). A `fields` array holds field pairs as described under Change. `alter-sequence` and `alter-extension` carry field pairs in their `fields` arrays, and `alter-identity` carries identity field pairs (which may include `converted`).
 
 ### Hazard
 
@@ -216,7 +231,7 @@ Three values are machine-specific and therefore normalized only when a golden is
 
 ## Versioning
 
-`schemaVersion` is the integer `1`. It bumps when a field is removed or renamed, a field's type or meaning changes, an enumerated value's meaning changes, or the envelope's required shape changes. It does not bump for an additive optional field or an additive new `command` value. Adding the `render-refusal` hazard kind did not bump: no existing value changed meaning and no required shape changed ([ADR 0043](./adr/0043-render-refusals-are-reported-hazards.md)). The policy workstream likewise does not bump: four new `TableChange` kinds, three new `Step` kinds, the optional `table.rowLevelSecurity` and `result.policyRefusal` fields, and the canonical `table` payload's new `policies` key (the same projection `export --format json` and the workspace already write under [ADR 0023](./adr/0023-export-projects-the-model.md)) are new enumerated values and additive fields; no existing field's meaning or shape changes, so the rule under [ADR 0033](./adr/0033-json-output-envelope.md) keeps `schemaVersion` at `1`. Consumers must ignore unknown keys: additive changes are compatible, and a breaking change is a new integer, never a silent reshape of version 1. The generated-column descriptor, the storage-parameter map, the `storage-parameters-changed` and `alter-storage-parameters` kinds, and the `generated-column-rewrite` hazard are likewise additive fields and enumerated values with no changed meaning, so they keep `schemaVersion` at `1` as well. Consumers should branch on `command` before reading `result`, since the result shape is command-specific.
+`schemaVersion` is the integer `1`. It bumps when a field is removed or renamed, a field's type or meaning changes, an enumerated value's meaning changes, or the envelope's required shape changes. It does not bump for an additive optional field or an additive new `command` value. Adding the `render-refusal` hazard kind did not bump: no existing value changed meaning and no required shape changed ([ADR 0043](./adr/0043-render-refusals-are-reported-hazards.md)). The policy workstream likewise does not bump: four new `TableChange` kinds, three new `Step` kinds, the optional `table.rowLevelSecurity` and `result.policyRefusal` fields, and the canonical `table` payload's new `policies` key (the same projection `export --format json` and the workspace already write under [ADR 0023](./adr/0023-export-projects-the-model.md)) are new enumerated values and additive fields; no existing field's meaning or shape changes, so the rule under [ADR 0033](./adr/0033-json-output-envelope.md) keeps `schemaVersion` at `1`. Consumers must ignore unknown keys: additive changes are compatible, and a breaking change is a new integer, never a silent reshape of version 1. The generated-column descriptor, the storage-parameter map, the `storage-parameters-changed` and `alter-storage-parameters` kinds, and the `generated-column-rewrite` hazard are likewise additive fields and enumerated values with no changed meaning, so they keep `schemaVersion` at `1` as well. The programmable-object additions follow the same rule: the new family count fields, `Change`, `Step`, `CommentTarget`, and hazard-identity variants are additive fields and enumerated values, and the table refusal keeps its exact bytes, so no existing field's meaning or shape changes and `schemaVersion` stays `1`. Consumers should branch on `command` before reading `result`, since the result shape is command-specific.
 
 This rule applies to the `compare` and `plan` documents only. The `export --format json` projection stays bare canonical model bytes with no envelope or version ([ADR 0023](./adr/0023-export-projects-the-model.md)); [ADR 0033](./adr/0033-json-output-envelope.md) records the decision.
 

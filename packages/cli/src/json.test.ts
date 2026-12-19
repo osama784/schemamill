@@ -981,6 +981,9 @@ const ALLOWED_KEYS = new Set<string>([
   'sequences',
   'views',
   'extensions',
+  'routines',
+  'triggers',
+  'rules',
   'diagnostics',
   'result',
   'changes',
@@ -1198,11 +1201,27 @@ test('the compare document has the documented envelope and carries only changes'
     baseline: {
       source: 'dump',
       path: 'baseline.sql',
-      model: { tables: 0, sequences: 0, views: 0, extensions: 0 },
+      model: {
+        tables: 0,
+        sequences: 0,
+        views: 0,
+        extensions: 0,
+        routines: 0,
+        triggers: 0,
+        rules: 0,
+      },
     },
     target: {
       source: 'workspace',
-      model: { tables: 0, sequences: 0, views: 0, extensions: 0 },
+      model: {
+        tables: 0,
+        sequences: 0,
+        views: 0,
+        extensions: 0,
+        routines: 0,
+        triggers: 0,
+        rules: 0,
+      },
     },
   });
   assert.deepEqual(document.diagnostics.baseline.map(kindOf), ['skip', 'flag', 'error']);
@@ -1223,10 +1242,16 @@ test('the plan document carries targetVersion, steps, groups and hazards and no 
   assert.ok(!JSON.stringify(document).includes('CREATE TABLE'), 'no rendered SQL leaked');
 });
 
-test('opt-in counts append defaultPrivileges after the four v1 counts, integer and 0 when absent', () => {
+test('family counts follow the model order and the opt-in default-privilege count stays after extensions', () => {
   const side: JsonSideInput = {
     ...DUMP_BASELINE,
-    model: { ...EMPTY_MODEL, defaultPrivileges: [DEFAULT_PRIVILEGE, DEFAULT_PRIVILEGE] },
+    model: {
+      ...EMPTY_MODEL,
+      defaultPrivileges: [DEFAULT_PRIVILEGE, DEFAULT_PRIVILEGE],
+      routines: [ROUTINE, ROUTINE],
+      triggers: [TRIGGER],
+      rules: [RULE],
+    },
   };
   const plain = buildJsonDocument(compareInput([], side, WORKSPACE_TARGET));
   const counted = buildJsonDocument(compareInput([], side, WORKSPACE_TARGET), true);
@@ -1236,6 +1261,9 @@ test('opt-in counts append defaultPrivileges after the four v1 counts, integer a
     'sequences',
     'views',
     'extensions',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.equal(
     'defaultPrivileges' in plain.sides.baseline.model,
@@ -1248,6 +1276,9 @@ test('opt-in counts append defaultPrivileges after the four v1 counts, integer a
     'views',
     'extensions',
     'defaultPrivileges',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.deepEqual(Object.keys(counted.sides.target.model), [
     'tables',
@@ -1255,9 +1286,18 @@ test('opt-in counts append defaultPrivileges after the four v1 counts, integer a
     'views',
     'extensions',
     'defaultPrivileges',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.equal(counted.sides.baseline.model.defaultPrivileges, 2);
   assert.equal(counted.sides.target.model.defaultPrivileges, 0, 'an absent collection counts as 0');
+  assert.equal(plain.sides.baseline.model.routines, 2);
+  assert.equal(plain.sides.baseline.model.triggers, 1);
+  assert.equal(plain.sides.baseline.model.rules, 1);
+  assert.equal(plain.sides.target.model.routines, 0, 'an absent collection counts as 0');
+  assert.equal(plain.sides.target.model.triggers, 0);
+  assert.equal(plain.sides.target.model.rules, 0);
   assert.ok(Number.isInteger(counted.sides.baseline.model.defaultPrivileges));
   assert.ok(Number.isInteger(counted.sides.target.model.defaultPrivileges));
   assert.ok(!JSON.stringify(counted).includes('"defaultPrivileges": null'));
@@ -1275,6 +1315,9 @@ test('the count flag reaches both sides of a plan document', () => {
     'views',
     'extensions',
     'defaultPrivileges',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.equal('defaultPrivileges' in buildJsonDocument(planInput()).sides.target.model, false);
 });
@@ -1705,6 +1748,9 @@ test('the documented field order is stable at every level', () => {
     'sequences',
     'views',
     'extensions',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.deepEqual(Object.keys(compare.diagnostics), ['baseline', 'target']);
   assert.deepEqual(Object.keys(compare.diagnostics.baseline[0]!), [

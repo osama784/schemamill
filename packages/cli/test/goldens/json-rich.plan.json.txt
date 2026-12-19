@@ -13,7 +13,10 @@
         "tables": 2,
         "sequences": 0,
         "views": 1,
-        "extensions": 0
+        "extensions": 0,
+        "routines": 0,
+        "triggers": 0,
+        "rules": 0
       }
     },
     "target": {
@@ -23,7 +26,10 @@
         "tables": 2,
         "sequences": 1,
         "views": 2,
-        "extensions": 1
+        "extensions": 1,
+        "routines": 0,
+        "triggers": 0,
+        "rules": 0
       }
     }
   },

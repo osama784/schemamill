@@ -1,0 +1,47 @@
+~ function public.calculate(pg_catalog.int4)
+    body $$ SELECT a + 1 $$ → $$ SELECT a + 2 $$
+    volatility volatile → immutable
+    strict false → true
+    privileges [] → [PUBLIC: execute]
+
++ function public.fresh(pg_catalog.text)
+    returns text
+    parameters in label text DEFAULT 'x'
+    language sql, volatility volatile, strict false, security invoker, parallel unsafe
+    body $$ SELECT label $$
+
+- function public.gone()
+    returns integer
+    parameters (none)
+    language sql, volatility volatile, strict false, security invoker, parallel unsafe
+    body $$ SELECT 1 $$
+
++ procedure public.touch(pg_catalog.int8)
+    returns (none)
+    parameters inout row_id bigint
+    language plpgsql, volatility volatile, strict false, security invoker, parallel unsafe
+    body $$ BEGIN row_id := row_id + 1; END $$
+
+- trigger public.audit.audit_delete
+    before delete for each row
+    execute function public.audit_row()
+
++ trigger public.audit.audit_update
+    after update for each row
+    execute function public.audit_row()
+    update of note
+    when (NEW.note IS NOT NULL)
+
++ rule public.audit.audit_no_update
+    on update do also nothing
+    comment "new rule note"
+
+~ comment on rule public.audit.audit_no_delete: "old rule note" → "new rule note"
+
++ comment on rule public.audit.audit_no_update: (none) → "new rule note"
+
+~ comment on trigger public.audit.audit_insert: "old trigger note" → "new trigger note"
+
+~ comment on function public.calculate(pg_catalog.int4): "old calculator" → "new calculator"
+
++ comment on function public.fresh(pg_catalog.text): (none) → "fresh function"

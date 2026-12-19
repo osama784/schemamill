@@ -97,7 +97,7 @@ export type JsonDocumentInput =
       readonly sql?: string;
     };
 
-/** The four v1 family counts in `serializeModel` order, plus the opt-in default-privilege count. */
+/** The family counts in `serializeModel` order, plus the opt-in default-privilege count. */
 export interface JsonModelCounts {
   readonly tables: number;
   readonly sequences: number;
@@ -105,6 +105,9 @@ export interface JsonModelCounts {
   readonly extensions: number;
   /** Emitted after `extensions` only under `--json-counts`; 0 when the model declares none. */
   readonly defaultPrivileges?: number;
+  readonly routines: number;
+  readonly triggers: number;
+  readonly rules: number;
 }
 
 /** A side's provenance: `path` is present exactly for a dump, never for a workspace. */
@@ -247,6 +250,9 @@ function mapModelCounts(model: Model, includeCounts: boolean): JsonModelCounts {
     views: model.views.length,
     extensions: model.extensions.length,
     ...(includeCounts ? { defaultPrivileges: model.defaultPrivileges?.length ?? 0 } : {}),
+    routines: model.routines?.length ?? 0,
+    triggers: model.triggers?.length ?? 0,
+    rules: model.rules?.length ?? 0,
   };
 }
 
@@ -690,6 +696,8 @@ function mapPrivilegeObject(object: ObjectPrivilegeTarget): object {
       return { kind: 'sequence', sequence: mapSequenceIdentity(object.sequence) };
     case 'routine':
       return { kind: 'routine', routine: mapRoutineReference(object.routine) };
+    default:
+      return assertNever(object, 'ObjectPrivilegeTarget');
   }
 }
 
@@ -825,6 +833,8 @@ function mapTriggerFieldChange(change: TriggerFieldChange): object {
     case 'when':
     case 'constraint':
       return mapFieldPair(change.field, change.before, change.after);
+    default:
+      return assertNever(change, 'TriggerFieldChange');
   }
 }
 

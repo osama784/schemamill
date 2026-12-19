@@ -51,6 +51,8 @@ const SCENES: readonly GoldenScene[] = [
   { name: 'not-null-comments', planArgs: ['--target-version', '18'] },
   { name: 'object-privileges' },
   { name: 'partition', planCode: 1 },
+  { name: 'programmable-objects' },
+  { name: 'programmable-objects-json', args: ['--json'], format: 'json' },
   { name: 'row-level-security' },
   { name: 'schema-edges' },
   { name: 'sequences' },
@@ -58,7 +60,7 @@ const SCENES: readonly GoldenScene[] = [
   { name: 'json-rich', args: ['--json'], format: 'json' },
 ];
 
-/** The 17 human scenes: their stdout assertions and goldens are unchanged by the JSON scenes. */
+/** The 20 human scenes: their stdout assertions and goldens are unchanged by the JSON scenes. */
 const TEXT_SCENES = SCENES.filter((scene) => scene.format !== 'json');
 
 /** Structured-JSON scenes: rich DTO payloads with a multi-group plan. */
@@ -225,6 +227,8 @@ test('introspect --help prints exactly the introspect help golden', async () => 
 });
 
 test('JSON goldens are byte-stable across repeated renders', async () => {
+  const scene = JSON_SCENES.find((candidate) => candidate.name === 'json-rich');
+  assert.ok(scene !== undefined, 'the json-rich JSON scene is registered');
   const baseline = fixturePath(`../test/fixtures/json-rich.baseline.sql`);
   const target = fixturePath(`../test/fixtures/json-rich.target.sql`);
 
@@ -236,6 +240,6 @@ test('JSON goldens are byte-stable across repeated renders', async () => {
     assert.equal(second.code, 0, `schemamill ${command} exited ${String(second.code)}`);
     // Raw bytes must not drift between renders: no timestamps, random IDs, or locale sorts.
     assert.equal(second.stdout, first.stdout, `${command}: a second render changed the bytes`);
-    assert.equal(normalizeJson(first.stdout), readJsonGolden(JSON_SCENES[0]!, command));
+    assert.equal(normalizeJson(first.stdout), readJsonGolden(scene, command));
   }
 });
