@@ -1480,9 +1480,24 @@ export function plan(baseline: Model, target: Model): Plan {
     }
   }
 
+  // An explicit drop is redundant only when the cascade from the removed owner table or column
+  // can actually reach the sequence in the baseline. A malformed baseline whose owner column is
+  // absent has nothing for the cascade to detach, so the sequence must be dropped explicitly.
+  const baselineOwnerTables = new Map(baseline.tables.map((table) => [keyOf(table), table]));
+  const baselineOwnerResolves = (owner: SequenceOwner): boolean => {
+    const table = baselineOwnerTables.get(keyOf(owner.table));
+    return table !== undefined && table.columns.some((column) => column.name === owner.column);
+  };
+
   const sequenceDrops: Step[] = [];
   for (const removed of application.removedSequences) {
-    if (removed.ownedBy !== undefined && ownerRemoved(removed.ownedBy)) continue;
+    if (
+      removed.ownedBy !== undefined &&
+      ownerRemoved(removed.ownedBy) &&
+      baselineOwnerResolves(removed.ownedBy)
+    ) {
+      continue;
+    }
     sequenceDrops.push({ kind: 'drop-sequence', sequence: removed.identity });
   }
 
