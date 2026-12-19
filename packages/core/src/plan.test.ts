@@ -5539,13 +5539,22 @@ test('an owner whose table and column are both missing reports the missing table
   );
 });
 
-test('a baseline owner column the baseline lacks still suppresses the explicit drop', () => {
+test('a baseline owner column the baseline lacks emits the explicit drop', () => {
   const baselineTable = table('t', { columns: [column('a')] });
 
   // The baseline is malformed: column `b` does not exist. Only target owners are validated, so
-  // planning succeeds; the removed table suppresses the explicit drop and the sequence is left
-  // behind, since PostgreSQL's cascade cannot reach a column that is not there (a known residual).
+  // planning still succeeds, but an owner that does not resolve in the baseline model can no
+  // longer suppress the explicit drop and leak the sequence.
   assertPlan(sequenceModel([sequence('s', { ownedBy: owner('t', 'b') })], baselineTable), model(), [
+    { kind: 'drop-table', table: identity('t') },
+    { kind: 'drop-sequence', sequence: identity('s') },
+  ]);
+});
+
+test('a baseline owner that resolves in the baseline model still suppresses the explicit drop', () => {
+  const baselineTable = table('t', { columns: [column('a')] });
+
+  assertPlan(sequenceModel([sequence('s', { ownedBy: owner('t', 'a') })], baselineTable), model(), [
     { kind: 'drop-table', table: identity('t') },
   ]);
 });
