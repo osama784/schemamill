@@ -2,7 +2,7 @@
     body $$ SELECT a + 1 $$ → $$ SELECT a + 2 $$
     volatility volatile → immutable
     strict false → true
-    privileges [] → [PUBLIC: execute]
+    privileges [] → [revoke PUBLIC: execute]
 
 + function public.fresh(pg_catalog.text)
     returns text

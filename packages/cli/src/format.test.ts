@@ -2575,6 +2575,40 @@ test('routine, trigger, and rule changes print their family lines and fields', (
   );
 });
 
+test('routine privilege changes print their grant or revoke action', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const changes: readonly Change[] = [
+    {
+      kind: 'routine-changed',
+      routine: routineRef,
+      changes: [
+        {
+          field: 'privileges',
+          before: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+          after: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+        },
+      ],
+      before: routine('f', {
+        args: ['integer'],
+        privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+      }),
+      after: routine('f', {
+        args: ['integer'],
+        privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+      }),
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ function public.f(integer)',
+      '    privileges [grant PUBLIC: EXECUTE] → [revoke PUBLIC: EXECUTE]',
+      '',
+    ].join('\n'),
+  );
+});
+
 test('programmable plan steps print their payloads and privilege objects', () => {
   const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
   const plan: Plan = {

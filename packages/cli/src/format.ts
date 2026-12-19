@@ -28,6 +28,7 @@ import type {
   Routine,
   RoutineArgument,
   RoutineFieldChange,
+  RoutinePrivilege,
   RoutineReference,
   Rule,
   RuleFieldChange,
@@ -778,6 +779,11 @@ function formatGrant(grant: Grant): string {
   return `${grant.grantee}${columns}: ${privileges}${option}`;
 }
 
+/** One routine privilege with its explicit action: `grant` or `revoke`, then the grant. */
+function formatRoutinePrivilege(privilege: RoutinePrivilege): string {
+  return `${privilege.action} ${formatGrant(privilege)}`;
+}
+
 /** The table, sequence, or routine a privilege step addresses. */
 function formatPrivilegeObject(object: ObjectPrivilegeTarget): string {
   switch (object.kind) {
@@ -1086,7 +1092,7 @@ function formatRoutine(sign: string, routine: Routine): string {
   }
   if (routine.owner !== undefined) lines.push(`    owner ${formatPresent(routine.owner)}`);
   for (const privilege of routine.privileges ?? []) {
-    lines.push(`    ${privilege.action} ${formatGrant(privilege)}`);
+    lines.push(`    ${formatRoutinePrivilege(privilege)}`);
   }
   for (const form of routine.unsupportedForms ?? []) {
     lines.push(
@@ -1151,8 +1157,8 @@ function formatRoutineField(field: RoutineFieldChange): string {
       return `owner ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
     case 'privileges':
       return (
-        `privileges [${(field.before ?? []).map(formatGrant).join(', ')}] → ` +
-        `[${(field.after ?? []).map(formatGrant).join(', ')}]`
+        `privileges [${(field.before ?? []).map(formatRoutinePrivilege).join(', ')}] → ` +
+        `[${(field.after ?? []).map(formatRoutinePrivilege).join(', ')}]`
       );
   }
 }
