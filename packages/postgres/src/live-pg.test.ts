@@ -16,6 +16,7 @@ import type {
   Model,
   Plan,
   ReadResult,
+  Routine,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
@@ -535,6 +536,10 @@ function assertOnlyLoadBearingSetupSql(): void {
       'CREATE TABLE public.like_source (id integer, label text);\nCREATE TABLE public.like_copy (LIKE public.like_source);',
     'object-privileges':
       'DO $$ BEGIN\n  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = \'Priv App User\') THEN\n    CREATE ROLE "Priv App User";\n  END IF;\nEND $$;',
+    'programmable-privileges':
+      "DO $$ BEGIN\n  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN\n    CREATE ROLE app_user;\n  END IF;\nEND $$;",
+    'programmable-refusals':
+      "CREATE TABLE public.refuse_t (id integer);\nCREATE VIEW public.refuse_v AS SELECT id FROM public.refuse_t;\nCREATE FUNCTION public.refuse_fn() RETURNS trigger LANGUAGE plpgsql\nAS $$ BEGIN RETURN NEW; END $$;\nCREATE TRIGGER refuse_args AFTER INSERT ON public.refuse_t\nFOR EACH ROW EXECUTE FUNCTION public.refuse_fn('one');\nCREATE TRIGGER refuse_instead INSTEAD OF INSERT ON public.refuse_v\nFOR EACH ROW EXECUTE FUNCTION public.refuse_fn();\nCREATE RULE refuse_action AS ON INSERT TO public.refuse_t\nDO ALSO INSERT INTO public.refuse_t VALUES (NEW.id);\nCREATE AGGREGATE public.refuse_agg(integer) (SFUNC = int4pl, STYPE = integer);",
     'partition-child-guards':
       "CREATE TABLE public.part (k integer, payload text) PARTITION BY RANGE (k);\nCREATE TABLE public.part_1 PARTITION OF public.part FOR VALUES FROM (0) TO (10);\nALTER TABLE public.part ADD CONSTRAINT part_payload_check CHECK (payload <> '');\nALTER TABLE public.part_1 ADD CONSTRAINT part_1_payload_check CHECK (payload <> '');\nCREATE INDEX part_1_payload_idx ON public.part_1 (payload);\nALTER TABLE public.part_1 ADD CONSTRAINT part_1_pkey PRIMARY KEY (k);",
   };
@@ -1381,21 +1386,30 @@ function withoutExpectedUnsupportedForms(
 }
 
 /**
- * A copy of `model` with the scene's excluded view facts removed. The catalog reports typed
- * output columns and dependency facts that a dump import cannot reproduce; a scene that declares
- * `introspectionIgnore` makes no `matches-import` parity claim for those named fields, so both
+ * A copy of `model` with the scene's excluded facts removed. The catalog reports typed view
+ * output columns and dependency facts that a dump import cannot reproduce, and routine owners
+ * and ACLs a `--no-owner --no-privileges` dump does not carry; a scene that declares
+ * `introspectionIgnore` makes no `matches-import` parity claim for those named facts, so both
  * sides are normalized before the comparison. Every other field stays byte-identical.
  */
-function withoutIgnoredViewFacts(model: Model, ignore: readonly IntrospectionIgnore[]): Model {
+function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[]): Model {
   if (ignore.length === 0) return model;
+  const views = model.views.map((view) => {
+    const normalized = { ...view } as { -readonly [K in keyof View]: View[K] };
+    if (ignore.includes('view.columns')) delete normalized.columns;
+    if (ignore.includes('view.dependsOn')) delete normalized.dependsOn;
+    return normalized;
+  });
+  const routines = model.routines?.map((routine) => {
+    const normalized = { ...routine } as { -readonly [K in keyof Routine]: Routine[K] };
+    if (ignore.includes('routine.owner')) delete normalized.owner;
+    if (ignore.includes('routine.privileges')) delete normalized.privileges;
+    return normalized;
+  });
   return {
     ...model,
-    views: model.views.map((view) => {
-      const normalized = { ...view } as { -readonly [K in keyof View]: View[K] };
-      if (ignore.includes('view.columns')) delete normalized.columns;
-      if (ignore.includes('view.dependsOn')) delete normalized.dependsOn;
-      return normalized;
-    }),
+    views,
+    ...(routines === undefined ? {} : { routines }),
   };
 }
 
@@ -1416,8 +1430,8 @@ async function assertIntrospection(
   const reader: CatalogReader<string, Model, Diagnostic> = catalogReader;
   const introspected = await reader.introspect(appliedUrl);
   if (assertion.assert === 'matches-import') {
-    const introspectedModel = withoutIgnoredViewFacts(introspected.model, ignore);
-    const appliedModel = withoutIgnoredViewFacts(applied.model, ignore);
+    const introspectedModel = withoutIgnoredFacts(introspected.model, ignore);
+    const appliedModel = withoutIgnoredFacts(applied.model, ignore);
     assert.deepEqual(
       introspected.diagnostics,
       [],

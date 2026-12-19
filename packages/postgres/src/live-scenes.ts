@@ -26,6 +26,8 @@ import type {
   PrimaryKey,
   ReadResult,
   RowLevelSecurity,
+  Routine,
+  Rule,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -34,6 +36,7 @@ import type {
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   UnsupportedForm,
   View,
@@ -344,6 +347,64 @@ const view = (name: string, fields: Partial<Omit<View, 'name'>> = {}): View => (
   ...fields,
 });
 
+/** A routine named `name`: a public SQL function with an empty argument list unless overridden. */
+const routine = (name: string, fields: Partial<Omit<Routine, 'name'>> = {}): Routine => ({
+  schema: 'public',
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A trigger on `tableName` named `name`: AFTER INSERT, statement level, unless overridden. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fn: TableIdentity,
+  fields: Partial<Omit<Trigger, 'table' | 'name' | 'function'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: fn,
+  ...fields,
+});
+
+/** A rule on `tableName` named `name`: an ALSO INSERT rule unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'insert',
+  also: true,
+  ...fields,
+});
+
+/** A model of `base` with the given programmable arrays appended. */
+const withProgrammable = (
+  base: Model,
+  parts: {
+    readonly routines?: readonly Routine[];
+    readonly triggers?: readonly Trigger[];
+    readonly rules?: readonly Rule[];
+  },
+): Model => ({
+  ...base,
+  ...(parts.routines === undefined ? {} : { routines: parts.routines }),
+  ...(parts.triggers === undefined ? {} : { triggers: parts.triggers }),
+  ...(parts.rules === undefined ? {} : { rules: parts.rules }),
+});
+
 /** The owner link for a sequence: `tableName.columnName`, `public` unless overridden. */
 const sequenceOwner = (
   tableName: string,
@@ -452,11 +513,13 @@ export type SceneIntrospection =
   | { readonly assert: 'flags'; readonly expected: readonly Diagnostic[] };
 
 /**
- * A view fact a scene deliberately excludes from `matches-import`: the catalog reports typed
- * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)). Both sides are normalized before the deep-equality, so no
- * parity is claimed for the named facts.
+ * A fact a scene deliberately excludes from `matches-import`: the catalog reports typed view
+ * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)), and routine owners and ACLs that a
+ * `--no-owner --no-privileges` dump does not carry. Both sides are normalized before the
+ * deep-equality, so no parity is claimed for the named facts.
  */
-export type IntrospectionIgnore = 'view.columns' | 'view.dependsOn';
+export type IntrospectionIgnore =
+  'view.columns' | 'view.dependsOn' | 'routine.owner' | 'routine.privileges';
 
 /**
  * A refused source form a scene expects a dump to preserve on both sides of the round trip.
@@ -9584,6 +9647,503 @@ const persistenceAttributesScene = (): LiveScene => {
   };
 };
 
+/**
+ * Routine round trip: a function and a procedure in the baseline, both replaced in the target
+ * (the function's body, volatility, and comment; the procedure's body). The scene dumps with
+ * `--schema-only` because the catalog read states the routine owner, which the default
+ * `--no-owner` dump would not carry; ACLs stay the default on both sides, so no ACL statement
+ * is dumped and the catalog states none (a NULL `proacl` is PUBLIC's implicit EXECUTE).
+ */
+const programmableRoutinesScene = (): LiveScene => {
+  const calculate = (fields: Partial<Routine> = {}): Routine =>
+    routine('calculate', {
+      args: ['pg_catalog.int4'],
+      parameters: [{ mode: 'in', name: 'value', type: 'integer' }],
+      language: 'sql',
+      returnType: 'integer',
+      body: '$$ SELECT value + 1 $$',
+      ...fields,
+    });
+  const logEvent = (body: string): Routine =>
+    routine('log_event', {
+      kind: 'procedure',
+      parameters: [{ mode: 'in', name: 'note', type: 'text' }],
+      language: 'plpgsql',
+      body,
+    });
+
+  return {
+    name: 'programmable-routines',
+    dumpArgs: ['--schema-only'],
+    baseline: withProgrammable(model(), {
+      routines: [calculate(), logEvent(`$$ BEGIN RAISE NOTICE '%', 'created'; END $$`)],
+    }),
+    target: withProgrammable(model(), {
+      routines: [
+        calculate({ body: '$$ SELECT value + 2 $$', volatility: 'immutable', comment: 'adds two' }),
+        logEvent(`$$ BEGIN RAISE NOTICE '%', 'updated'; END $$`),
+      ],
+    }),
+    checks: [
+      {
+        description: 'the migrated function adds two',
+        sql: 'select public.calculate(1)',
+        expected: '3',
+      },
+      {
+        description: 'the migrated function is immutable',
+        sql: "select provolatile from pg_proc where oid = 'public.calculate(integer)'::regprocedure",
+        expected: 'i',
+      },
+      {
+        description: 'the migrated function carries its comment',
+        sql: "select obj_description('public.calculate(integer)'::regprocedure, 'pg_proc')",
+        expected: 'adds two',
+      },
+      {
+        description: 'the replaced procedure survives',
+        sql: "select count(*) from pg_proc where oid = 'public.log_event(text)'::regprocedure",
+        expected: '1',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import one function and one procedure with their signatures',
+        failure: (imported, source) => {
+          const routines = imported.model.routines ?? [];
+          const spelled = routines
+            .map(
+              (candidate) => `${candidate.schema}.${candidate.name}(${candidate.args.join(',')})`,
+            )
+            .sort()
+            .join(',');
+          if (spelled !== 'public.calculate(pg_catalog.int4),public.log_event(pg_catalog.text)') {
+            return `${source}: routines: ${spelled}`;
+          }
+          const procedure = routines.find((candidate) => candidate.name === 'log_event');
+          return procedure?.kind === 'procedure'
+            ? undefined
+            : `${source}: log_event kind: ${JSON.stringify(procedure?.kind)}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * Trigger round trip: a plpgsql trigger function and a BEFORE INSERT OR UPDATE OF note row
+ * trigger in the baseline; the target changes the function body and adds a second trigger with
+ * a WHEN condition. The default dump flags keep owners and ACLs out, so the catalog's routine
+ * owner and ACL facts are the ignored ones; the triggers themselves and their comments are
+ * compared in full.
+ */
+const programmableTriggersScene = (): LiveScene => {
+  const events = table('events', {
+    columns: [column('id', { type: 'integer' }), column('note')],
+  });
+  const stamp = (body: string): Routine =>
+    routine('stamp', { body, language: 'plpgsql', returnType: 'trigger' });
+  const stampNote = (): Trigger =>
+    trigger('events', 'stamp_note', identity('stamp'), {
+      timing: 'before',
+      events: ['insert', 'update'],
+      level: 'row',
+      columns: ['note'],
+    });
+  const guardNote = (): Trigger =>
+    trigger('events', 'guard_note', identity('stamp'), {
+      timing: 'before',
+      events: ['update'],
+      level: 'row',
+      when: '(new.note IS NOT NULL)',
+    });
+
+  return {
+    name: 'programmable-triggers',
+    baseline: withProgrammable(model(events), {
+      routines: [`$$ BEGIN NEW.note := upper(NEW.note); RETURN NEW; END $$`].map((body) =>
+        stamp(body),
+      ),
+      triggers: [stampNote()],
+    }),
+    target: withProgrammable(model(events), {
+      routines: [stamp(`$$ BEGIN NEW.note := lower(NEW.note); RETURN NEW; END $$`)],
+      triggers: [stampNote(), guardNote()],
+    }),
+    probes: [
+      "INSERT INTO public.events (id, note) VALUES (1, 'AbC');",
+      "INSERT INTO public.events (id, note) VALUES (2, 'DeF');",
+    ],
+    checks: [
+      {
+        description: 'both triggers exist on the table',
+        sql:
+          "select count(*) from pg_trigger where tgrelid = 'public.events'::regclass" +
+          " and tgname in ('stamp_note', 'guard_note')",
+        expected: '2',
+      },
+      {
+        description: 'the replaced function lowercases the note',
+        sql: "select string_agg(note, ',' order by id) from public.events",
+        expected: 'abc,def',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the two triggers, the WHEN text, and the routine',
+        failure: (imported, source) => {
+          const triggers = imported.model.triggers ?? [];
+          const names = triggers
+            .map((candidate) => candidate.name)
+            .sort()
+            .join(',');
+          if (names !== 'guard_note,stamp_note') return `${source}: triggers: ${names}`;
+          const guard = triggers.find((candidate) => candidate.name === 'guard_note');
+          if (guard?.when !== '(new.note IS NOT NULL)') {
+            return `${source}: guard when: ${JSON.stringify(guard?.when)}`;
+          }
+          const stamp = imported.model.routines?.find((candidate) => candidate.name === 'stamp');
+          return stamp?.returnType === 'trigger'
+            ? undefined
+            : `${source}: stamp return type: ${JSON.stringify(stamp?.returnType)}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the triggers',
+        failure: (applied, target) =>
+          isDeepStrictEqual(applied.model.triggers, target.model.triggers)
+            ? undefined
+            : `applied: ${JSON.stringify(applied.model.triggers)} — target: ${JSON.stringify(
+                target.model.triggers,
+              )}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['routine.owner', 'routine.privileges'],
+  };
+};
+
+/**
+ * Rule round trip: a DO ALSO NOTHING insert rule and an INSTEAD UPDATE rule with a WHERE
+ * clause; the target comments the first and widens the second's WHERE. Only action-free rules
+ * are modeled, so both sides import as plain rules and the round trip pins the WHERE text the
+ * server deparses. No routines exist, so the whole model is compared by introspection.
+ */
+const programmableRulesScene = (): LiveScene => {
+  const audit = table('audit', { columns: [column('id', { type: 'integer' })] });
+  const skipInsert = (fields: Partial<Rule> = {}): Rule =>
+    rule('audit', 'skip_insert', { event: 'insert', also: true, ...fields });
+  const redirectUpdate = (where: string): Rule =>
+    rule('audit', 'redirect_update', { event: 'update', also: false, where });
+
+  return {
+    name: 'programmable-rules',
+    baseline: withProgrammable(model(audit), {
+      rules: [skipInsert(), redirectUpdate('(new.id > 0)')],
+    }),
+    target: withProgrammable(model(audit), {
+      rules: [skipInsert({ comment: 'audited' }), redirectUpdate('(new.id > 10)')],
+    }),
+    checks: [
+      {
+        description: 'the rules carry the target shapes',
+        sql:
+          "select string_agg(rulename || ':' || ev_type::text, ',' order by rulename)" +
+          ' from pg_rewrite r join pg_class c on c.oid = r.ev_class' +
+          " where c.oid = 'public.audit'::regclass",
+        expected: 'redirect_update:2,skip_insert:3',
+      },
+      {
+        description: 'the target comment lands on the rule',
+        sql:
+          "select obj_description(oid, 'pg_rewrite') from pg_rewrite" +
+          " where rulename = 'skip_insert'",
+        expected: 'audited',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import both rules with their deparsed WHERE text',
+        failure: (imported, source) => {
+          const rules = imported.model.rules ?? [];
+          const names = rules
+            .map((candidate) => candidate.name)
+            .sort()
+            .join(',');
+          if (names !== 'redirect_update,skip_insert') return `${source}: rules: ${names}`;
+          const redirect = rules.find((candidate) => candidate.name === 'redirect_update');
+          if (redirect?.where !== '(new.id > 10)') {
+            return `${source}: redirect where: ${JSON.stringify(redirect?.where)}`;
+          }
+          return redirect.also === undefined
+            ? undefined
+            : `${source}: redirect also: ${JSON.stringify(redirect.also)}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the rules',
+        failure: (applied, target) =>
+          isDeepStrictEqual(applied.model.rules, target.model.rules)
+            ? undefined
+            : `applied: ${JSON.stringify(applied.model.rules)} — target: ${JSON.stringify(
+                target.model.rules,
+              )}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * Routine privilege round trip: the baseline function holds the default ACL, and the target
+ * revokes PUBLIC's implicit EXECUTE and grants EXECUTE to a role. `--schema-only` keeps owners
+ * and ACLs in the dump; the target model carries the marker and the grant, so the migration
+ * renders `REVOKE ALL … FROM PUBLIC` and `GRANT ALL … TO app_user` and the applied database's
+ * `proacl` is no longer NULL. Introspection compares the catalog's ACL-derived privileges with
+ * the dump import's, which is the marker's round-trip proof.
+ */
+const programmablePrivilegesScene = (): LiveScene => {
+  const role = 'app_user';
+  const secure = (fields: Partial<Routine> = {}): Routine =>
+    routine('secure', {
+      language: 'sql',
+      returnType: 'integer',
+      body: '$$ SELECT 1 $$',
+      ...fields,
+    });
+
+  return {
+    name: 'programmable-privileges',
+    setupSql: [
+      'DO $$ BEGIN',
+      `  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN`,
+      `    CREATE ROLE ${role};`,
+      '  END IF;',
+      'END $$;',
+    ].join('\n'),
+    dumpArgs: ['--schema-only'],
+    baseline: withProgrammable(model(), { routines: [secure()] }),
+    target: withProgrammable(model(), {
+      routines: [
+        secure({
+          privileges: [
+            { grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' },
+            { grantee: role, privileges: 'ALL', action: 'grant' },
+          ],
+        }),
+      ],
+    }),
+    checks: [
+      {
+        description: 'the applied ACL holds the owner and the granted role, not PUBLIC',
+        sql:
+          "select string_agg(name, ',' order by name) from (select case when acl.grantee = 0" +
+          " then 'PUBLIC' else pg_get_userbyid(acl.grantee) end as name" +
+          " from pg_proc, aclexplode(proacl) acl where oid = 'public.secure()'::regprocedure) entries",
+        expected: 'app_user,postgres',
+      },
+      {
+        description: 'the granted role can execute the function',
+        sql: `select has_function_privilege('${role}', 'public.secure()', 'execute')`,
+        expected: 't',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the revoke marker and the grant',
+        failure: (imported, source) => {
+          const privileges = imported.model.routines?.[0]?.privileges ?? [];
+          const marker = privileges.some(
+            (privilege) => privilege.action === 'revoke' && privilege.grantee === 'PUBLIC',
+          );
+          const grant = privileges.some(
+            (privilege) => privilege.action === 'grant' && privilege.grantee === role,
+          );
+          if (!marker) return `${source}: no PUBLIC revoke marker: ${JSON.stringify(privileges)}`;
+          return grant ? undefined : `${source}: no ${role} grant: ${JSON.stringify(privileges)}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the routine privileges',
+        failure: (applied, target) =>
+          isDeepStrictEqual(
+            applied.model.routines?.[0]?.privileges,
+            target.model.routines?.[0]?.privileges,
+          )
+            ? undefined
+            : `applied: ${JSON.stringify(applied.model.routines?.[0]?.privileges)}` +
+              ` — target: ${JSON.stringify(target.model.routines?.[0]?.privileges)}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * Comment round trip for all three programmable families: the target comments a routine, a
+ * trigger, and a rule, and the migration renders one COMMENT ON per family. Comments are
+ * dumped regardless of the owner/privilege flags, so the default flags suffice and only the
+ * catalog's routine owner/ACL facts are ignored.
+ */
+const programmableCommentsScene = (): LiveScene => {
+  const noted = table('noted', { columns: [column('id', { type: 'integer' })] });
+  const annotate = (comment?: string): Routine =>
+    routine('annotate', {
+      body: '$$ BEGIN RETURN NEW; END $$',
+      language: 'plpgsql',
+      returnType: 'trigger',
+      ...(comment === undefined ? {} : { comment }),
+    });
+  const stampRow = (comment?: string): Trigger =>
+    trigger('noted', 'stamp_row', identity('annotate'), {
+      timing: 'before',
+      level: 'row',
+      ...(comment === undefined ? {} : { comment }),
+    });
+  const skipInsert = (comment?: string): Rule =>
+    rule('noted', 'skip_insert', { also: false, ...(comment === undefined ? {} : { comment }) });
+
+  return {
+    name: 'programmable-comments',
+    baseline: withProgrammable(model(noted), {
+      routines: [annotate()],
+      triggers: [stampRow()],
+      rules: [skipInsert()],
+    }),
+    target: withProgrammable(model(noted), {
+      routines: [annotate('routine note')],
+      triggers: [stampRow('trigger note')],
+      rules: [skipInsert('rule note')],
+    }),
+    checks: [
+      {
+        description: 'the routine comment is stored on pg_proc',
+        sql: "select obj_description('public.annotate()'::regprocedure, 'pg_proc')",
+        expected: 'routine note',
+      },
+      {
+        description: 'the trigger comment is stored on pg_trigger',
+        sql: "select obj_description(oid, 'pg_trigger') from pg_trigger where tgname = 'stamp_row'",
+        expected: 'trigger note',
+      },
+      {
+        description: 'the rule comment is stored on pg_rewrite',
+        sql: "select obj_description(oid, 'pg_rewrite') from pg_rewrite where rulename = 'skip_insert'",
+        expected: 'rule note',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import all three comments',
+        failure: (imported, source) => {
+          const routineComment = imported.model.routines?.[0]?.comment;
+          const triggerComment = imported.model.triggers?.[0]?.comment;
+          const ruleComment = imported.model.rules?.[0]?.comment;
+          return routineComment === 'routine note' &&
+            triggerComment === 'trigger note' &&
+            ruleComment === 'rule note'
+            ? undefined
+            : `${source}: comments: ${JSON.stringify({
+                routine: routineComment,
+                trigger: triggerComment,
+                rule: ruleComment,
+              })}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['routine.owner', 'routine.privileges'],
+  };
+};
+
+/**
+ * Programmable refusals: setup SQL installs the forms the model refuses or skips by name on
+ * both databases, so both dumps carry the same markers and the final diff stays empty. A
+ * trigger with arguments and an INSTEAD OF view trigger keep named `unsupportedForms` on their
+ * drafts; an action-bearing rule keeps its refusal; an aggregate is skipped by the importer.
+ * No introspection: refusal marker positions are server deparse offsets, which the catalog
+ * read cannot reproduce (it records a position-less placeholder).
+ */
+const programmableRefusalsScene = (): LiveScene => {
+  const plain = model(table('refusal_probe', { columns: [column('id', { type: 'integer' })] }));
+  return {
+    name: 'programmable-refusals',
+    setupSql: [
+      'CREATE TABLE public.refuse_t (id integer);',
+      'CREATE VIEW public.refuse_v AS SELECT id FROM public.refuse_t;',
+      'CREATE FUNCTION public.refuse_fn() RETURNS trigger LANGUAGE plpgsql',
+      'AS $$ BEGIN RETURN NEW; END $$;',
+      'CREATE TRIGGER refuse_args AFTER INSERT ON public.refuse_t',
+      "FOR EACH ROW EXECUTE FUNCTION public.refuse_fn('one');",
+      'CREATE TRIGGER refuse_instead INSTEAD OF INSERT ON public.refuse_v',
+      'FOR EACH ROW EXECUTE FUNCTION public.refuse_fn();',
+      'CREATE RULE refuse_action AS ON INSERT TO public.refuse_t',
+      'DO ALSO INSERT INTO public.refuse_t VALUES (NEW.id);',
+      'CREATE AGGREGATE public.refuse_agg(integer) (SFUNC = int4pl, STYPE = integer);',
+    ].join('\n'),
+    baseline: plain,
+    target: plain,
+    importChecks: [
+      {
+        description: 'both dumps keep the named trigger, rule, and aggregate dispositions',
+        failure: (imported, source) => {
+          const triggerForms = (imported.model.triggers ?? [])
+            .map(
+              (candidate) =>
+                `${candidate.name}:${(candidate.unsupportedForms ?? [])
+                  .map((form) => form.form)
+                  .join('+')}`,
+            )
+            .sort()
+            .join(',');
+          if (triggerForms !== 'refuse_args:arguments,refuse_instead:instead-of+view-target') {
+            return `${source}: triggers: ${triggerForms}`;
+          }
+          const ruleForms = (imported.model.rules ?? [])
+            .map(
+              (candidate) =>
+                `${candidate.name}:${(candidate.unsupportedForms ?? [])
+                  .map((form) => form.form)
+                  .join('+')}`,
+            )
+            .sort()
+            .join(',');
+          if (ruleForms !== 'refuse_action:rule-action') return `${source}: rules: ${ruleForms}`;
+          const aggregateSkip = imported.diagnostics.some(
+            (diagnostic) => diagnostic.kind === 'skip' && diagnostic.object === 'DefineStmt',
+          );
+          return aggregateSkip ? undefined : `${source}: no named aggregate skip`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the refused drafts',
+        failure: (applied, target) =>
+          isDeepStrictEqual(
+            {
+              triggers: applied.model.triggers,
+              rules: applied.model.rules,
+            },
+            {
+              triggers: target.model.triggers,
+              rules: target.model.rules,
+            },
+          )
+            ? undefined
+            : 'the refused drafts differ between the applied and target imports',
+      },
+    ],
+  };
+};
+
 /** Every scene, in the order the harness runs them. */
 export const scenes: readonly LiveScene[] = [
   createTableScene(),
@@ -9653,4 +10213,10 @@ export const scenes: readonly LiveScene[] = [
   rowLevelSecurityScene(),
   alterPolicyInPlaceScene(),
   persistenceAttributesScene(),
+  programmableRoutinesScene(),
+  programmableTriggersScene(),
+  programmableRulesScene(),
+  programmablePrivilegesScene(),
+  programmableCommentsScene(),
+  programmableRefusalsScene(),
 ];
