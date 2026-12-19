@@ -30,7 +30,7 @@ CREATE TRIGGER audit_insert AFTER INSERT ON public.audit
 CREATE TRIGGER audit_delete BEFORE DELETE ON public.audit
     FOR EACH ROW EXECUTE FUNCTION public.audit_row();
 
-CREATE RULE audit_no_delete AS ON DELETE TO public.audit DO NOTHING;
+CREATE RULE audit_no_delete AS ON DELETE TO public.audit DO INSTEAD NOTHING;
 
 COMMENT ON FUNCTION public.calculate(integer) IS 'old calculator';
 

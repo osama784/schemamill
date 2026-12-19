@@ -6235,6 +6235,7 @@ const rule = (
 
 test('create-routine renders the modeled options in grammar order', () => {
   const full = routine('f', {
+    args: ['pg_catalog.text'],
     parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }],
     returnType: 'integer',
     language: 'sql',
@@ -6250,16 +6251,17 @@ test('create-routine renders the modeled options in grammar order', () => {
   });
   assert.equal(
     renderSql(planOf({ kind: 'create-routine', routine: full })),
-    "BEGIN;\nCREATE FUNCTION public.f(a text DEFAULT 'x') RETURNS integer LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER PARALLEL SAFE COST 10 ROWS 5 SUPPORT public.support SET search_path TO public AS $$ SELECT 1 $$;\nCOMMIT;\n",
+    "BEGIN;\nSET check_function_bodies = false;\nCREATE FUNCTION public.f(a text DEFAULT 'x') RETURNS integer LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER PARALLEL SAFE COST 10 ROWS 5 SUPPORT public.support SET search_path TO public AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n",
   );
 
   const procedure = routine('p', { kind: 'procedure', language: 'sql' });
   assert.equal(
     renderSql(planOf({ kind: 'create-routine', routine: procedure, replace: true })),
-    'BEGIN;\nCREATE OR REPLACE PROCEDURE public.p() LANGUAGE sql AS $$ SELECT 1 $$;\nCOMMIT;\n',
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE OR REPLACE PROCEDURE public.p() LANGUAGE sql AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
   );
 
   const tableFunction = routine('tf', {
+    args: ['pg_catalog.text'],
     parameters: [
       { mode: 'in', name: 'a', type: 'text' },
       { mode: 'table', name: 'x', type: 'integer' },
@@ -6269,7 +6271,39 @@ test('create-routine renders the modeled options in grammar order', () => {
   });
   assert.equal(
     renderSql(planOf({ kind: 'create-routine', routine: tableFunction })),
-    'BEGIN;\nCREATE FUNCTION public.tf(a text) RETURNS TABLE (x integer) LANGUAGE sql AS $$ SELECT 1 $$;\nCOMMIT;\n',
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE FUNCTION public.tf(a text) RETURNS TABLE (x integer) LANGUAGE sql AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
+  );
+
+  const setof = routine('s', { returnType: 'SETOF integer', language: 'sql' });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: setof })),
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE FUNCTION public.s() RETURNS SETOF integer LANGUAGE sql AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
+  );
+});
+
+test('one SET/RESET pair wraps a run of routine creates only', () => {
+  const steps: readonly Step[] = [
+    { kind: 'create-routine', routine: routine('a', { language: 'sql' }) },
+    { kind: 'create-routine', routine: routine('b', { language: 'sql' }) },
+    { kind: 'create-table', table: table('t') },
+    { kind: 'create-routine', routine: routine('c', { language: 'sql' }) },
+  ];
+  const plan: Plan = { steps, groups: [{ start: 0, end: 4, transactional: true }] };
+  assert.equal(
+    renderSql(plan),
+    [
+      'BEGIN;',
+      'SET check_function_bodies = false;',
+      'CREATE FUNCTION public.a() LANGUAGE sql AS $$ SELECT 1 $$;',
+      'CREATE FUNCTION public.b() LANGUAGE sql AS $$ SELECT 1 $$;',
+      'RESET check_function_bodies;',
+      'CREATE TABLE public.t ();',
+      'SET check_function_bodies = false;',
+      'CREATE FUNCTION public.c() LANGUAGE sql AS $$ SELECT 1 $$;',
+      'RESET check_function_bodies;',
+      'COMMIT;',
+      '',
+    ].join('\n'),
   );
 });
 
@@ -6299,6 +6333,20 @@ test('drop-routine renders the kind and canonical signature', () => {
   );
 });
 
+test('a create-rule for a rule with no action that is not INSTEAD is refused', () => {
+  assert.throws(
+    () => renderSql(planOf({ kind: 'create-rule', rule: rule('t', 'r', { also: true }) })),
+    (error: unknown) => {
+      assert.ok(error instanceof RenderRefusalError);
+      assert.equal(
+        error.message,
+        'refusing to render: rule public.t.r is not INSTEAD and has no action; PostgreSQL discards it',
+      );
+      return true;
+    },
+  );
+});
+
 test('trigger steps render their events, columns, WHEN, and function', () => {
   const triggerStep: Step = {
     kind: 'create-trigger',
@@ -6321,16 +6369,16 @@ test('trigger steps render their events, columns, WHEN, and function', () => {
   );
 });
 
-test('rule steps render DO NOTHING with ALSO and INSTEAD', () => {
+test('rule steps render DO INSTEAD NOTHING', () => {
   assert.equal(
     renderSql(
       planOf({
         kind: 'create-rule',
-        rule: rule('t', 'r', { event: 'insert', also: true, where: 'true' }),
+        rule: rule('t', 'r', { event: 'insert', where: 'true' }),
         replace: true,
       }),
     ),
-    'BEGIN;\nCREATE OR REPLACE RULE r AS ON INSERT TO public.t WHERE true DO ALSO NOTHING;\nCOMMIT;\n',
+    'BEGIN;\nCREATE OR REPLACE RULE r AS ON INSERT TO public.t WHERE true DO INSTEAD NOTHING;\nCOMMIT;\n',
   );
   assert.equal(
     renderSql(planOf({ kind: 'drop-rule', rule: { table: identity('t'), name: 'r' } })),
@@ -6400,6 +6448,6 @@ test('a routine body change plans and renders CREATE OR REPLACE', () => {
   };
   assert.equal(
     renderSql(plan(baseline, target)),
-    'BEGIN;\nCREATE OR REPLACE FUNCTION public.f() LANGUAGE sql AS $$ SELECT 2 $$;\nCOMMIT;\n',
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE OR REPLACE FUNCTION public.f() LANGUAGE sql AS $$ SELECT 2 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
   );
 });

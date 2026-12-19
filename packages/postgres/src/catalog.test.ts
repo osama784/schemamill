@@ -4920,7 +4920,9 @@ test('maps a routine from its canonical definition with owner, ACL, and comment 
       returnType: 'integer',
       language: 'sql',
       owner: 'app',
-      privileges: [{ grantee: 'app_user', privileges: 'ALL', action: 'grant', grantOption: true }],
+      privileges: [
+        { grantee: 'app_user', privileges: ['execute'], action: 'grant', grantOption: true },
+      ],
       comment: 'ef',
     },
   ]);
@@ -4929,7 +4931,7 @@ test('maps a routine from its canonical definition with owner, ACL, and comment 
   assert.equal('replace' in mapped, false, 'replace is never catalog state');
 });
 
-test('the default ACL states nothing while a revoked PUBLIC EXECUTE records the marker', async () => {
+test('the default ACL states nothing while a revoked PUBLIC or owner EXECUTE records the marker', async () => {
   const read = await mapCatalog(
     payload({
       routines: [
@@ -4953,7 +4955,20 @@ test('the default ACL states nothing while a revoked PUBLIC EXECUTE records the 
           'CREATE OR REPLACE FUNCTION public.public_grant_option() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
           {
             aclIsNull: false,
-            privileges: [{ grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: true }],
+            privileges: [
+              { grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: true },
+              { grantee: 'postgres', privilege: 'EXECUTE', grantOption: false },
+            ],
+          },
+        ),
+        routineRow(
+          'public',
+          'owner_revoked',
+          'CREATE OR REPLACE FUNCTION public.owner_revoked() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            owner: 'app',
+            aclIsNull: false,
+            privileges: [{ grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: false }],
           },
         ),
       ],
@@ -4964,17 +4979,20 @@ test('the default ACL states nothing while a revoked PUBLIC EXECUTE records the 
   const byName = new Map(read.model.routines!.map((routine) => [routine.name, routine]));
   assert.equal('privileges' in byName.get('default_acl')!, false, 'the default ACL states nothing');
   assert.deepEqual(byName.get('revoked')!.privileges, [
-    { grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' },
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
   ]);
   const granted = byName.get('public_grant_option')!;
   assert.deepEqual(granted.privileges, [
-    { grantee: 'PUBLIC', privileges: 'ALL', action: 'grant', grantOption: true },
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'grant', grantOption: true },
   ]);
   assert.equal(
     granted.privileges?.some((privilege) => privilege.action === 'revoke'),
     false,
     'PUBLIC still holds EXECUTE, so no revoke marker is recorded',
   );
+  assert.deepEqual(byName.get('owner_revoked')!.privileges, [
+    { grantee: 'app', privileges: ['execute'], action: 'revoke' },
+  ]);
 });
 
 test('folds the default COST and ROWS exactly as the importer does', async () => {
@@ -5009,7 +5027,7 @@ test('folds the default COST and ROWS exactly as the importer does', async () =>
   assert.equal(cDefault!.cost, undefined, "a C function's default COST is 1");
 });
 
-test('names and skips aggregates, window functions, and SQL-standard bodies', async () => {
+test('names and skips aggregates and window functions; a SQL-standard body keeps its refusal', async () => {
   const read = await mapCatalog(
     payload({
       routines: [
@@ -5037,14 +5055,35 @@ test('names and skips aggregates, window functions, and SQL-standard bodies', as
         routineRow(
           'public',
           'sqlbody',
-          'CREATE OR REPLACE FUNCTION public.sqlbody() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END',
+          'CREATE OR REPLACE FUNCTION public.sqlbody() RETURNS integer LANGUAGE sql RETURN 1',
           { hasSqlBody: true },
         ),
       ],
     }),
   );
 
-  assert.equal('routines' in read.model, false);
+  const sqlBodyDetail =
+    'SQL-standard body on public.sqlbody() is not represented yet; the routine is marked unsupported';
+  assert.deepEqual(read.model.routines, [
+    {
+      schema: 'public',
+      name: 'sqlbody',
+      args: [],
+      kind: 'function',
+      body: '',
+      bodyKind: 'as',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      language: 'sql',
+      returnType: 'integer',
+      owner: 'postgres',
+      unsupportedForms: [
+        { form: 'sql_body', detail: sqlBodyDetail, position: { offset: 0, line: 1, column: 1 } },
+      ],
+    },
+  ]);
   assert.deepEqual(read.diagnostics, [
     {
       kind: 'skip',
@@ -5060,11 +5099,10 @@ test('names and skips aggregates, window functions, and SQL-standard bodies', as
         'window function public.win is not represented; only functions and procedures are read',
     },
     {
-      kind: 'skip',
-      code: 'unsupported-statement',
-      object: 'public.sqlbody',
-      message:
-        'routine public.sqlbody has a SQL-standard body; SQL-standard bodies are not represented yet',
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.sqlbody()',
+      message: sqlBodyDetail,
     },
   ]);
 });
@@ -5119,7 +5157,7 @@ test('maps a DO NOTHING rule and refuses an action rule by name', async () => {
           'public',
           't',
           'r_nothing',
-          'CREATE RULE r_nothing AS ON INSERT TO public.t DO NOTHING;',
+          'CREATE RULE r_nothing AS ON INSERT TO public.t DO INSTEAD NOTHING;',
           { comment: 'rn' },
         ),
         ruleRow(
@@ -5137,7 +5175,6 @@ test('maps a DO NOTHING rule and refuses an action rule by name', async () => {
       table: { schema: 'public', name: 't' },
       name: 'r_action',
       event: 'insert',
-      also: true,
       unsupportedForms: [
         {
           form: 'rule-action',
@@ -5151,7 +5188,6 @@ test('maps a DO NOTHING rule and refuses an action rule by name', async () => {
       table: { schema: 'public', name: 't' },
       name: 'r_nothing',
       event: 'insert',
-      also: true,
       comment: 'rn',
     },
   ]);
@@ -5174,7 +5210,7 @@ test('a view-targeted trigger or rule keeps the importer refusal on its draft', 
         ),
       ],
       rules: [
-        ruleRow('app', 'mv', 'r', 'CREATE RULE r AS ON INSERT TO app.mv DO NOTHING;', {
+        ruleRow('app', 'mv', 'r', 'CREATE RULE r AS ON INSERT TO app.mv DO INSTEAD NOTHING;', {
           targetKind: 'm',
         }),
       ],

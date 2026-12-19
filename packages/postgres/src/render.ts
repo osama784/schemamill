@@ -498,6 +498,9 @@ function declarationRefusalMessage(fact: DeclarationFact, targetVersion: number)
 
 /**
  * The migration SQL for `plan`, deterministic in the plan and the declared target.
+ * Each run of `create-routine` steps is bracketed by `SET check_function_bodies = false;` and
+ * `RESET check_function_bodies;` (as pg_dump does): a SQL-language body is validated at CREATE
+ * time, and routines are created in phase 1c before the tables they may reference.
  * `plan.groups` must tile `[0, plan.steps.length)`; a malformed partition throws before
  * anything renders, and so does a plan whose name claims collide in either guard namespace —
  * including a create that collides with a name an `options.baseline` object already occupies.
@@ -564,11 +567,29 @@ export function renderSql(plan: Plan, options?: RenderOptions): string {
   for (const group of plan.groups) {
     const lines: string[] = [];
     if (group.transactional) lines.push('BEGIN;');
+    // A run of routine creates is bracketed by check_function_bodies off/on: a SQL-language
+    // body is validated at CREATE time, and phase 1c runs before the tables it may reference.
+    let inRoutineRun = false;
+    const endRoutineRun = (): void => {
+      if (!inRoutineRun) return;
+      lines.push('RESET check_function_bodies;');
+      inRoutineRun = false;
+    };
     for (let index = group.start; index < group.end; index += 1) {
       if (collapsed !== undefined && collapsed.suppressed.has(index)) continue;
       const replacement = collapsed?.statements.get(index);
-      lines.push(replacement ?? renderStep(plan.steps[index]!, targetVersion, detectedMajor));
+      const step = plan.steps[index]!;
+      if (replacement === undefined && step.kind === 'create-routine') {
+        if (!inRoutineRun) {
+          lines.push('SET check_function_bodies = false;');
+          inRoutineRun = true;
+        }
+      } else {
+        endRoutineRun();
+      }
+      lines.push(replacement ?? renderStep(step, targetVersion, detectedMajor));
     }
+    endRoutineRun();
     if (group.transactional) lines.push('COMMIT;');
     groups.push(lines.join('\n'));
   }
@@ -2418,14 +2439,22 @@ function renderDropTrigger(trigger: ProgrammableObjectIdentity): string {
   return `DROP TRIGGER ${quoteIdentifier(trigger.name)} ON ${renderTable(trigger.table)};`;
 }
 
-/** `CREATE [OR REPLACE] RULE … DO [ALSO|INSTEAD] NOTHING`; only action-free rules are modeled. */
+/**
+ * `CREATE [OR REPLACE] RULE … DO INSTEAD NOTHING`; PostgreSQL discards an action-free rule that
+ * is not INSTEAD, so a model carrying one cannot render soundly. Any rule with actions is kept
+ * with a named refusal, never partially modeled; a non-table target is refused in the final pass.
+ */
 function renderCreateRule(rule: Rule, replace: boolean): string {
+  if (rule.also === true) {
+    throw new RenderRefusalError(
+      `refusing to render: rule ${renderTable(rule.table)}.${quoteIdentifier(rule.name)} is not INSTEAD and has no action; PostgreSQL discards it`,
+    );
+  }
   const where = rule.where === undefined ? '' : ` WHERE ${rule.where}`;
-  const action = rule.also === true ? 'ALSO' : 'INSTEAD';
   return (
     `CREATE ${replace ? 'OR REPLACE ' : ''}RULE ${quoteIdentifier(rule.name)}` +
     ` AS ON ${rule.event.toUpperCase()} TO ${renderTable(rule.table)}${where}` +
-    ` DO ${action} NOTHING;`
+    ` DO INSTEAD NOTHING;`
   );
 }
 

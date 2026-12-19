@@ -33,7 +33,7 @@
     when (NEW.note IS NOT NULL)
 
 + rule public.audit.audit_no_update
-    on update do also nothing
+    on update do instead nothing
     comment "new rule note"
 
 ~ comment on rule public.audit.audit_no_delete: "old rule note" → "new rule note"

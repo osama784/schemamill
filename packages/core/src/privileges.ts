@@ -111,11 +111,17 @@ export function copyRoutinePrivilege(privilege: RoutinePrivilege): RoutinePrivil
   };
 }
 
-/** An independent, canonically ordered copy of a routine-privilege list. */
+/**
+ * An independent, canonically ordered copy of a routine-privilege list. `EXECUTE` is a
+ * routine's only privilege, so every spelling (`ALL`, `EXECUTE` in any case) normalizes to the
+ * one canonical `['execute']` list: a hand-written dump and a catalog read never disagree.
+ */
 export function canonicalRoutinePrivileges(
   privileges: readonly RoutinePrivilege[],
 ): readonly RoutinePrivilege[] {
-  return privileges.map(copyRoutinePrivilege).sort(compareRoutinePrivileges);
+  return privileges
+    .map((privilege) => ({ ...copyRoutinePrivilege(privilege), privileges: ['execute'] }))
+    .sort(compareRoutinePrivileges);
 }
 
 /** An independent copy of a default privilege, with its grants canonically ordered. */

@@ -890,8 +890,8 @@ export class SequenceOwnershipError extends Error {
 /**
  * Thrown by `plan` when a routine cannot be re-created with `CREATE OR REPLACE`: PostgreSQL
  * refuses a changed routine kind, return type, or parameter shape (an `OUT`/`TABLE` change, a
- * renamed input argument, or a changed input mode), so the author must drop and create it
- * explicitly. `fields` names the offending diff fields; no step is returned.
+ * renamed input argument, a changed input mode, or a removed input default), so the author must
+ * drop and create it explicitly. `fields` names the offending diff fields; no step is returned.
  */
 export class RoutineReplaceError extends Error {
   /** The routine, copied from the target model. */
@@ -952,7 +952,7 @@ export class ProgrammableDependencyError extends Error {
     const name = `${routine.schema}.${routine.name}`;
     return new ProgrammableDependencyError(
       'dangling-routine',
-      `programmable dependency: ${owner} calls routine ${name}, which the target model does not carry`,
+      `programmable dependency: ${owner} calls routine ${name}(), which the target model does not carry`,
       [owner, name],
     );
   }
@@ -1291,7 +1291,7 @@ function orderViewPhases(
 /**
  * The plan-time programmable dependency pass. Creates are ordered dependencies-first and drops
  * dependents-first over one graph per direction, stable-tie-broken by the node's JavaScript
- * string key: a trigger depends on its table and its declared routine, a `DO NOTHING` rule on its
+ * string key: a trigger depends on its table and its declared routine, a `DO INSTEAD NOTHING` rule on its
  * table. Edges only join programmable nodes; table ordering is already guaranteed by the phase
  * slots. The ordered nodes are split back into their phase buckets, so a routine create always
  * precedes a trigger create that calls it even when both land in the same phase.
@@ -1470,12 +1470,14 @@ function orderProgrammableNodes(nodes: readonly ProgrammableNode[]): Step[] {
 
 /**
  * Throws `ProgrammableDependencyError` when a trigger or rule cannot survive the plan: every
- * target trigger and rule must name a target table, every scheduled trigger create must resolve
- * its `function` to a target routine, and a surviving trigger must not call a routine the plan
- * drops (present in the baseline, absent from the target). A routine missing from both models is
- * an external function the model never carries, so an unchanged trigger calling one stays
- * untouched; a drop needs no resolution. Walked in identity order, so the offender is
- * deterministic.
+ * target trigger and rule must name a target table, and every target trigger must resolve its
+ * `function` to a carried routine. PostgreSQL looks a trigger function up by name with zero
+ * arguments (`LookupFuncName(funcname, 0, NULL, …)`), so the reference is the zero-argument
+ * overload exactly: a surviving trigger whose `f()` is dropped refuses even when another
+ * `f(int)` overload survives, and a scheduled create refuses when only `f(int)` exists. A
+ * routine missing from both models is an external function the model never carries, so an
+ * unchanged trigger calling one stays untouched; a drop needs no resolution. Walked in
+ * identity order, so the offender is deterministic.
  */
 function assertProgrammableDependencies(
   baseline: Model,
@@ -1483,12 +1485,13 @@ function assertProgrammableDependencies(
   application: ChangeApplication,
 ): void {
   const tables = new Set(target.tables.map(keyOf));
-  const routines = new Set(
-    (target.routines ?? []).map((routine) => `${routine.schema}.${routine.name}`),
-  );
-  const baselineRoutines = new Set(
-    (baseline.routines ?? []).map((routine) => `${routine.schema}.${routine.name}`),
-  );
+  const routineKey = (routine: {
+    readonly schema: string;
+    readonly name: string;
+    readonly args: readonly string[];
+  }): string => `${routine.schema}.${routine.name}(${routine.args.join(', ')})`;
+  const routines = new Set((target.routines ?? []).map(routineKey));
+  const baselineRoutines = new Set((baseline.routines ?? []).map(routineKey));
   const scheduledTriggers = new Set(
     application.triggerRuleCreates
       .filter(
@@ -1501,12 +1504,9 @@ function assertProgrammableDependencies(
     if (!tables.has(keyOf(trigger.table))) {
       throw ProgrammableDependencyError.danglingTable(owner, trigger.table);
     }
-    const routineName = `${trigger.function.schema}.${trigger.function.name}`;
-    if (routines.has(routineName)) continue;
-    if (
-      scheduledTriggers.has(programmableIdentityKey(trigger)) ||
-      baselineRoutines.has(routineName)
-    ) {
+    const zeroArg = routineKey({ ...trigger.function, args: [] });
+    if (routines.has(zeroArg)) continue;
+    if (scheduledTriggers.has(programmableIdentityKey(trigger)) || baselineRoutines.has(zeroArg)) {
       throw ProgrammableDependencyError.danglingRoutine(owner, trigger.function);
     }
   }
@@ -2240,11 +2240,18 @@ function addOwnerStep(
   });
 }
 
+/** Whether two routine privileges address the same grantee, privilege list, and columns. */
+function sameRoutinePrivilegeTarget(left: RoutinePrivilege, right: RoutinePrivilege): boolean {
+  return compareGrants({ ...left, grantOption: false }, { ...right, grantOption: false }) === 0;
+}
+
 /**
  * Emits one step per routine privilege that differs, honouring the explicit `action`: a
  * baseline-only `grant` is revoked and a baseline-only `revoke` marker is re-granted (it
  * materialized a NULL ACL's missing default), while a target-only entry applies its own action.
- * Revokes land in table phase 3b, grants in 18b, like table and sequence privileges.
+ * When only the action flipped on one privilege shape, the target entry alone emits its step,
+ * so the pair is one REVOKE or GRANT, never two. Revokes land in table phase 3b, grants in 18b,
+ * like table and sequence privileges.
  */
 function addRoutinePrivilegeSteps(
   application: ChangeApplication,
@@ -2273,6 +2280,15 @@ function addRoutinePrivilegeSteps(
   };
   for (const privilege of baseline) {
     if (target.some((candidate) => compareRoutinePrivileges(candidate, privilege) === 0)) continue;
+    // A flipped action is emitted once, by the target loop below.
+    if (
+      target.some(
+        (candidate) =>
+          candidate.action !== privilege.action && sameRoutinePrivilegeTarget(candidate, privilege),
+      )
+    ) {
+      continue;
+    }
     emit(privilege, privilege.action === 'grant' ? 'revoke' : 'grant');
   }
   for (const privilege of target) {
@@ -3610,8 +3626,9 @@ function copyRule(rule: Rule): Rule {
 /**
  * The fields of a same-identity routine change that `CREATE OR REPLACE` cannot apply, in the
  * diff's fixed order: a changed routine kind, a changed return type, or a parameter shape change
- * (an `OUT`/`TABLE` change, an input-argument rename, or an input-mode change). Empty when the
- * replace is legal; PostgreSQL refuses each of these with "cannot change ..." errors.
+ * (an `OUT`/`TABLE` change, an input-argument rename, an input-mode change, or a removed input
+ * default). Empty when the replace is legal; PostgreSQL refuses each of these with
+ * "cannot change ..." errors.
  */
 function routineReplaceRefusal(before: Routine, after: Routine): RoutineFieldChange['field'][] {
   const fields: RoutineFieldChange['field'][] = [];
@@ -3623,34 +3640,62 @@ function routineReplaceRefusal(before: Routine, after: Routine): RoutineFieldCha
   return fields;
 }
 
-/** Whether `CREATE OR REPLACE` can carry the parameter change from `before` to `after`. */
-function sameReplaceableParameters(
+/**
+ * Why `CREATE OR REPLACE` cannot carry a routine's parameter change, or `undefined` when it
+ * can. One rule, shared with the importer: PostgreSQL refuses a different OUT/TABLE shape, a
+ * changed OUT name when more than one OUT parameter forms the row type, a changed input
+ * count or mode, renaming a named input argument, and removing an existing input default.
+ */
+export type RoutineParameterReplaceBlocker =
+  'out-shape' | 'out-name' | 'input-shape' | 'input-rename' | 'default-removed';
+
+/** The first reason `CREATE OR REPLACE` cannot carry the parameter change, if any. */
+export function routineParameterReplaceBlocker(
   before: readonly RoutineArgument[],
   after: readonly RoutineArgument[],
-): boolean {
-  const shape = (parameters: readonly RoutineArgument[]): string[] =>
-    parameters
-      .filter((argument) => argument.mode === 'out' || argument.mode === 'table')
-      .map((argument) => `${argument.mode}:${argument.type}`);
-  const beforeShape = shape(before);
-  const afterShape = shape(after);
+): RoutineParameterReplaceBlocker | undefined {
+  const outputs = (parameters: readonly RoutineArgument[]): RoutineArgument[] =>
+    parameters.filter((argument) => argument.mode === 'out' || argument.mode === 'table');
+  const beforeOutputs = outputs(before);
+  const afterOutputs = outputs(after);
+  if (beforeOutputs.length !== afterOutputs.length) return 'out-shape';
+  for (let index = 0; index < beforeOutputs.length; index += 1) {
+    const argument = beforeOutputs[index]!;
+    if (
+      argument.mode !== afterOutputs[index]!.mode ||
+      argument.type !== afterOutputs[index]!.type
+    ) {
+      return 'out-shape';
+    }
+  }
+  // One OUT parameter's name is not part of the return type; several form a row type.
   if (
-    beforeShape.length !== afterShape.length ||
-    !beforeShape.every((value, index) => value === afterShape[index])
+    beforeOutputs.length > 1 &&
+    beforeOutputs.some((argument, index) => argument.name !== afterOutputs[index]!.name)
   ) {
-    return false;
+    return 'out-name';
   }
   const inputs = (parameters: readonly RoutineArgument[]): RoutineArgument[] =>
     parameters.filter((argument) => argument.mode !== 'out' && argument.mode !== 'table');
   const beforeInputs = inputs(before);
   const afterInputs = inputs(after);
-  if (beforeInputs.length !== afterInputs.length) return false;
-  return beforeInputs.every((argument, index) => {
+  if (beforeInputs.length !== afterInputs.length) return 'input-shape';
+  for (let index = 0; index < beforeInputs.length; index += 1) {
+    const argument = beforeInputs[index]!;
     const other = afterInputs[index]!;
-    if (argument.mode !== other.mode) return false;
-    // PostgreSQL refuses to rename an input argument that already has a name.
-    return argument.name === undefined || other.name === argument.name;
-  });
+    if (argument.mode !== other.mode) return 'input-shape';
+    if (argument.name !== undefined && argument.name !== other.name) return 'input-rename';
+    if (argument.default !== undefined && other.default === undefined) return 'default-removed';
+  }
+  return undefined;
+}
+
+/** Whether `CREATE OR REPLACE` can carry the parameter change from `before` to `after`. */
+function sameReplaceableParameters(
+  before: readonly RoutineArgument[],
+  after: readonly RoutineArgument[],
+): boolean {
+  return routineParameterReplaceBlocker(before, after) === undefined;
 }
 
 /** An independent owner payload for a table-owned index step. */

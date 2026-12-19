@@ -1097,7 +1097,7 @@ function serializeRule(rule: Rule): object {
     table: serializeName(rule.table),
     name: rule.name,
     event: rule.event,
-    ...(rule.also === undefined ? {} : { also: rule.also }),
+    ...(rule.also === true ? { also: true } : {}),
     ...(rule.where === undefined ? {} : { where: rule.where }),
     ...(rule.comment === undefined ? {} : { comment: rule.comment }),
     ...(rule.unsupportedForms === undefined
@@ -2720,6 +2720,19 @@ function parseRoutine(value: unknown, path: string): Parsed<Routine> {
       (value, at) => parseArrayOf(value, at, parseRoutineArgument),
     );
     if (!parameters.ok) return parameters;
+    if (parameters.value !== undefined) {
+      // `args` is the identity the DROP/COMMENT/GRANT statements spell, while `parameters`
+      // is what CREATE renders: one routine cannot have a different number of input
+      // parameters on each side, or a drop would address another overload (or none).
+      const inputCount = parameters.value.filter(
+        (parameter) => parameter.mode !== 'out' && parameter.mode !== 'table',
+      ).length;
+      if (argsList.value.length !== inputCount) {
+        return invalid(
+          `${fieldPath(path, 'args')} names ${argsList.value.length} input types but its parameters have ${inputCount}`,
+        );
+      }
+    }
     const body = parseString(object.body, fieldPath(path, 'body'));
     if (!body.ok) return body;
     const bodyKind = parseEnum(
@@ -2908,7 +2921,7 @@ function parseRule(value: unknown, path: string): Parsed<Rule> {
       table: table.value,
       name: name.value,
       event: event.value,
-      ...(also.value === undefined ? {} : { also: also.value }),
+      ...(also.value === true ? { also: true } : {}),
       ...(where.value === undefined ? {} : { where: where.value }),
       ...(comment.value === undefined ? {} : { comment: comment.value }),
       ...(unsupportedForms.value === undefined ? {} : { unsupportedForms: unsupportedForms.value }),

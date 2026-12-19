@@ -136,7 +136,8 @@ export interface DefaultPrivilege {
 /**
  * One privilege assignment on a routine. A `Grant` plus an explicit `action`: routines default to
  * `PUBLIC EXECUTE`, so a NULL `proacl` materializes a `revoke` marker that applying the model can
- * reproduce. `action` is the final tie-break in canonical order; no grantor is modeled.
+ * reproduce. `EXECUTE` is a routine's only privilege, so every spelling canonicalizes to
+ * `['execute']`. `action` is the final tie-break in canonical order; no grantor is modeled.
  */
 export type RoutinePrivilege = Grant & { readonly action: 'grant' | 'revoke' };
 
@@ -179,7 +180,11 @@ export type ProgrammableUnsupportedForm = {
 /** The `AS` body form of a routine: `AS $$…$$` or `AS 'lib','sym'`, opaque verbatim text. */
 export type RoutineBodyKind = 'as';
 
-/** Identifies a routine: schema, name, and canonical input-argument type strings. */
+/**
+ * Identifies a routine by schema and name. The canonical input-argument types complete the
+ * identity where the carrier has room for them (`RoutineReference`); a refusal marker names
+ * the routine by this minimal pair and spells the full signature in its detail.
+ */
 export interface RoutineIdentity {
   readonly schema: string;
   readonly name: string;
@@ -269,7 +274,7 @@ export interface ProgrammableObjectIdentity {
 export interface Trigger extends ProgrammableObjectIdentity {
   /** The declared timing relative to the triggering event. */
   readonly timing: 'before' | 'after' | 'instead of';
-  /** The events that fire the trigger, in declaration order. */
+  /** The events that fire the trigger, in `pg_get_triggerdef`'s canonical order. */
   readonly events: readonly ('insert' | 'update' | 'delete' | 'truncate')[];
   /** `ROW` or `STATEMENT`; absent when the source stated neither (PostgreSQL defaults to STATEMENT). */
   readonly level?: 'row' | 'statement';
@@ -288,9 +293,10 @@ export interface Trigger extends ProgrammableObjectIdentity {
 }
 
 /**
- * A table-targeted rewrite rule. Only `DO NOTHING` rules (empty actions) are modeled; any rule
- * with actions is refused by name with a typed diagnostic. Rules emit `CREATE OR REPLACE RULE`
- * for a same-identity change and drop-and-create on identity change. Rules carry a comment only.
+ * A table-targeted rewrite rule. Only `DO INSTEAD NOTHING` rules are modeled: PostgreSQL
+ * discards an action-free rule that is not INSTEAD, and any rule with actions is refused by
+ * name with a typed diagnostic. Rules emit `CREATE OR REPLACE RULE` for a same-identity change
+ * and drop-and-create on identity change. Rules carry a comment only.
  */
 export interface Rule extends ProgrammableObjectIdentity {
   /** The event the rule fires on: `SELECT`, `INSERT`, `UPDATE`, or `DELETE`. */
@@ -344,7 +350,7 @@ export interface Model {
   readonly routines?: readonly Routine[];
   /** Table-targeted triggers in canonical identity order; absent means none were declared. */
   readonly triggers?: readonly Trigger[];
-  /** Table-targeted `DO NOTHING` rules in canonical identity order; absent means none. */
+  /** Table-targeted `DO INSTEAD NOTHING` rules in canonical identity order; absent means none. */
   readonly rules?: readonly Rule[];
 }
 

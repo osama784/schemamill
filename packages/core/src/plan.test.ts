@@ -9593,7 +9593,7 @@ test('programmable steps land in their exact global slots', () => {
   assert.deepStrictEqual(steps[2], {
     kind: 'revoke',
     object: { kind: 'routine', routine: routineRef('keep') },
-    grant: { grantee: 'reader', privileges: ['EXECUTE'] },
+    grant: { grantee: 'reader', privileges: ['execute'] },
   });
   assert.deepStrictEqual(steps[4], {
     kind: 'create-rule',
@@ -9607,7 +9607,7 @@ test('programmable steps land in their exact global slots', () => {
   assert.deepStrictEqual(steps[6], {
     kind: 'grant',
     object: { kind: 'routine', routine: routineRef('keep') },
-    grant: { grantee: 'app', privileges: ['EXECUTE'] },
+    grant: { grantee: 'app', privileges: ['execute'] },
   });
   assert.deepStrictEqual(steps[7], {
     kind: 'alter-owner',
@@ -9673,6 +9673,55 @@ test('a surviving trigger whose routine is dropped refuses the plan', () => {
       assert.equal(error.reason, 'dangling-routine');
       return true;
     },
+  );
+});
+
+test('a trigger resolves its routine as the zero-argument overload', () => {
+  // PostgreSQL looks a trigger function up with zero arguments (LookupFuncName(..., 0, ...)),
+  // so dropping f() while f(int) survives must refuse: the trigger calls f().
+  const baseline = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f'), routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  const target = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  assert.throws(
+    () => plan(baseline, target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      return true;
+    },
+  );
+
+  // A scheduled trigger create cannot pass on a non-zero-argument overload.
+  const noZeroArg = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  assert.throws(
+    () => plan(model(), noZeroArg),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      return true;
+    },
+  );
+
+  // With the zero-argument overload present, other overloads do not block the plan.
+  const resolved = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f'), routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  assert.equal(
+    plan(model(), resolved).steps.filter((step) => step.kind === 'create-trigger').length,
+    1,
   );
 });
 
@@ -9786,10 +9835,31 @@ test('an in-place routine change PostgreSQL cannot replace refuses the plan', ()
     readonly string[],
   ])[] = [
     [{}, { returnType: 'integer' }, ['returnType']],
+    [{ returnType: 'integer' }, { returnType: 'SETOF integer' }, ['returnType']],
     [{}, { parameters: [{ mode: 'out', name: 'x', type: 'integer' }] }, ['parameters']],
     [
       { parameters: [{ mode: 'in', name: 'a', type: 'text' }] },
       { parameters: [{ mode: 'in', name: 'b', type: 'text' }] },
+      ['parameters'],
+    ],
+    [
+      { parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }] },
+      { parameters: [{ mode: 'in', name: 'a', type: 'text' }] },
+      ['parameters'],
+    ],
+    [
+      {
+        parameters: [
+          { mode: 'out', name: 'a', type: 'integer' },
+          { mode: 'out', name: 'b', type: 'text' },
+        ],
+      },
+      {
+        parameters: [
+          { mode: 'out', name: 'x', type: 'integer' },
+          { mode: 'out', name: 'b', type: 'text' },
+        ],
+      },
       ['parameters'],
     ],
     [{}, { kind: 'procedure' }, ['kind']],
@@ -9838,7 +9908,7 @@ test('a routine revoke marker is honoured in both directions', () => {
     {
       kind: 'grant',
       object: { kind: 'routine', routine: routineRef('f') },
-      grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] },
+      grant: { grantee: 'PUBLIC', privileges: ['execute'] },
     },
   ]);
 
@@ -9853,9 +9923,30 @@ test('a routine revoke marker is honoured in both directions', () => {
     {
       kind: 'revoke',
       object: { kind: 'routine', routine: routineRef('f') },
-      grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] },
+      grant: { grantee: 'PUBLIC', privileges: ['execute'] },
     },
   ]);
+});
+
+test('an action flip on one routine privilege emits one step', () => {
+  const grant = routinePrivilege('reader', 'grant');
+  const revoke = routinePrivilege('reader', 'revoke');
+  const grantToRevoke = plan(
+    programmableModel({ routines: [routine('f', { privileges: [grant] })] }),
+    programmableModel({ routines: [routine('f', { privileges: [revoke] })] }),
+  ).steps;
+  assert.deepStrictEqual(
+    grantToRevoke.map((step) => step.kind),
+    ['revoke'],
+  );
+  const revokeToGrant = plan(
+    programmableModel({ routines: [routine('f', { privileges: [revoke] })] }),
+    programmableModel({ routines: [routine('f', { privileges: [grant] })] }),
+  ).steps;
+  assert.deepStrictEqual(
+    revokeToGrant.map((step) => step.kind),
+    ['grant'],
+  );
 });
 
 test('a rule identity change is a drop and create; a same-identity change replaces', () => {

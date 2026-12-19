@@ -1630,10 +1630,12 @@ function parseDetectedMajor(document: Record<string, unknown>): {
  * non-default grants, and when `PUBLIC` no longer holds its implicit EXECUTE the explicit
  * revoke marker is recorded so applying the model can reproduce the revocation.
  *
- * Aggregates, window functions, and SQL-standard bodies are named and skipped, never
- * partially modeled. A trigger or rule on a view keeps the importer's view-target refusal
- * (the model's identity is table-targeted); one on a partitioned, partition, or foreign
- * relation is named and skipped, since that relation is not modeled either.
+ * Aggregates and window functions are named and skipped, never partially modeled; a
+ * SQL-standard body keeps the dump importer's own named refusal on the draft, so the catalog
+ * and a dump import agree on what they keep. A trigger or rule on a view keeps the importer's
+ * view-target refusal (the model's identity is table-targeted); one on a partitioned,
+ * partition, or foreign relation is named and skipped, since that relation is not modeled
+ * either.
  */
 async function mapProgrammableObjects(
   routineRows: readonly RoutineRow[],
@@ -1654,15 +1656,6 @@ async function mapProgrammableObjects(
         code: 'unsupported-statement',
         object,
         message: `${family} ${object} is not represented; only functions and procedures are read`,
-      });
-      continue;
-    }
-    if (row.hasSqlBody === true) {
-      diagnostics.push({
-        kind: 'skip',
-        code: 'unsupported-statement',
-        object,
-        message: `routine ${object} has a SQL-standard body; SQL-standard bodies are not represented yet`,
       });
       continue;
     }
@@ -1899,20 +1892,24 @@ function withCatalogFormPositions<
  * holds it explicitly, so nothing needs to be stated and `pg_dump` emits no ACL statement.
  * For any other ACL, entries matching those two implicit defaults are dropped (as `pg_dump`
  * drops them), every remaining entry is a grant, and a missing `PUBLIC` EXECUTE records the
- * explicit revoke marker. Grants and the marker spell their privilege `ALL` because EXECUTE
- * is a function's only privilege and `pg_dump` writes `GRANT/REVOKE ALL ON FUNCTION`, so the
- * marker round-trips through the dump import byte-for-byte.
+ * explicit revoke marker. The marker's and each grant's privilege list canonicalizes to
+ * `['execute']` (EXECUTE is a function's only privilege), the same spelling the dump importer
+ * produces for a hand-written `GRANT EXECUTE`, so the two read paths never diff by spelling.
  */
 function routinePrivileges(row: RoutineRow): readonly RoutinePrivilege[] | undefined {
   if (row.aclIsNull === true) return undefined;
   const grants: RoutinePrivilege[] = [];
   let publicExecute = false;
+  let ownerExecute = false;
   for (const entry of row.privileges ?? []) {
     if (entry.grantee === 'PUBLIC') {
       publicExecute = true;
       if (!entry.grantOption) continue;
     }
-    if (entry.grantee === row.owner && !entry.grantOption) continue;
+    if (entry.grantee === row.owner) {
+      ownerExecute = true;
+      if (!entry.grantOption) continue;
+    }
     grants.push({
       grantee: entry.grantee,
       privileges: 'ALL',
@@ -1922,6 +1919,11 @@ function routinePrivileges(row: RoutineRow): readonly RoutinePrivilege[] | undef
   }
   if (!publicExecute) {
     grants.push({ grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' });
+  }
+  // The owner's EXECUTE is part of the default ACL too: an ACL without it records the same
+  // explicit revoke marker as a missing PUBLIC EXECUTE, so applying the model reproduces it.
+  if (!ownerExecute && row.owner !== null) {
+    grants.push({ grantee: row.owner, privileges: 'ALL', action: 'revoke' });
   }
   const canonical = canonicalRoutinePrivileges(grants);
   return canonical.length === 0 ? undefined : canonical;

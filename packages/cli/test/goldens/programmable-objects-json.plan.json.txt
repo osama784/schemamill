@@ -142,7 +142,6 @@
           },
           "name": "audit_no_update",
           "event": "update",
-          "also": true,
           "comment": "no update"
         }
       },

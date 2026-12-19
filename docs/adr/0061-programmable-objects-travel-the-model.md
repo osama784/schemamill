@@ -27,8 +27,9 @@ attributes become model state, how identity and ordering work, which forms are n
 where their plan steps sit, and what stays deferred.
 
 The human ruled on 2026-12-16 (factory-supply) that **action-bearing rules may be refused
-rather than modeled** (the brief's reserved scope question): only `DO NOTHING` rules are modeled
-end to end, and every other rule is a typed refusal by name, with a [ADR 0050](./0050-partitioning-and-unsupported-form-refusals.md)
+rather than modeled** (the brief's reserved scope question): only `DO INSTEAD NOTHING` rules are modeled
+end to end, and every other rule is a typed refusal by name (an action-free non-INSTEAD rule, which
+PostgreSQL discards, is a named skip), with a [ADR 0050](./0050-partitioning-and-unsupported-form-refusals.md)
 precedent. No design rework followed that ruling; this ADR records it.
 
 ## Decision
@@ -56,8 +57,9 @@ precedent. No design rework followed that ruling; this ADR records it.
    false`, `security invoker`, `parallel unsafe`, default `cost`/`rows`) so a dump import and a
    catalog read agree. Any other `DefElem` (including `transform`) and SQL-standard `sql_body`
    (PG14+) become named `unsupportedForms` refusals. `CREATE OR REPLACE` cannot rename an
-   already-assigned input argument or change multiple OUT names; those forms are refused by name
-   with exact diagnostics, and unknown new properties are never silently dropped.
+   already-assigned input argument, change multiple OUT names, or remove an existing parameter
+   default; those forms are refused by name with exact diagnostics, and unknown new properties
+   are never silently dropped.
 
 4. **Canonical DDL is not author bytes.** `pg_get_functiondef`, `pg_get_triggerdef`, and
    `pg_get_ruledef` (with `pretty = false`) supply canonical DDL for opaque fields. Catalog DDL is
@@ -65,35 +67,44 @@ precedent. No design rework followed that ruling; this ADR records it.
    claim. The model keeps opaque fields as the source wrote them on import and normalizes option
    defaults so the two paths agree on modeled meaning.
 
-5. **Rules: DO NOTHING only.** Only `DO NOTHING` rules (empty actions) are modeled end to end.
-   Every other rule is an `unsupportedForms` refusal with an exact diagnostic; the parser gives
-   rule actions no location and the importer re-parses whole lexer slices including comments and a
-   trailing `;`, so a `stmt_location`/`stmt_len` self-equality check proves nothing about
-   `pg_get_ruledef` parity and there is no verified-slice path. Canonical rule-action text and
-   dump↔catalog parity for action-bearing rules are deferred.
+5. **Rules: DO INSTEAD NOTHING only.** PostgreSQL discards an action-free rule that is not
+   `INSTEAD` (`rewriteDefine.c`: "discard rule if it's null action and not INSTEAD"), so only
+   `DO INSTEAD NOTHING` rules are modeled end to end; an action-free `DO ALSO`/`DO NOTHING` rule
+   is a named skip, never a modeled phantom. A rule with actions is an `unsupportedForms`
+   refusal with an exact diagnostic; the parser gives rule actions no location and the importer
+   re-parses whole lexer slices including comments and a trailing `;`, so a
+   `stmt_location`/`stmt_len` self-equality check proves nothing about `pg_get_ruledef` parity
+   and there is no verified-slice path. Canonical rule-action text and dump↔catalog parity for
+   action-bearing rules are deferred.
 
-6. **Dependencies and plan order.** A trigger depends on its table and its declared routine; a
-   `DO NOTHING` rule depends on its table only. No text scan or guessed edges are added: column
-   defaults and generated expressions stay opaque text, `View.dependsOn` admits only `view |
-   relation`, and `generated-rewrite.ts` scans expressions conservatively. Consequently this slice
-   does **not** promise a typed refusal for those references: a routine dropped while such a
-   reference survives can fail at apply with PostgreSQL's RESTRICT behavior, and that limitation is
-   a named residual. Six new transactional step kinds — `create-routine`, `drop-routine`,
-   `create-trigger`, `drop-trigger`, `create-rule`, `drop-rule` — come from a deterministic stable
-   topological pass at exact slots: `create-routine` after `create-extension` before every table
-   phase; `drop-rule`/`drop-trigger` after view drops and before table drops; `drop-routine` after
-   table phases and view creates/replaces, immediately before the comment phase; and
-   `create-trigger`/`create-rule` after table creates and foreign-key adds. Routine revokes join
-   phase 3b and grants/owners phase 18b. Dangling references and cycles raise a typed
-   `ProgrammableDependencyError` before any step; there is no CASCADE, and a plan guard fails if a
-   trigger drop/create pair lands in different transaction groups.
+6. **Dependencies and plan order.** A trigger depends on its table and its declared routine,
+   resolved as the zero-argument overload (PostgreSQL looks a trigger function up with zero
+   arguments), so a surviving trigger whose `f()` is dropped refuses even when `f(int)`
+   survives. A `DO INSTEAD NOTHING` rule depends on its table only. No text scan or guessed
+   edges are added: column defaults and generated expressions stay opaque text, `View.dependsOn`
+   admits only `view | relation`, and `generated-rewrite.ts` scans expressions conservatively.
+   Consequently this slice does **not** promise a typed refusal for those references: a routine
+   dropped while such a reference survives can fail at apply with PostgreSQL's RESTRICT
+   behavior, and that limitation is a named residual. Six new transactional step kinds —
+   `create-routine`, `drop-routine`, `create-trigger`, `drop-trigger`, `create-rule`,
+   `drop-rule` — come from a deterministic stable topological pass at exact slots:
+   `create-routine` after `create-extension` before every table phase; `drop-rule`/`drop-trigger`
+   after view drops and before table drops; `drop-routine` after table phases and view
+   creates/replaces, immediately before the comment phase; and `create-trigger`/`create-rule`
+   after table creates and foreign-key adds. A run of routine creates renders inside
+   `SET check_function_bodies = false;` … `RESET check_function_bodies;` (pg_dump's own posture):
+   a SQL-language body is validated at CREATE time, and phase 1c precedes the tables it may
+   reference. Routine revokes join phase 3b and grants/owners phase 18b. Dangling references and
+   cycles raise a typed `ProgrammableDependencyError` before any step; there is no CASCADE, and
+   a plan guard fails if a trigger drop/create pair lands in different transaction groups.
 
 7. **Ownership, grants, and the explicit revoke marker.** Routines carry `owner?: string`,
    `comment?: string`, and `privileges?: readonly RoutinePrivilege[]`, where
    `RoutinePrivilege = Grant & { action: 'grant' | 'revoke' }`. The explicit action is required
-   because functions default to `PUBLIC EXECUTE`: a NULL `proacl` materializes a `revoke EXECUTE
-   FROM PUBLIC` marker rather than an empty list, so applying the model can reproduce a
-   revocation. Canonical ordering follows [ADR 0042](./0042-object-privileges-travel-the-model.md):30
+   because functions default to `PUBLIC EXECUTE`: a NULL `proacl` is the default ACL and states
+   nothing, while a non-default ACL that lacks `PUBLIC`'s EXECUTE materializes a
+   `revoke EXECUTE FROM PUBLIC` marker (and one that lacks the owner's EXECUTE does the same for
+   the owner), so applying the model can reproduce a revocation. Canonical ordering follows [ADR 0042](./0042-object-privileges-travel-the-model.md):30
    with `action` as the final tie-break; no grantor is modeled and a non-owner grantor stays the
    named import skip of ADR 0042:54-57. No plan-time role-existence check is added. Because the
    existing `Grant` plumbing rebuilds only four keys and fails closed on unknown keys, dedicated
@@ -115,12 +126,13 @@ precedent. No design rework followed that ruling; this ADR records it.
 
 9. **Catalog read side.** Introspection is version-gated and explicit about decompilation:
    `pg_proc` is filtered to `prokind in ('f','p')`; `prosqlbody` exists since PG14, so the PG13
-   query never selects it and on PG14+ it only detects the Q3 refusal; aggregates and window
-   functions are excluded with a named diagnostic. `pg_trigger` excludes `tgisinternal = true`;
-   `pg_rewrite` excludes view `_RETURN` rules and internal dependencies, each with a named
-   diagnostic. Owner and ACL come from `proowner`/`proacl` via `pg_get_userbyid` and the explicit
-   revoke marker; a live `introspection`/`crossImportChecks` pair proves dump↔catalog equality for
-   the modeled subset.
+   query never selects it, and on PG14+ a SQL-standard body keeps the dump importer's named
+   refusal on its draft instead of being skipped. Aggregates and window functions are excluded
+   with a named diagnostic in both read paths (a `WINDOW` function is `prokind = 'w'`).
+   `pg_trigger` excludes `tgisinternal = true`; `pg_rewrite` excludes view `_RETURN` rules and
+   internal dependencies, each with a named diagnostic. Owner and ACL come from
+   `proowner`/`proacl` via `pg_get_userbyid` and the explicit revoke marker; a live
+   `introspection`/`crossImportChecks` pair proves dump↔catalog equality for the modeled subset.
 
 10. **Compatibility.** Workspace files stay bare model JSON with no version field. Every new
     array and field is optional and omitted when absent, so an older file reads byte-identically
@@ -137,8 +149,8 @@ precedent. No design rework followed that ruling; this ADR records it.
 - Consumers must handle six new step kinds, three new model arrays, new change/comment/hazard
   variants, and the new exhaustive target switches; `assertNever` extends to each new target.
 - Action-bearing rules are deliberately out of scope: they are refused with a typed diagnostic
-  rather than partially modeled. Authors must rewrite them as `DO NOTHING` to model them, or
-  apply the change outside schemamill.
+  rather than partially modeled. Authors must rewrite them as `DO INSTEAD NOTHING` to model them,
+  or apply the change outside schemamill.
 - Plans can still fail at apply when a routine is dropped while an opaque column default,
   generated expression, or view references it; this is a named residual, not a typed preflight.
 - Decompiled catalog DDL is canonical, not author bytes; round-trip fidelity is claimed only for
@@ -153,8 +165,16 @@ precedent. No design rework followed that ruling; this ADR records it.
 - Typed dependency facts for references inside opaque expressions (column defaults, generated
   expressions, view bodies), with the alternative — failing closed on absence — deferred; the
   apply-time RESTRICT residual is recorded instead.
+- Table row-type references in a routine signature when the table is created later in the same
+  migration: routines are created in phase 1c before every table phase, so `f(public.new_table)`
+  fails at apply with "type does not exist"; reordering by type dependency is deferred.
+- Multi-statement SQL-standard bodies: `pg_get_functiondef` deparses a `BEGIN ATOMIC … END` block
+  with one `;` per statement, and the dump statement splitter cuts at those semicolons, so the
+  named `sql_body` refusal is reached only for the single-statement `RETURN …` form; both read
+  paths lose the block identically.
 - SQL-standard `sql_body`, parser `DefElem`s outside the enumerated option surface (including
-  `transform`), and the rejected OR REPLACE argument-rename/OUT-name forms beyond named refusal.
+  `transform`), and the rejected OR REPLACE argument-rename/OUT-name/default-removal forms
+  beyond named refusal.
 - Grants and ALTER OWNER on triggers and rules; non-owner grantors and grant-option chains.
 - Other unmodeled dependents named by ADR 0047:19 (statistics objects, expression bodies), which
   keep their standing.

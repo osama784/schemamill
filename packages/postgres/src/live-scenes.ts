@@ -377,7 +377,7 @@ const trigger = (
   ...fields,
 });
 
-/** A rule on `tableName` named `name`: an ALSO INSERT rule unless overridden. */
+/** A rule on `tableName` named `name`: a DO INSTEAD NOTHING insert rule unless overridden. */
 const rule = (
   tableName: string,
   name: string,
@@ -386,7 +386,6 @@ const rule = (
   table: identity(tableName),
   name,
   event: 'insert',
-  also: true,
   ...fields,
 });
 
@@ -9671,17 +9670,24 @@ const programmableRoutinesScene = (): LiveScene => {
       language: 'plpgsql',
       body,
     });
+  const series = (): Routine =>
+    routine('series', {
+      language: 'sql',
+      returnType: 'SETOF integer',
+      body: '$$ SELECT generate_series(1, 2) $$',
+    });
 
   return {
     name: 'programmable-routines',
     dumpArgs: ['--schema-only'],
     baseline: withProgrammable(model(), {
-      routines: [calculate(), logEvent(`$$ BEGIN RAISE NOTICE '%', 'created'; END $$`)],
+      routines: [calculate(), logEvent(`$$ BEGIN RAISE NOTICE '%', 'created'; END $$`), series()],
     }),
     target: withProgrammable(model(), {
       routines: [
         calculate({ body: '$$ SELECT value + 2 $$', volatility: 'immutable', comment: 'adds two' }),
         logEvent(`$$ BEGIN RAISE NOTICE '%', 'updated'; END $$`),
+        series(),
       ],
     }),
     checks: [
@@ -9704,6 +9710,11 @@ const programmableRoutinesScene = (): LiveScene => {
         description: 'the replaced procedure survives',
         sql: "select count(*) from pg_proc where oid = 'public.log_event(text)'::regprocedure",
         expected: '1',
+      },
+      {
+        description: 'the SETOF function keeps its set-returning flag',
+        sql: "select proretset from pg_proc where oid = 'public.series()'::regprocedure",
+        expected: 't',
       },
     ],
     importChecks: [
@@ -9827,17 +9838,18 @@ const programmableTriggersScene = (): LiveScene => {
 };
 
 /**
- * Rule round trip: a DO ALSO NOTHING insert rule and an INSTEAD UPDATE rule with a WHERE
- * clause; the target comments the first and widens the second's WHERE. Only action-free rules
- * are modeled, so both sides import as plain rules and the round trip pins the WHERE text the
- * server deparses. No routines exist, so the whole model is compared by introspection.
+ * Rule round trip: two DO INSTEAD NOTHING rules, an insert rule and an UPDATE rule with a
+ * WHERE clause; the target comments the first and widens the second's WHERE. PostgreSQL
+ * discards an action-free rule that is not INSTEAD, so INSTEAD NOTHING is the only modeled
+ * form and the round trip pins the WHERE text the server deparses. No routines exist, so the
+ * whole model is compared by introspection.
  */
 const programmableRulesScene = (): LiveScene => {
   const audit = table('audit', { columns: [column('id', { type: 'integer' })] });
   const skipInsert = (fields: Partial<Rule> = {}): Rule =>
-    rule('audit', 'skip_insert', { event: 'insert', also: true, ...fields });
+    rule('audit', 'skip_insert', { event: 'insert', ...fields });
   const redirectUpdate = (where: string): Rule =>
-    rule('audit', 'redirect_update', { event: 'update', also: false, where });
+    rule('audit', 'redirect_update', { event: 'update', where });
 
   return {
     name: 'programmable-rules',
@@ -9849,12 +9861,12 @@ const programmableRulesScene = (): LiveScene => {
     }),
     checks: [
       {
-        description: 'the rules carry the target shapes',
+        description: 'the rules carry the target shapes, both INSTEAD',
         sql:
-          "select string_agg(rulename || ':' || ev_type::text, ',' order by rulename)" +
+          "select string_agg(rulename || ':' || ev_type::text || ':' || is_instead::text, ',' order by rulename)" +
           ' from pg_rewrite r join pg_class c on c.oid = r.ev_class' +
           " where c.oid = 'public.audit'::regclass",
-        expected: 'redirect_update:2,skip_insert:3',
+        expected: 'redirect_update:2:true,skip_insert:3:true',
       },
       {
         description: 'the target comment lands on the rule',
@@ -9875,12 +9887,9 @@ const programmableRulesScene = (): LiveScene => {
             .join(',');
           if (names !== 'redirect_update,skip_insert') return `${source}: rules: ${names}`;
           const redirect = rules.find((candidate) => candidate.name === 'redirect_update');
-          if (redirect?.where !== '(new.id > 10)') {
-            return `${source}: redirect where: ${JSON.stringify(redirect?.where)}`;
-          }
-          return redirect.also === undefined
+          return redirect?.where === '(new.id > 10)'
             ? undefined
-            : `${source}: redirect also: ${JSON.stringify(redirect.also)}`;
+            : `${source}: redirect where: ${JSON.stringify(redirect?.where)}`;
         },
       },
     ],
@@ -9932,8 +9941,8 @@ const programmablePrivilegesScene = (): LiveScene => {
       routines: [
         secure({
           privileges: [
-            { grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' },
-            { grantee: role, privileges: 'ALL', action: 'grant' },
+            { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+            { grantee: role, privileges: ['execute'], action: 'grant' },
           ],
         }),
       ],
@@ -10008,7 +10017,7 @@ const programmableCommentsScene = (): LiveScene => {
       ...(comment === undefined ? {} : { comment }),
     });
   const skipInsert = (comment?: string): Rule =>
-    rule('noted', 'skip_insert', { also: false, ...(comment === undefined ? {} : { comment }) });
+    rule('noted', 'skip_insert', { ...(comment === undefined ? {} : { comment }) });
 
   return {
     name: 'programmable-comments',

@@ -1253,11 +1253,13 @@ function diffRuleFields(baseline: Rule, target: Rule): RuleFieldChange[] {
   if (baseline.event !== target.event) {
     fields.push({ field: 'event', before: baseline.event, after: target.event });
   }
-  if (baseline.also !== target.also) {
+  const beforeAlso = baseline.also === true ? true : undefined;
+  const afterAlso = target.also === true ? true : undefined;
+  if (beforeAlso !== afterAlso) {
     fields.push({
       field: 'also',
-      ...(baseline.also === undefined ? {} : { before: baseline.also }),
-      ...(target.also === undefined ? {} : { after: target.also }),
+      ...(beforeAlso === undefined ? {} : { before: beforeAlso }),
+      ...(afterAlso === undefined ? {} : { after: afterAlso }),
     });
   }
   if (baseline.where !== target.where) {

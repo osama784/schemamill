@@ -35,9 +35,9 @@ CREATE TRIGGER audit_insert AFTER INSERT ON public.audit
 CREATE TRIGGER audit_update AFTER UPDATE OF note ON public.audit
     FOR EACH ROW WHEN (NEW.note IS NOT NULL) EXECUTE FUNCTION public.audit_row();
 
-CREATE RULE audit_no_delete AS ON DELETE TO public.audit DO NOTHING;
+CREATE RULE audit_no_delete AS ON DELETE TO public.audit DO INSTEAD NOTHING;
 
-CREATE RULE audit_no_update AS ON UPDATE TO public.audit DO NOTHING;
+CREATE RULE audit_no_update AS ON UPDATE TO public.audit DO INSTEAD NOTHING;
 
 REVOKE EXECUTE ON FUNCTION public.calculate(integer) FROM PUBLIC;
 

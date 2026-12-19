@@ -14,9 +14,9 @@ CREATE FUNCTION public.audit_row() RETURNS trigger
 CREATE TRIGGER audit_insert AFTER INSERT ON public.audit
     FOR EACH ROW WHEN (NEW.note IS NOT NULL) EXECUTE FUNCTION public.audit_row();
 
-CREATE RULE audit_no_delete AS ON DELETE TO public.audit DO NOTHING;
+CREATE RULE audit_no_delete AS ON DELETE TO public.audit DO INSTEAD NOTHING;
 
-CREATE RULE audit_no_update AS ON UPDATE TO public.audit DO NOTHING;
+CREATE RULE audit_no_update AS ON UPDATE TO public.audit DO INSTEAD NOTHING;
 
 CREATE OR REPLACE FUNCTION public.calculate(a integer) RETURNS integer
     LANGUAGE sql

@@ -610,7 +610,7 @@ function mapRule(rule: Rule): object {
     table: mapTableIdentity(rule.table),
     name: rule.name,
     event: rule.event,
-    ...(rule.also === undefined ? {} : { also: rule.also }),
+    ...(rule.also === true ? { also: true } : {}),
     ...(rule.where === undefined ? {} : { where: rule.where }),
     ...(rule.comment === undefined ? {} : { comment: rule.comment }),
     ...(rule.unsupportedForms === undefined

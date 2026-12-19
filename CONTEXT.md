@@ -243,7 +243,7 @@ A named object attached to a modeled table, identified by the table's schema and
 _Avoid_: event, hook, callback
 
 **Rule**:
-A named rewrite rule attached to a modeled table, identified by the table's schema and name together with the rule's name. Only `DO NOTHING` rules (empty actions) are modeled; rules with actions are refused by name with a typed diagnostic, and canonical action text is deferred. A `DO NOTHING` rule carries **Comment** and depends on its table alone.
+A named rewrite rule attached to a modeled table, identified by the table's schema and name together with the rule's name. Only `DO INSTEAD NOTHING` rules are modeled: PostgreSQL discards an action-free rule that is not INSTEAD (a named skip), rules with actions are refused by name with a typed diagnostic, and canonical action text is deferred. A modeled rule carries **Comment** and depends on its table alone.
 _Avoid_: policy, rewrite, view rule
 
 ### Crossing the boundary

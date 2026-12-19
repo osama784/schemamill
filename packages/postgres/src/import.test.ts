@@ -284,7 +284,7 @@ const LONG_TAIL_DUMP = [
   '',
   `CREATE PROCEDURE app.p() LANGUAGE sql AS $$ SELECT 1 $$;`,
   '',
-  `CREATE RULE r AS ON INSERT TO app.t DO NOTHING;`,
+  `CREATE RULE r AS ON INSERT TO app.t DO INSTEAD NOTHING;`,
   '',
   `CREATE POLICY pol ON app.t FOR SELECT USING ((id > 0));`,
   '',
@@ -507,7 +507,7 @@ test('names every long-tail family in dump order', async () => {
   assert.equal('rowLevelSecurity' in rlsTable, false);
   assert.deepEqual(rlsTable.policies, []);
 
-  // Functions, procedures, triggers, and DO NOTHING rules now import instead of skipping.
+  // Functions, procedures, triggers, and DO INSTEAD NOTHING rules now import instead of skipping.
   assert.deepEqual(
     (model.routines ?? []).map((routine) => `${routine.kind} ${routine.schema}.${routine.name}`),
     ['function app.f', 'procedure app.p'],
@@ -534,9 +534,8 @@ test('names every long-tail family in dump order', async () => {
     (model.rules ?? []).map((rule) => ({
       identity: `${rule.table.schema}.${rule.table.name}.${rule.name}`,
       event: rule.event,
-      also: rule.also,
     })),
-    [{ identity: 'app.t.r', event: 'insert', also: true }],
+    [{ identity: 'app.t.r', event: 'insert' }],
   );
 });
 
@@ -8047,12 +8046,48 @@ test('normalizes stated default routine options away and keeps explicit replace'
   );
 });
 
-test('imports table-targeted triggers and DO NOTHING rules with their comments', async () => {
+test('keeps SETOF in the return type and leaves RETURNS TABLE as written', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.rows() RETURNS SETOF integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.pairs() RETURNS TABLE (left integer, right text) LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  assert.equal(byName.get('rows')?.returnType, 'SETOF integer');
+  assert.equal(byName.get('pairs')?.returnType, 'TABLE(left integer,right text)');
+});
+
+test('skips a WINDOW function by name, as the catalog read excludes it', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.win() RETURNS integer LANGUAGE sql WINDOW AS $$ SELECT 1 $$;`,
+      `CREATE FUNCTION app.plain() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(
+    (model.routines ?? []).map((routine) => routine.name),
+    ['plain'],
+  );
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.win()',
+      message: 'skipped window function app.win()',
+    },
+  ]);
+});
+
+test('imports table-targeted triggers and DO INSTEAD NOTHING rules with their comments', async () => {
   const { model, diagnostics } = await importDump(
     [
       `CREATE TABLE app.t (id integer, name text);`,
       `CREATE TRIGGER audit AFTER INSERT OR UPDATE OF name ON app.t FOR EACH ROW WHEN (NEW.name IS NOT NULL) EXECUTE FUNCTION app.add();`,
-      `CREATE RULE no_delete AS ON DELETE TO app.t DO NOTHING;`,
+      `CREATE RULE no_delete AS ON DELETE TO app.t DO INSTEAD NOTHING;`,
       `CREATE RULE also_nothing AS ON UPDATE TO app.t DO ALSO NOTHING;`,
       `CREATE RULE instead_nothing AS ON INSERT TO app.t WHERE (NEW.id > 0) DO INSTEAD NOTHING;`,
       `COMMENT ON TRIGGER audit ON app.t IS 'audits';`,
@@ -8060,7 +8095,15 @@ test('imports table-targeted triggers and DO NOTHING rules with their comments',
     ].join('\n'),
   );
 
-  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t.also_nothing',
+      message:
+        'skipped CREATE RULE app.t.also_nothing with no action that is not INSTEAD (PostgreSQL discards it)',
+    },
+  ]);
   assert.deepEqual(model.triggers, [
     {
       table: { schema: 'app', name: 't' },
@@ -8077,12 +8120,6 @@ test('imports table-targeted triggers and DO NOTHING rules with their comments',
   assert.deepEqual(model.rules, [
     {
       table: { schema: 'app', name: 't' },
-      name: 'also_nothing',
-      event: 'update',
-      also: true,
-    },
-    {
-      table: { schema: 'app', name: 't' },
       name: 'instead_nothing',
       event: 'insert',
       where: '(NEW.id > 0)',
@@ -8091,8 +8128,54 @@ test('imports table-targeted triggers and DO NOTHING rules with their comments',
       table: { schema: 'app', name: 't' },
       name: 'no_delete',
       event: 'delete',
-      also: true,
       comment: 'no deletes',
+    },
+  ]);
+});
+
+test('canonicalizes trigger events to pg_get_triggerdef order', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer, name text);`,
+      `CREATE TRIGGER reordered BEFORE UPDATE OR INSERT OR DELETE ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
+      `CREATE TRIGGER declared AFTER DELETE OR UPDATE OF name ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const events = new Map((model.triggers ?? []).map((trigger) => [trigger.name, trigger.events]));
+  assert.deepEqual(events.get('reordered'), ['insert', 'delete', 'update']);
+  assert.deepEqual(events.get('declared'), ['delete', 'update']);
+});
+
+test('skips a rule with no action that is not INSTEAD, as PostgreSQL discards it', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `CREATE RULE also_nothing AS ON INSERT TO app.t DO ALSO NOTHING;`,
+      `CREATE RULE bare_nothing AS ON UPDATE TO app.t DO NOTHING;`,
+      `CREATE RULE instead_nothing AS ON DELETE TO app.t DO INSTEAD NOTHING;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(
+    (model.rules ?? []).map((rule) => rule.name),
+    ['instead_nothing'],
+  );
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t.also_nothing',
+      message:
+        'skipped CREATE RULE app.t.also_nothing with no action that is not INSTEAD (PostgreSQL discards it)',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t.bare_nothing',
+      message:
+        'skipped CREATE RULE app.t.bare_nothing with no action that is not INSTEAD (PostgreSQL discards it)',
     },
   ]);
 });
@@ -8191,7 +8274,7 @@ test('refuses unmodeled routine, trigger, and rule forms by name and keeps them 
 test('refuses a rule whose target relation is not a modeled table', async () => {
   const dump = [
     `CREATE VIEW app.v AS SELECT 1;`,
-    `CREATE RULE on_view AS ON INSERT TO app.v DO NOTHING;`,
+    `CREATE RULE on_view AS ON INSERT TO app.v DO INSTEAD NOTHING;`,
   ].join('\n');
   const { model, diagnostics } = await importDump(dump);
 
@@ -8203,6 +8286,41 @@ test('refuses a rule whose target relation is not a modeled table', async () => 
     model.rules?.[0]?.unsupportedForms?.map(({ form, detail: refused }) => ({ form, refused })),
     [{ form: 'view-target', refused: detail }],
   );
+});
+
+test('normalizes routine privileges to the one privilege a routine has', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.all_priv() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT ALL ON FUNCTION app.all_priv() TO app_user;`,
+      `CREATE FUNCTION app.explicit() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT EXECUTE ON FUNCTION app.explicit() TO app_user;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  assert.deepEqual(byName.get('all_priv')?.privileges, [
+    { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+  ]);
+  assert.deepEqual(byName.get('all_priv')?.privileges, byName.get('explicit')?.privileges);
+});
+
+test('an owner EXECUTE revoke is carried as a marker like PUBLIC’s', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `ALTER FUNCTION app.f() OWNER TO app;`,
+      `REVOKE ALL ON FUNCTION app.f() FROM PUBLIC;`,
+      `REVOKE ALL ON FUNCTION app.f() FROM app;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+    { grantee: 'app', privileges: ['execute'], action: 'revoke' },
+  ]);
 });
 
 test('applies routine comments, owners, grants, and explicit PUBLIC revokes', async () => {
@@ -8219,7 +8337,7 @@ test('applies routine comments, owners, grants, and explicit PUBLIC revokes', as
       `CREATE TRIGGER trg AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
       `COMMENT ON TRIGGER trg ON app.t IS 'tee';`,
       `DROP TRIGGER trg ON app.t;`,
-      `CREATE RULE r AS ON INSERT TO app.t DO NOTHING;`,
+      `CREATE RULE r AS ON INSERT TO app.t DO INSTEAD NOTHING;`,
       `COMMENT ON RULE r ON app.t IS 'ar';`,
       `DROP RULE r ON app.t;`,
     ].join('\n'),
@@ -8243,7 +8361,7 @@ test('applies routine comments, owners, grants, and explicit PUBLIC revokes', as
       returnType: 'integer',
       owner: 'app',
       privileges: [
-        { grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' },
+        { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
         { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
       ],
       comment: 'ef',
@@ -8283,6 +8401,27 @@ test('a PUBLIC revoke after a PUBLIC grant keeps the revoke marker', async () =>
   assert.deepEqual(diagnostics, []);
   assert.deepEqual(model.routines?.[0]?.privileges, [
     { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+  ]);
+});
+
+test('a later CREATE OR REPLACE keeps metadata set on the replaced routine', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `COMMENT ON FUNCTION app.f() IS 'kept';`,
+      `ALTER FUNCTION app.f() OWNER TO app;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO app_user;`,
+      `CREATE OR REPLACE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 2$$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const found = model.routines?.[0];
+  assert.equal(found?.body, '$$SELECT 2$$');
+  assert.equal(found?.comment, 'kept');
+  assert.equal(found?.owner, 'app');
+  assert.deepEqual(found?.privileges, [
+    { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
   ]);
 });
 

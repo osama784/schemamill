@@ -4318,12 +4318,12 @@ function programmableModel(): Model {
         privileges: [
           {
             grantee: 'PUBLIC',
-            privileges: ['EXECUTE'],
+            privileges: ['execute'],
             action: 'revoke',
           },
           {
             grantee: 'bob',
-            privileges: 'ALL',
+            privileges: ['execute'],
             action: 'grant',
           },
         ],
@@ -4389,6 +4389,38 @@ test('serializeModel round-trips routines, triggers, and rules through resolveWo
   assert.equal(serializeModel(resolved.model), bytes);
 });
 
+test('resolveWorkspace normalizes an explicit also: false to the absent INSTEAD form', async (t) => {
+  const dir = await fixtureDir(t);
+  await writeWorkspace(
+    dir,
+    `${JSON.stringify(
+      {
+        tables: [],
+        sequences: [],
+        views: [],
+        extensions: [],
+        rules: [
+          {
+            table: { schema: 'public', name: 'events' },
+            name: 'redirect',
+            event: 'update',
+            also: false,
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  const resolved = await resolveOk(dir);
+
+  assert.deepStrictEqual(resolved.model.rules, [
+    { table: { schema: 'public', name: 'events' }, name: 'redirect', event: 'update' },
+  ]);
+  assert.equal(serializeModel(resolved.model).includes('"also"'), false);
+});
+
 test('serializeModel omits absent programmable-object arrays and keeps bare model bytes identical', () => {
   const bare: Model = { tables: [], sequences: [], views: [], extensions: [] };
   const bytes = serializeModel(bare);
@@ -4418,6 +4450,21 @@ test('serializeModel pins explicit revoke ordering and a replace flag only when 
     }),
   ) as { routines: Array<{ replace?: boolean }> };
   assert.equal(noReplace.routines[0]!.replace, undefined);
+});
+
+test('resolveWorkspace fails closed on a routine whose args disagree with its parameters', async (t) => {
+  const payload = JSON.parse(serializeModel(programmableModel())) as Record<string, unknown>;
+  (payload.routines as Array<Record<string, unknown>>)[0]!.args = [];
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, JSON.stringify(payload));
+
+  const diagnostic = await resolveFail(dir);
+
+  assert.equal(diagnostic.code, 'workspace-model-invalid');
+  assert.match(
+    diagnostic.message,
+    /routines\[0\]\.args names 0 input types but its parameters have 2/,
+  );
 });
 
 test('resolveWorkspace fails closed on an unknown programmable-object field', async (t) => {

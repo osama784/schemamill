@@ -113,7 +113,8 @@
  *   columns, the WHEN condition, and a CONSTRAINT marker. INSTEAD OF timing, transition tables,
  *   trigger arguments, a constraint trigger's FROM relation, and deferrability are refused by
  *   name; a target that is not a modeled table is refused once every table and view is known.
- * - `CREATE RULE` becomes a `Rule` only for `DO NOTHING` (no actions). A rule with actions is
+ * - `CREATE RULE` becomes a `Rule` only for `DO INSTEAD NOTHING`. An action-free rule that is
+ *   not INSTEAD is skipped by name (PostgreSQL discards it). A rule with actions is
  *   kept with a named refusal, never partially modeled; a non-table target is refused the same
  *   way as a trigger's.
  * - `DROP FUNCTION/PROCEDURE/ROUTINE/TRIGGER/RULE` removes the named draft, and
@@ -237,6 +238,7 @@ import {
   effectiveSequence,
   indexElementsKey,
   mergeDefaultPrivilege,
+  routineParameterReplaceBlocker,
   sameIndexElements,
   sequenceTypeBounds,
   sequenceTypeChange,
@@ -6693,30 +6695,48 @@ function parameterDefaultText(
   return text === '' ? undefined : text;
 }
 
-/** The `RETURNS` type as written, from its location to the first option (or sql_body). */
+/**
+ * The `RETURNS` type as written, from its location to the first option (or sql_body), with
+ * `SETOF ` restored from the AST: the type's location points at the type name, not the keyword.
+ * A `RETURNS TABLE (…)` is `setof` too, but its written text already starts at `TABLE`.
+ */
 function readRoutineReturnType(
   sql: string,
   create: CreateFunctionStmt,
   options: readonly DefElem[],
   end: number,
+  hasTableParameters: boolean,
 ): string | undefined {
   const type = create.returnType;
   if (type === undefined) return undefined;
-  if (type.location === undefined || type.location < 0) return typeNameText(type);
-  const from = byteOffsetToUtf16(sql, type.location);
-  let limit = end;
-  for (const option of options) {
-    if (option.location === undefined || option.location < 0) continue;
-    limit = Math.min(limit, byteOffsetToUtf16(sql, option.location));
-  }
-  if (create.sql_body !== undefined) {
-    for (const keyword of ['RETURN', 'BEGIN']) {
-      const found = findTopLevelKeyword(sql, from, limit, keyword);
-      if (found !== null) limit = found;
+  let text: string;
+  if (type.location === undefined || type.location < 0) {
+    text = typeNameText(type);
+  } else {
+    const from = byteOffsetToUtf16(sql, type.location);
+    let limit = end;
+    for (const option of options) {
+      if (option.location === undefined || option.location < 0) continue;
+      limit = Math.min(limit, byteOffsetToUtf16(sql, option.location));
     }
+    if (create.sql_body !== undefined) {
+      for (const keyword of ['RETURN', 'BEGIN']) {
+        const found = findTopLevelKeyword(sql, from, limit, keyword);
+        if (found !== null) limit = found;
+      }
+    }
+    text = normalizeSourceText(sql.slice(from, limit));
+    if (text === '') text = typeNameText(type);
   }
-  const text = normalizeSourceText(sql.slice(from, limit));
-  return text === '' ? typeNameText(type) : text;
+  if (
+    type.setof === true &&
+    !hasTableParameters &&
+    !text.startsWith('SETOF ') &&
+    !text.startsWith('TABLE')
+  ) {
+    return `SETOF ${text}`;
+  }
+  return text;
 }
 
 /**
@@ -6797,7 +6817,10 @@ function normalizeRoutineDefaults(routine: RoutineDraft): void {
   }
 }
 
-/** The OR REPLACE restrictions the importer can see: input renames and multiple OUT names. */
+/**
+ * The OR REPLACE restrictions the importer can see: input renames and multiple OUT names,
+ * decided by core's one shared parameter-replaceability rule so the plan refuses identically.
+ */
 function routineReplaceRefusal(
   existing: Routine,
   incoming: Routine,
@@ -6809,24 +6832,25 @@ function routineReplaceRefusal(
       (parameter) =>
         parameter.mode === 'in' || parameter.mode === 'inout' || parameter.mode === 'variadic',
     );
-  const oldInputs = inputs(existing);
-  const newInputs = inputs(incoming);
-  for (let index = 0; index < Math.min(oldInputs.length, newInputs.length); index += 1) {
-    const oldName = oldInputs[index]?.name;
-    const newName = newInputs[index]?.name;
-    if (oldName !== undefined && oldName !== newName) {
-      return {
-        form: 'argument-rename',
-        detail: `CREATE OR REPLACE ${kind} ${identity} cannot rename input argument "${oldName}" to "${newName ?? '(unnamed)'}"; the routine is marked unsupported`,
-      };
+  const blocker = routineParameterReplaceBlocker(
+    existing.parameters ?? [],
+    incoming.parameters ?? [],
+  );
+  if (blocker === 'input-rename') {
+    const oldInputs = inputs(existing);
+    const newInputs = inputs(incoming);
+    for (let index = 0; index < Math.min(oldInputs.length, newInputs.length); index += 1) {
+      const oldName = oldInputs[index]?.name;
+      const newName = newInputs[index]?.name;
+      if (oldName !== undefined && oldName !== newName) {
+        return {
+          form: 'argument-rename',
+          detail: `CREATE OR REPLACE ${kind} ${identity} cannot rename input argument "${oldName}" to "${newName ?? '(unnamed)'}"; the routine is marked unsupported`,
+        };
+      }
     }
   }
-  const outputs = (routine: Routine): string[] =>
-    (routine.parameters ?? [])
-      .filter((parameter) => parameter.mode === 'out' || parameter.mode === 'table')
-      .map((parameter) => parameter.name ?? '');
-  const oldOutputs = outputs(existing);
-  if (oldOutputs.length > 1 && oldOutputs.join('\u0000') !== outputs(incoming).join('\u0000')) {
+  if (blocker === 'out-name') {
     return {
       form: 'out-name-change',
       detail: `CREATE OR REPLACE ${kind} ${identity} cannot change OUT parameter names; the routine is marked unsupported`,
@@ -6906,7 +6930,13 @@ function translateCreateRoutine(
     parallel: 'unsafe',
   };
   if (create.replace === true) routine.replace = true;
-  const returnType = readRoutineReturnType(sql, create, optionNodes, end);
+  const returnType = readRoutineReturnType(
+    sql,
+    create,
+    optionNodes,
+    end,
+    parameters.some((parameter) => parameter.mode === 'table'),
+  );
   if (returnType !== undefined) routine.returnType = returnType;
 
   const refusals: Array<{ form: string; detail: string; location?: number }> = [];
@@ -7020,6 +7050,14 @@ function translateCreateRoutine(
   if (rows !== undefined) routine.rows = rows;
   normalizeRoutineDefaults(routine);
 
+  // A WINDOW function is prokind 'w', which the catalog read excludes by name; the dump path
+  // excludes it too so the two read paths can never disagree.
+  if (routine.window === true) {
+    const signature = routineSignature(routine);
+    diagnostics.push(skipStatement(statement, `window function ${signature}`, signature));
+    return;
+  }
+
   if (asOption !== undefined)
     routine.body = readAsBody(statement, asOption, optionNodes, end) ?? '';
   if (create.sql_body !== undefined) {
@@ -7034,6 +7072,11 @@ function translateCreateRoutine(
   if (routine.replace === true && existing !== undefined) {
     const refusal = routineReplaceRefusal(existing, routine);
     if (refusal !== undefined) refusals.push(refusal);
+    // CREATE OR REPLACE keeps the routine's owner, ACL, and comment; a later ALTER/GRANT/
+    // COMMENT may have set them on the draft this statement replaces, so carry them over.
+    if (existing.owner !== undefined) routine.owner = existing.owner;
+    if (existing.privileges !== undefined) routine.privileges = existing.privileges;
+    if (existing.comment !== undefined) routine.comment = existing.comment;
   }
   for (const refusal of refusals) {
     refuseProgrammableForm(
@@ -7098,6 +7141,22 @@ const TRIGGER_EVENTS: Readonly<Record<string, Trigger['events'][number]>> = {
   TRUNCATE: 'truncate',
 };
 
+/**
+ * `pg_get_triggerdef`'s event order: INSERT, DELETE, UPDATE, TRUNCATE. Both import paths
+ * canonicalize to it, so a dump's declaration order never diffs against the catalog.
+ */
+const TRIGGER_EVENT_ORDER: readonly Trigger['events'][number][] = [
+  'insert',
+  'delete',
+  'update',
+  'truncate',
+];
+
+/** The events as a set, in `pg_get_triggerdef`'s canonical order. */
+function canonicalTriggerEvents(events: readonly Trigger['events'][number][]): Trigger['events'] {
+  return TRIGGER_EVENT_ORDER.filter((event) => events.includes(event));
+}
+
 /** The parser's trigger timing bitmask: BEFORE is 2, INSTEAD OF is 64, AFTER is 0. */
 function triggerTiming(timing: number | undefined): Trigger['timing'] {
   const bits = timing ?? 0;
@@ -7106,21 +7165,21 @@ function triggerTiming(timing: number | undefined): Trigger['timing'] {
   return 'after';
 }
 
-/** The event bitmask fallback order: PostgreSQL's own INSERT, UPDATE, DELETE, TRUNCATE bits. */
+/** The event bitmask fallback: PostgreSQL's own bits, in `pg_get_triggerdef` order. */
 function triggerEventsFromBits(events: number | undefined): Trigger['events'] {
   const bits = events ?? 0;
   const list: Array<Trigger['events'][number]> = [];
   if ((bits & 4) !== 0) list.push('insert');
-  if ((bits & 16) !== 0) list.push('update');
   if ((bits & 8) !== 0) list.push('delete');
+  if ((bits & 16) !== 0) list.push('update');
   if ((bits & 32) !== 0) list.push('truncate');
   return list;
 }
 
 /**
- * The trigger's events in declaration order. The AST collapses them into a bitmask, so the
- * written order is recovered from the tokens between the timing word and `ON`; the bitmask
- * order is the fallback when the tokens cannot be read.
+ * The trigger's events, canonicalized to `pg_get_triggerdef`'s order. The AST collapses them
+ * into a bitmask, so the written order is recovered from the tokens between the timing word
+ * and `ON`; the bitmask order is the fallback when the tokens cannot be read.
  */
 function triggerEvents(
   tokens: readonly SqlToken[],
@@ -7162,7 +7221,7 @@ function triggerEvents(
     const event = TRIGGER_EVENTS[word];
     if (event !== undefined) collected.push(event);
   }
-  return collected.length === 0 ? triggerEventsFromBits(events) : collected;
+  return collected.length === 0 ? triggerEventsFromBits(events) : canonicalTriggerEvents(collected);
 }
 
 /** `ROW` or `STATEMENT` as the source stated it; absent when it stated neither. */
@@ -7355,7 +7414,8 @@ function ruleWhereClause(
 }
 
 /**
- * `CREATE [OR REPLACE] RULE` → a `Rule` only for `DO NOTHING` (no actions). A rule with any
+ * `CREATE [OR REPLACE] RULE` → a `Rule` only for `DO INSTEAD NOTHING`; an action-free rule that
+ * is not INSTEAD is skipped by name because PostgreSQL discards it. A rule with any
  * action is kept with a named refusal, never partially modeled; a non-table target is refused
  * in the final pass.
  */
@@ -7386,8 +7446,20 @@ function translateCreateRule(
       : undefined;
   const tokens = sqlTokens(sql, 0, end);
 
+  // rewriteDefine.c: "discard rule if it's null action and not INSTEAD; it's a no-op".
+  // PostgreSQL keeps nothing, so a modeled phantom would plan a statement that never exists.
+  if ((rule.actions ?? []).length === 0 && rule.instead !== true) {
+    diagnostics.push(
+      skipStatement(
+        statement,
+        `CREATE RULE ${identity} with no action that is not INSTEAD (PostgreSQL discards it)`,
+        identity,
+      ),
+    );
+    return;
+  }
+
   const draft: RuleDraft = { table, name, event };
-  if (rule.instead !== true) draft.also = true;
   const where = ruleWhereClause(sql, tokens, relationAt);
   if (where !== undefined && where !== '') draft.where = where;
 
@@ -7533,14 +7605,16 @@ function withoutRoutineGrantOption(privilege: RoutinePrivilege): RoutinePrivileg
 /**
  * Applies routine GRANT/REVOKE like the table path, with the explicit action: a grant replaces
  * a revoke marker for the same privilege shape; a plain revoke removes expressed grants and
- * records a revoke marker for `PUBLIC` (whose EXECUTE is implicit), so applying the model can
- * reproduce the revocation.
+ * records a revoke marker for a grantee that holds EXECUTE implicitly (`PUBLIC`, the routine's
+ * owner, or the session role the default ACL would name), so applying the model can reproduce
+ * the revocation.
  */
 function applyRoutinePrivileges(
   existing: readonly RoutinePrivilege[] | undefined,
   incoming: readonly Grant[],
   isGrant: boolean,
   revokeOptionOnly: boolean,
+  implicitGrantees: ReadonlySet<string>,
 ): readonly RoutinePrivilege[] {
   let result: RoutinePrivilege[] = [...canonicalRoutinePrivileges(existing ?? [])];
   for (const grant of incoming) {
@@ -7574,16 +7648,17 @@ function applyRoutinePrivileges(
           : result.filter(
               (candidate) => candidate.action !== 'grant' || !sameGrantPrivileges(candidate, grant),
             );
-      // PUBLIC's EXECUTE exists implicitly on every routine, so a plain revoke from PUBLIC
-      // always records the marker (even when it also removed an explicit grant): the final
-      // state is "PUBLIC holds nothing", which only the marker can reproduce.
+      // PUBLIC, the owner, and the session role hold EXECUTE implicitly through the default
+      // ACL, so a plain revoke from one of them always records the marker (even when it also
+      // removed an explicit grant): the final state is "holds nothing", which only the marker
+      // can reproduce.
       const revokesExecute =
         grant.privileges === 'ALL' ||
         grant.privileges.some((privilege) => privilege.toLowerCase() === 'execute');
       const marked = result.some(
         (candidate) => candidate.action === 'revoke' && sameGrantPrivileges(candidate, grant),
       );
-      if (grant.grantee === 'PUBLIC' && revokesExecute && !marked) {
+      if (implicitGrantees.has(grant.grantee) && revokesExecute && !marked) {
         result.push({ ...grant, action: 'revoke' });
       }
     }
@@ -7627,11 +7702,17 @@ function translateRoutineGrant(
       diagnostics.push(skipStatement(statement, `${description} (non-owner grantor)`, object));
       return;
     }
+    const implicitGrantees = new Set(['PUBLIC']);
+    if (routine.owner !== undefined) implicitGrantees.add(routine.owner);
+    if (privilegeState.sessionAuthorization !== undefined) {
+      implicitGrantees.add(privilegeState.sessionAuthorization);
+    }
     routine.privileges = applyRoutinePrivileges(
       routine.privileges,
       grants,
       isGrant,
       !isGrant && grant.grant_option === true,
+      implicitGrantees,
     );
   }
 }

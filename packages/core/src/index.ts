@@ -18,11 +18,12 @@ export {
   assertNever,
   plan,
   ProgrammableDependencyError,
+  routineParameterReplaceBlocker,
   RoutineReplaceError,
   SequenceOwnershipError,
   ViewDependencyError,
 } from './plan.ts';
-export type { TransactionGroup } from './plan.ts';
+export type { RoutineParameterReplaceBlocker, TransactionGroup } from './plan.ts';
 export {
   defaultSequenceMax,
   defaultSequenceMin,

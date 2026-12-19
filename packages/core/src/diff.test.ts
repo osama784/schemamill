@@ -6108,8 +6108,8 @@ test('routine privileges compare the explicit action', () => {
   assert.deepStrictEqual(change.changes, [
     {
       field: 'privileges',
-      before: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
-      after: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+      before: [{ grantee: 'PUBLIC', privileges: ['execute'], action: 'grant' }],
+      after: [{ grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' }],
     },
   ]);
 });
@@ -6182,6 +6182,16 @@ test('programmable arrays compare independent of source order', () => {
     rules: [rule('t', 'a'), rule('t', 'z')],
   });
   assert.deepStrictEqual(diff(one, two), []);
+});
+
+test('a rule also flag compares by its modeled meaning, so false equals absent', () => {
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ rules: [rule('t', 'r')] }),
+      programmableModel({ rules: [rule('t', 'r', { also: false })] }),
+    ),
+    [],
+  );
 });
 
 test('routine, trigger, and rule comments travel through the comment pass', () => {
