@@ -109,10 +109,11 @@
  *   name onto the routine; so is an OR REPLACE that renames an assigned input argument or
  *   changes multiple OUT names.
  * - `CREATE TRIGGER` becomes a `Trigger` for table-targeted BEFORE/AFTER forms: timing, events
- *   in declaration order, row/statement level as stated, the called routine identity, UPDATE OF
- *   columns, the WHEN condition, and a CONSTRAINT marker. INSTEAD OF timing, transition tables,
- *   trigger arguments, a constraint trigger's FROM relation, and deferrability are refused by
- *   name; a target that is not a modeled table is refused once every table and view is known.
+ *   in `pg_get_triggerdef`'s canonical order, row/statement level as stated, the called routine
+ *   identity, UPDATE OF columns, the WHEN condition, and a CONSTRAINT marker. INSTEAD OF
+ *   timing, transition tables, trigger arguments, a constraint trigger's FROM relation, and
+ *   deferrability are refused by name; a target that is not a modeled table is refused once
+ *   every table and view is known.
  * - `CREATE RULE` becomes a `Rule` only for `DO INSTEAD NOTHING`. An action-free rule that is
  *   not INSTEAD is skipped by name (PostgreSQL discards it). A rule with actions is
  *   kept with a named refusal, never partially modeled; a non-table target is refused the same
@@ -6698,7 +6699,7 @@ function parameterDefaultText(
 /**
  * The `RETURNS` type as written, from its location to the first option (or sql_body), with
  * `SETOF ` restored from the AST: the type's location points at the type name, not the keyword.
- * A `RETURNS TABLE (…)` is `setof` too, but its written text already starts at `TABLE`.
+ * A `RETURNS TABLE (…)` is `setof` too, but its written text already starts at `TABLE (`.
  */
 function readRoutineReturnType(
   sql: string,
@@ -6732,7 +6733,7 @@ function readRoutineReturnType(
     type.setof === true &&
     !hasTableParameters &&
     !text.startsWith('SETOF ') &&
-    !text.startsWith('TABLE')
+    !text.startsWith('TABLE (')
   ) {
     return `SETOF ${text}`;
   }

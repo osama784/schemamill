@@ -5107,6 +5107,32 @@ test('names and skips aggregates and window functions; a SQL-standard body keeps
   ]);
 });
 
+test('skips a multi-statement SQL-standard body by name instead of failing the read', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'multi',
+          'CREATE OR REPLACE FUNCTION public.multi() RETURNS integer LANGUAGE sql\nBEGIN ATOMIC\n SELECT 1;\n SELECT 2;\nEND',
+          { hasSqlBody: true },
+        ),
+      ],
+    }),
+  );
+
+  assert.equal(read.model.routines, undefined);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.multi',
+      message:
+        'routine public.multi has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet',
+    },
+  ]);
+});
+
 test('maps a trigger with its comment and keeps the arguments refusal', async () => {
   const read = await mapCatalog(
     payload({

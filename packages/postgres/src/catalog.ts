@@ -1631,8 +1631,9 @@ function parseDetectedMajor(document: Record<string, unknown>): {
  * revoke marker is recorded so applying the model can reproduce the revocation.
  *
  * Aggregates and window functions are named and skipped, never partially modeled; a
- * SQL-standard body keeps the dump importer's own named refusal on the draft, so the catalog
- * and a dump import agree on what they keep. A trigger or rule on a view keeps the importer's
+ * single-statement SQL-standard body keeps the dump importer's own named refusal on the draft,
+ * while a multi-statement `BEGIN ATOMIC` block is named and skipped because the dump splitter
+ * would cut it. A trigger or rule on a view keeps the importer's
  * view-target refusal (the model's identity is table-targeted); one on a partitioned,
  * partition, or foreign relation is named and skipped, since that relation is not modeled
  * either.
@@ -1661,6 +1662,19 @@ async function mapProgrammableObjects(
     }
     if (row.definition === null) {
       throw new Error(`catalog payload: routine "${object}" carries no definition`);
+    }
+    // pg_get_functiondef deparses a multi-statement SQL-standard body as `BEGIN ATOMIC … END`
+    // with one `;` per statement, which the dump splitter cuts; importing it would surface a
+    // parse failure. The single-statement `RETURN …` form still reaches the importer's named
+    // `sql_body` refusal.
+    if (row.hasSqlBody === true && /\bBEGIN ATOMIC\b/.test(row.definition)) {
+      diagnostics.push({
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object,
+        message: `routine ${object} has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet`,
+      });
+      continue;
     }
     const imported = await importProgrammableDefinition(row.definition);
     diagnostics.push(...imported.diagnostics);

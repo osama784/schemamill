@@ -1386,10 +1386,11 @@ const ROUTINE_ARGUMENT_MODES: readonly RoutineArgument['mode'][] = [
 ];
 const ROUTINE_PRIVILEGE_ACTIONS: readonly RoutinePrivilege['action'][] = ['grant', 'revoke'];
 const TRIGGER_TIMINGS: readonly Trigger['timing'][] = ['before', 'after', 'instead of'];
+/** The trigger events, in `pg_get_triggerdef`'s order, which is how the model stores them. */
 const TRIGGER_EVENTS: readonly Trigger['events'][number][] = [
   'insert',
-  'update',
   'delete',
+  'update',
   'truncate',
 ];
 const TRIGGER_LEVELS: readonly NonNullable<Trigger['level']>[] = ['row', 'statement'];
@@ -2732,6 +2733,12 @@ function parseRoutine(value: unknown, path: string): Parsed<Routine> {
           `${fieldPath(path, 'args')} names ${argsList.value.length} input types but its parameters have ${inputCount}`,
         );
       }
+    } else if (argsList.value.length > 0) {
+      // Without `parameters`, CREATE would render no arguments at all while the identity
+      // names some: the same drop-addresses-nothing mismatch the count check guards.
+      return invalid(
+        `${fieldPath(path, 'args')} names ${argsList.value.length} input types but its parameters are absent`,
+      );
     }
     const body = parseString(object.body, fieldPath(path, 'body'));
     if (!body.ok) return body;
@@ -2855,6 +2862,9 @@ function parseTrigger(value: unknown, path: string): Parsed<Trigger> {
       parseEnum(value, at, TRIGGER_EVENTS, 'trigger event'),
     );
     if (!events.ok) return events;
+    // Stored in pg_get_triggerdef's order whatever the author wrote, so a hand-authored
+    // workspace in declaration order diffs equal to an import.
+    const canonicalEvents = TRIGGER_EVENTS.filter((event) => events.value.includes(event));
     const level = parseOptional(object.level, fieldPath(path, 'level'), (value, at) =>
       parseEnum(value, at, TRIGGER_LEVELS, 'trigger level'),
     );
@@ -2885,7 +2895,7 @@ function parseTrigger(value: unknown, path: string): Parsed<Trigger> {
       table: table.value,
       name: name.value,
       timing: timing.value,
-      events: events.value,
+      events: canonicalEvents,
       ...(level.value === undefined ? {} : { level: level.value }),
       function: routine.value,
       ...(columns.value === undefined ? {} : { columns: columns.value }),

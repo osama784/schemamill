@@ -56,10 +56,11 @@ precedent. No design rework followed that ruling; this ADR records it.
    defaults and `returnType`. Option defaults are normalized explicitly (`volatile`, `strict
    false`, `security invoker`, `parallel unsafe`, default `cost`/`rows`) so a dump import and a
    catalog read agree. Any other `DefElem` (including `transform`) and SQL-standard `sql_body`
-   (PG14+) become named `unsupportedForms` refusals. `CREATE OR REPLACE` cannot rename an
-   already-assigned input argument, change multiple OUT names, or remove an existing parameter
-   default; those forms are refused by name with exact diagnostics, and unknown new properties
-   are never silently dropped.
+   (PG14+) become named `unsupportedForms` refusals. An `OR REPLACE` that renames an
+   already-assigned input argument or changes multiple OUT names is refused by name at import
+   with exact diagnostics; removing an existing parameter default is refused at plan time by
+   `RoutineReplaceError` (pinned by `an in-place routine change PostgreSQL cannot replace
+   refuses the plan`), and unknown new properties are never silently dropped.
 
 4. **Canonical DDL is not author bytes.** `pg_get_functiondef`, `pg_get_triggerdef`, and
    `pg_get_ruledef` (with `pretty = false`) supply canonical DDL for opaque fields. Catalog DDL is
@@ -126,8 +127,10 @@ precedent. No design rework followed that ruling; this ADR records it.
 
 9. **Catalog read side.** Introspection is version-gated and explicit about decompilation:
    `pg_proc` is filtered to `prokind in ('f','p')`; `prosqlbody` exists since PG14, so the PG13
-   query never selects it, and on PG14+ a SQL-standard body keeps the dump importer's named
-   refusal on its draft instead of being skipped. Aggregates and window functions are excluded
+   query never selects it, and on PG14+ a single-statement SQL-standard body keeps the dump
+   importer's named refusal on its draft, while a multi-statement `BEGIN ATOMIC` block is named
+   and skipped: `pg_get_functiondef` deparses it with one `;` per statement, which the dump
+   splitter would cut. Aggregates and window functions are excluded
    with a named diagnostic in both read paths (a `WINDOW` function is `prokind = 'w'`).
    `pg_trigger` excludes `tgisinternal = true`; `pg_rewrite` excludes view `_RETURN` rules and
    internal dependencies, each with a named diagnostic. Owner and ACL come from
@@ -170,8 +173,13 @@ precedent. No design rework followed that ruling; this ADR records it.
   fails at apply with "type does not exist"; reordering by type dependency is deferred.
 - Multi-statement SQL-standard bodies: `pg_get_functiondef` deparses a `BEGIN ATOMIC … END` block
   with one `;` per statement, and the dump statement splitter cuts at those semicolons, so the
-  named `sql_body` refusal is reached only for the single-statement `RETURN …` form; both read
-  paths lose the block identically.
+  named `sql_body` refusal is reached only for the single-statement `RETURN …` form. The catalog
+  read now names and skips the multi-statement block; a dump carrying it still fails in the
+  splitter, so the two read paths do not agree yet.
+- Reconciling a routine's canonical identity spelling with its as-written parameter text:
+  `args` carries the parser's canonical types (`pg_catalog.int4`) while `parameters[].type`
+  keeps the written form (`integer`), and the workspace invariant compares only input counts,
+  so the two can disagree in spelling.
 - SQL-standard `sql_body`, parser `DefElem`s outside the enumerated option surface (including
   `transform`), and the rejected OR REPLACE argument-rename/OUT-name/default-removal forms
   beyond named refusal.

@@ -8051,6 +8051,7 @@ test('keeps SETOF in the return type and leaves RETURNS TABLE as written', async
     [
       `CREATE FUNCTION app.rows() RETURNS SETOF integer LANGUAGE sql AS $$SELECT 1$$;`,
       `CREATE FUNCTION app.pairs() RETURNS TABLE (left integer, right text) LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+      `CREATE FUNCTION app.table_named() RETURNS SETOF TABLE_AUDIT LANGUAGE sql AS $$SELECT 1$$;`,
     ].join('\n'),
   );
 
@@ -8058,6 +8059,7 @@ test('keeps SETOF in the return type and leaves RETURNS TABLE as written', async
   const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
   assert.equal(byName.get('rows')?.returnType, 'SETOF integer');
   assert.equal(byName.get('pairs')?.returnType, 'TABLE(left integer,right text)');
+  assert.equal(byName.get('table_named')?.returnType, 'SETOF TABLE_AUDIT');
 });
 
 test('skips a WINDOW function by name, as the catalog read excludes it', async () => {

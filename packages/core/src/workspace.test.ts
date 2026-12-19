@@ -4467,6 +4467,34 @@ test('resolveWorkspace fails closed on a routine whose args disagree with its pa
   );
 });
 
+test('resolveWorkspace fails closed on args stated without parameters', async (t) => {
+  const payload = JSON.parse(serializeModel(programmableModel())) as Record<string, unknown>;
+  const routine = (payload.routines as Array<Record<string, unknown>>)[0]!;
+  delete routine.parameters;
+  routine.args = ['pg_catalog.int4'];
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, JSON.stringify(payload));
+
+  const diagnostic = await resolveFail(dir);
+
+  assert.equal(diagnostic.code, 'workspace-model-invalid');
+  assert.match(
+    diagnostic.message,
+    /routines\[0\]\.args names 1 input types but its parameters are absent/,
+  );
+});
+
+test('resolveWorkspace canonicalizes trigger events to pg_get_triggerdef order', async (t) => {
+  const payload = JSON.parse(serializeModel(programmableModel())) as Record<string, unknown>;
+  (payload.triggers as Array<Record<string, unknown>>)[0]!.events = ['update', 'insert'];
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, JSON.stringify(payload));
+
+  const resolved = await resolveOk(dir);
+
+  assert.deepStrictEqual(resolved.model.triggers?.[0]?.events, ['insert', 'update']);
+});
+
 test('resolveWorkspace fails closed on an unknown programmable-object field', async (t) => {
   const payload = JSON.parse(serializeModel(programmableModel())) as Record<string, unknown>;
   (payload.routines as Array<Record<string, unknown>>)[0]!.surprise = true;

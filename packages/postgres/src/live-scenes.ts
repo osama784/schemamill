@@ -9647,11 +9647,12 @@ const persistenceAttributesScene = (): LiveScene => {
 };
 
 /**
- * Routine round trip: a function and a procedure in the baseline, both replaced in the target
- * (the function's body, volatility, and comment; the procedure's body). The scene dumps with
- * `--schema-only` because the catalog read states the routine owner, which the default
- * `--no-owner` dump would not carry; ACLs stay the default on both sides, so no ACL statement
- * is dumped and the catalog states none (a NULL `proacl` is PUBLIC's implicit EXECUTE).
+ * Routine round trip: two functions and a procedure in the baseline; the target replaces the
+ * first function's body, volatility, and comment and the procedure's body, and keeps the SETOF
+ * function so its set-returning flag round-trips. The scene dumps with `--schema-only` because
+ * the catalog read states the routine owner, which the default `--no-owner` dump would not
+ * carry; ACLs stay the default on both sides, so no ACL statement is dumped and the catalog
+ * states none (a NULL `proacl` is PUBLIC's implicit EXECUTE).
  */
 const programmableRoutinesScene = (): LiveScene => {
   const calculate = (fields: Partial<Routine> = {}): Routine =>
@@ -9666,6 +9667,7 @@ const programmableRoutinesScene = (): LiveScene => {
   const logEvent = (body: string): Routine =>
     routine('log_event', {
       kind: 'procedure',
+      args: ['pg_catalog.text'],
       parameters: [{ mode: 'in', name: 'note', type: 'text' }],
       language: 'plpgsql',
       body,
@@ -9676,13 +9678,22 @@ const programmableRoutinesScene = (): LiveScene => {
       returnType: 'SETOF integer',
       body: '$$ SELECT generate_series(1, 2) $$',
     });
+  const baselineRoutines = [
+    calculate(),
+    logEvent(`$$ BEGIN RAISE NOTICE '%', 'created'; END $$`),
+    series(),
+  ];
+  /** The identity spelling the model states, sorted: the expected import signature list. */
+  const signatures = (routines: readonly Routine[]): string =>
+    routines
+      .map((candidate) => `${candidate.schema}.${candidate.name}(${candidate.args.join(',')})`)
+      .sort()
+      .join(',');
 
   return {
     name: 'programmable-routines',
     dumpArgs: ['--schema-only'],
-    baseline: withProgrammable(model(), {
-      routines: [calculate(), logEvent(`$$ BEGIN RAISE NOTICE '%', 'created'; END $$`), series()],
-    }),
+    baseline: withProgrammable(model(), { routines: baselineRoutines }),
     target: withProgrammable(model(), {
       routines: [
         calculate({ body: '$$ SELECT value + 2 $$', volatility: 'immutable', comment: 'adds two' }),
@@ -9719,16 +9730,11 @@ const programmableRoutinesScene = (): LiveScene => {
     ],
     importChecks: [
       {
-        description: 'both dumps import one function and one procedure with their signatures',
+        description: 'both dumps import two functions and one procedure with their signatures',
         failure: (imported, source) => {
           const routines = imported.model.routines ?? [];
-          const spelled = routines
-            .map(
-              (candidate) => `${candidate.schema}.${candidate.name}(${candidate.args.join(',')})`,
-            )
-            .sort()
-            .join(',');
-          if (spelled !== 'public.calculate(pg_catalog.int4),public.log_event(pg_catalog.text)') {
+          const spelled = signatures(routines);
+          if (spelled !== signatures(baselineRoutines)) {
             return `${source}: routines: ${spelled}`;
           }
           const procedure = routines.find((candidate) => candidate.name === 'log_event');
