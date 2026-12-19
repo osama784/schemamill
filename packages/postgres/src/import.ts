@@ -386,6 +386,10 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
   // lives on `SequenceDraft`: the drafts become the public `Sequence` model verbatim.
   const ownerPositions = new Map<string, SourcePosition>();
   const sequenceFindings = new Map<string, PositionedDiagnostic[]>();
+  // Statement-level skips for DROP SEQUENCE, ALTER SEQUENCE … RENAME/SET SCHEMA and setval wait
+  // for a named draft. Unlike `sequenceFindings`, these are emitted unconditionally at the
+  // flush: DROP does not delete the draft, and owner reconciliation must not suppress them.
+  const sequenceStatementFindings = new Map<string, PositionedDiagnostic[]>();
   const unresolvedOwners = new Map<string, UnresolvedOwner>();
   const partitionedTables = new Set<string>();
   const privilegeState: PrivilegeState = { defaultPrivileges: [], sessionAuthorization: undefined };
@@ -399,6 +403,7 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
       diagnostics,
       ownerPositions,
       sequenceFindings,
+      sequenceStatementFindings,
       unresolvedOwners,
       partitionedTables,
       privilegeState,
@@ -411,6 +416,7 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
     partitionedTables,
     ownerPositions,
     sequenceFindings,
+    sequenceStatementFindings,
     unresolvedOwners,
     diagnostics,
   );
@@ -450,6 +456,7 @@ function reconcileSequenceOwners(
   partitionedTables: ReadonlySet<string>,
   ownerPositions: Map<string, SourcePosition>,
   sequenceFindings: Map<string, PositionedDiagnostic[]>,
+  sequenceStatementFindings: Map<string, PositionedDiagnostic[]>,
   unresolvedOwners: Map<string, UnresolvedOwner>,
   diagnostics: PositionedDiagnostic[],
 ): void {
@@ -528,6 +535,13 @@ function reconcileSequenceOwners(
   // diagnostic, like the catalog reader.
   for (const [key, findings] of sequenceFindings) {
     if (sequences.has(key)) diagnostics.push(...findings);
+  }
+
+  // DROP, RENAME, SET SCHEMA and setval skips are emitted unconditionally: a surviving draft
+  // keeps them, and owner reconciliation never deletes this map, so they stay visible even
+  // when the sequence is dropped for an unread owner.
+  for (const findings of sequenceStatementFindings.values()) {
+    diagnostics.push(...findings);
   }
 }
 
@@ -922,6 +936,7 @@ function translateStatement(
   diagnostics: PositionedDiagnostic[],
   ownerPositions: Map<string, SourcePosition>,
   sequenceFindings: Map<string, PositionedDiagnostic[]>,
+  sequenceStatementFindings: Map<string, PositionedDiagnostic[]>,
   unresolvedOwners: Map<string, UnresolvedOwner>,
   partitionedTables: Set<string>,
   privilegeState: PrivilegeState,
@@ -1041,8 +1056,58 @@ function translateStatement(
     return;
   }
 
+  // DROP SEQUENCE, ALTER SEQUENCE … RENAME/SET SCHEMA, and setval are buffered against a named
+  // draft so they survive owner reconciliation; with no draft they stay direct. The key is
+  // derived from the statement's identity, but the diagnostic keeps the written name verbatim.
+  const sequenceStatementKey = sequenceStatementFamilyKey(node);
+  if (sequenceStatementKey !== undefined) {
+    const { description, object } = describeStatement(node);
+    const finding = skipStatement(statement, description, object);
+    if (sequences.has(sequenceStatementKey)) {
+      const findings = sequenceStatementFindings.get(sequenceStatementKey) ?? [];
+      findings.push(finding);
+      sequenceStatementFindings.set(sequenceStatementKey, findings);
+    } else {
+      diagnostics.push(finding);
+    }
+    return;
+  }
+
   const { description, object } = describeStatement(node);
   diagnostics.push(skipStatement(statement, description, object));
+}
+
+/**
+ * The sequence key for a statement-level finding family, or `undefined` when the statement is
+ * not one of DROP SEQUENCE, ALTER SEQUENCE … RENAME/SET SCHEMA, or a `setval` call.
+ */
+function sequenceStatementFamilyKey(node: Node): string | undefined {
+  if ('DropStmt' in node && node.DropStmt.removeType === 'OBJECT_SEQUENCE') {
+    return sequenceKeyFromWrittenName(listObjectName(node.DropStmt.objects?.[0]));
+  }
+  if ('RenameStmt' in node && node.RenameStmt.renameType === 'OBJECT_SEQUENCE') {
+    return sequenceKeyFromWrittenName(rangeVarName(node.RenameStmt.relation));
+  }
+  if (
+    'AlterObjectSchemaStmt' in node &&
+    node.AlterObjectSchemaStmt.objectType === 'OBJECT_SEQUENCE'
+  ) {
+    return sequenceKeyFromWrittenName(rangeVarName(node.AlterObjectSchemaStmt.relation));
+  }
+  if ('SelectStmt' in node) {
+    const setval = describeSetval(node.SelectStmt);
+    if (setval !== undefined) return sequenceKeyFromWrittenName(setval.object);
+  }
+  return undefined;
+}
+
+/** A written, possibly qualified sequence name as the `public`-defaulted draft key. */
+function sequenceKeyFromWrittenName(written: string | undefined): string | undefined {
+  if (written === undefined) return undefined;
+  const dot = written.indexOf('.');
+  return dot < 0
+    ? tableKey('public', written)
+    : tableKey(written.slice(0, dot), written.slice(dot + 1));
 }
 
 /** The model's strategy word for the parser's `PARTITION_STRATEGY_*` enum. */
