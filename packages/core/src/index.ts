@@ -6,8 +6,10 @@ export { canonicalIntType, effectiveIdentity } from './identity.ts';
 export {
   canonicalDefaultPrivileges,
   canonicalGrants,
+  canonicalRoutinePrivileges,
   compareDefaultPrivileges,
   compareGrants,
+  compareRoutinePrivileges,
   mergeDefaultPrivilege,
   sameDefaultPrivileges,
   sameGrants,

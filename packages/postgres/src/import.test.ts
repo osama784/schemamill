@@ -334,30 +334,6 @@ const LONG_TAIL_DIAGNOSTICS = [
   {
     kind: 'skip',
     code: 'unsupported-statement',
-    object: 'trg',
-    message: 'skipped CREATE TRIGGER trg',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.f',
-    message: 'skipped CREATE FUNCTION app.f',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.p',
-    message: 'skipped CREATE PROCEDURE app.p',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'r',
-    message: 'skipped CREATE RULE r ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
     object: 'app.ft',
     message: 'skipped CREATE FOREIGN TABLE app.ft',
   },
@@ -530,6 +506,38 @@ test('names every long-tail family in dump order', async () => {
   assert.ok(rlsTable, 'the rls table is imported');
   assert.equal('rowLevelSecurity' in rlsTable, false);
   assert.deepEqual(rlsTable.policies, []);
+
+  // Functions, procedures, triggers, and DO NOTHING rules now import instead of skipping.
+  assert.deepEqual(
+    (model.routines ?? []).map((routine) => `${routine.kind} ${routine.schema}.${routine.name}`),
+    ['function app.f', 'procedure app.p'],
+  );
+  assert.deepEqual(
+    (model.triggers ?? []).map((trigger) => ({
+      identity: `${trigger.table.schema}.${trigger.table.name}.${trigger.name}`,
+      timing: trigger.timing,
+      events: trigger.events,
+      level: trigger.level,
+      function: trigger.function,
+    })),
+    [
+      {
+        identity: 'app.t.trg',
+        timing: 'after',
+        events: ['insert'],
+        level: 'row',
+        function: { schema: 'app', name: 'f' },
+      },
+    ],
+  );
+  assert.deepEqual(
+    (model.rules ?? []).map((rule) => ({
+      identity: `${rule.table.schema}.${rule.table.name}.${rule.name}`,
+      event: rule.event,
+      also: rule.also,
+    })),
+    [{ identity: 'app.t.r', event: 'insert', also: true }],
+  );
 });
 
 test('marks LIKE and INHERITS tables as unsupported forms with exact diagnostics', async () => {
@@ -7025,27 +7033,25 @@ test('SET SESSION AUTHORIZATION supplies the owner for grantor checks', async ()
   assert.deepEqual(model.tables[0]!.privileges, [{ grantee: 'app_user', privileges: ['select'] }]);
 });
 
-test('keeps named skips for unmodeled grant families and grant-role statements', async () => {
-  const { diagnostics } = await importDump(
+test('models routine grants and keeps named skips for unmodeled grant families', async () => {
+  const { model, diagnostics } = await importDump(
     [
       `CREATE TABLE app.t (id integer);`,
       `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
       `GRANT EXECUTE ON FUNCTION app.f() TO app_user;`,
-      `REVOKE EXECUTE ON FUNCTION app.f() FROM app_user;`,
+      `REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;`,
       `GRANT app_user TO reader;`,
       `ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO app_user;`,
     ].join('\n'),
   );
   assert.deepEqual(
     diagnostics.map((diagnostic) => diagnostic.message),
-    [
-      'skipped CREATE FUNCTION app.f',
-      'skipped GRANT statement',
-      'skipped REVOKE statement',
-      'skipped GrantRoleStmt statement',
-      'skipped AlterDefaultPrivilegesStmt statement',
-    ],
+    ['skipped GrantRoleStmt statement', 'skipped AlterDefaultPrivilegesStmt statement'],
   );
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+    { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+  ]);
 });
 
 /** The imported table named `t`, failing loudly when the dump did not import one. */
@@ -7900,4 +7906,433 @@ test('keeps SET TABLESPACE outside the imported storage parameters', async () =>
   assert.equal(diagnostics.length, 1);
   assert.match(diagnostics[0]!.message, /AT_SetTableSpace/);
   assert.equal(diagnostics[0]!.kind, 'skip');
+});
+
+// ---- Programmable objects: functions, procedures, triggers, and rules travel the model ----
+
+/** The 1-based source position of `needle` in a dump string, as the importer reports it. */
+const sourceAt = (text: string, needle: string) => {
+  const offset = text.indexOf(needle);
+  assert.ok(offset >= 0, `the dump contains ${needle}`);
+  const before = text.slice(0, offset);
+  const lineStart = before.lastIndexOf('\n') + 1;
+  return { offset, line: before.split('\n').length, column: offset - lineStart + 1 };
+};
+
+test('imports functions and procedures with normalized options, parameters, and opaque bodies', async () => {
+  const dump = [
+    `CREATE FUNCTION app.add(a integer, b integer DEFAULT (1 + 2)) RETURNS integer LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER PARALLEL SAFE COST 50 SET search_path TO app, public AS $$ SELECT a + b $$;`,
+    `CREATE PROCEDURE app.touch(INOUT row_id bigint) LANGUAGE plpgsql AS 'BEGIN row_id := row_id + 1; END;';`,
+    `CREATE FUNCTION app.pairs() RETURNS TABLE (left integer, right text) LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+    `CREATE FUNCTION app.textual(label text, at date, payload public.custom) RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+    `CREATE FUNCTION app.c_func() RETURNS integer AS 'obj_file', 'link_symbol' LANGUAGE c;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines, [
+    {
+      schema: 'app',
+      name: 'add',
+      args: ['pg_catalog.int4', 'pg_catalog.int4'],
+      kind: 'function',
+      parameters: [
+        { mode: 'in', name: 'a', type: 'integer' },
+        { mode: 'in', name: 'b', type: 'integer', default: '(1 + 2)' },
+      ],
+      body: '$$ SELECT a + b $$',
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'immutable',
+      strict: true,
+      security: 'definer',
+      parallel: 'safe',
+      cost: 50,
+      set: { search_path: 'app, public' },
+      returnType: 'integer',
+    },
+    {
+      schema: 'app',
+      name: 'c_func',
+      args: [],
+      kind: 'function',
+      body: "'obj_file','link_symbol'",
+      bodyKind: 'as',
+      language: 'c',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+    },
+    {
+      schema: 'app',
+      name: 'pairs',
+      args: [],
+      kind: 'function',
+      parameters: [
+        { mode: 'table', name: 'left', type: 'integer' },
+        { mode: 'table', name: 'right', type: 'text' },
+      ],
+      body: "$$SELECT 1, 'x'$$",
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'TABLE(left integer,right text)',
+    },
+    {
+      schema: 'app',
+      name: 'textual',
+      args: ['pg_catalog.text', 'pg_catalog.date', 'public.custom'],
+      kind: 'function',
+      parameters: [
+        { mode: 'in', name: 'label', type: 'text' },
+        { mode: 'in', name: 'at', type: 'date' },
+        { mode: 'in', name: 'payload', type: 'public.custom' },
+      ],
+      body: '$$SELECT 1$$',
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+    },
+    {
+      schema: 'app',
+      name: 'touch',
+      args: ['pg_catalog.int8'],
+      kind: 'procedure',
+      parameters: [{ mode: 'inout', name: 'row_id', type: 'bigint' }],
+      body: "'BEGIN row_id := row_id + 1; END;'",
+      bodyKind: 'as',
+      language: 'plpgsql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+    },
+  ]);
+});
+
+test('normalizes stated default routine options away and keeps explicit replace', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE OR REPLACE FUNCTION app.normalized() RETURNS integer LANGUAGE sql COST 100 AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.kept() RETURNS integer LANGUAGE sql COST 7 AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.setof() RETURNS SETOF integer LANGUAGE sql ROWS 1000 AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.setof_rows() RETURNS SETOF integer LANGUAGE sql ROWS 5 AS $$SELECT 1$$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  const routine = (name: string) => {
+    const found = byName.get(name);
+    assert.ok(found, `the ${name} routine imports`);
+    return found;
+  };
+  assert.equal(routine('normalized').replace, true);
+  assert.equal('cost' in routine('normalized'), false);
+  assert.equal(routine('kept').cost, 7);
+  assert.equal('rows' in routine('setof'), false);
+  assert.equal(routine('setof_rows').rows, 5);
+  assert.deepEqual(
+    ['normalized', 'kept', 'setof', 'setof_rows'].map((name) => routine(name).volatility),
+    ['volatile', 'volatile', 'volatile', 'volatile'],
+  );
+});
+
+test('imports table-targeted triggers and DO NOTHING rules with their comments', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer, name text);`,
+      `CREATE TRIGGER audit AFTER INSERT OR UPDATE OF name ON app.t FOR EACH ROW WHEN (NEW.name IS NOT NULL) EXECUTE FUNCTION app.add();`,
+      `CREATE RULE no_delete AS ON DELETE TO app.t DO NOTHING;`,
+      `CREATE RULE also_nothing AS ON UPDATE TO app.t DO ALSO NOTHING;`,
+      `CREATE RULE instead_nothing AS ON INSERT TO app.t WHERE (NEW.id > 0) DO INSTEAD NOTHING;`,
+      `COMMENT ON TRIGGER audit ON app.t IS 'audits';`,
+      `COMMENT ON RULE no_delete ON app.t IS 'no deletes';`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.triggers, [
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'audit',
+      timing: 'after',
+      events: ['insert', 'update'],
+      level: 'row',
+      function: { schema: 'app', name: 'add' },
+      columns: ['name'],
+      when: 'NEW.name IS NOT NULL',
+      comment: 'audits',
+    },
+  ]);
+  assert.deepEqual(model.rules, [
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'also_nothing',
+      event: 'update',
+      also: true,
+    },
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'instead_nothing',
+      event: 'insert',
+      where: '(NEW.id > 0)',
+    },
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'no_delete',
+      event: 'delete',
+      also: true,
+      comment: 'no deletes',
+    },
+  ]);
+});
+
+test('refuses unmodeled routine, trigger, and rule forms by name and keeps them unrenderable', async () => {
+  const dump = [
+    `CREATE FUNCTION app.transform(a integer) RETURNS integer LANGUAGE sql TRANSFORM FOR TYPE integer AS $$SELECT a$$;`,
+    `CREATE FUNCTION app.standard(a integer) RETURNS integer LANGUAGE sql RETURN a;`,
+    `CREATE TABLE app.t (id integer);`,
+    `CREATE RULE guard AS ON INSERT TO app.t DO INSTEAD (INSERT INTO app.t VALUES (1));`,
+    `CREATE TRIGGER instead_trg INSTEAD OF INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.transform();`,
+    `CREATE TRIGGER args_trg AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.transform(1);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  const transformDetail =
+    'option transform on app.transform(pg_catalog.int4) is not represented yet; the routine is marked unsupported';
+  const standardDetail =
+    'SQL-standard body on app.standard(pg_catalog.int4) is not represented yet; the routine is marked unsupported';
+  const ruleDetail =
+    'actions on rule app.t.guard are not represented yet; the rule is marked unsupported';
+  const triggerDetail =
+    'INSTEAD OF trigger app.t.instead_trg is not represented yet; the trigger is marked unsupported';
+  const argsDetail =
+    'trigger arguments on app.t.args_trg are not represented yet; the trigger is marked unsupported';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.transform(pg_catalog.int4)',
+      message: transformDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.standard(pg_catalog.int4)',
+      message: standardDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.t.guard',
+      message: ruleDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.t.instead_trg',
+      message: triggerDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.t.args_trg',
+      message: argsDetail,
+    },
+  ]);
+
+  const routine = (name: string) => {
+    const found = model.routines?.find((candidate) => candidate.name === name);
+    assert.ok(found, `the ${name} routine imports`);
+    return found;
+  };
+  assert.deepEqual(
+    routine('transform').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'option', detail: transformDetail }],
+  );
+  assert.deepEqual(
+    routine('transform').unsupportedForms?.[0]?.position,
+    sourceAt(dump, 'TRANSFORM'),
+  );
+  assert.deepEqual(
+    routine('standard').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'sql_body', detail: standardDetail }],
+  );
+  assert.deepEqual(
+    model.rules?.[0]?.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'rule-action', detail: ruleDetail }],
+  );
+  const trigger = (name: string) => {
+    const found = model.triggers?.find((candidate) => candidate.name === name);
+    assert.ok(found, `the ${name} trigger imports`);
+    return found;
+  };
+  assert.deepEqual(
+    trigger('instead_trg').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'instead-of', detail: triggerDetail }],
+  );
+  assert.deepEqual(
+    trigger('args_trg').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'arguments', detail: argsDetail }],
+  );
+});
+
+test('refuses a rule whose target relation is not a modeled table', async () => {
+  const dump = [
+    `CREATE VIEW app.v AS SELECT 1;`,
+    `CREATE RULE on_view AS ON INSERT TO app.v DO NOTHING;`,
+  ].join('\n');
+  const { model, diagnostics } = await importDump(dump);
+
+  const detail = 'rule app.v.on_view targets view app.v, which is not a modeled table';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    { kind: 'flag', code: 'unsupported-attribute', object: 'app.v.on_view', message: detail },
+  ]);
+  assert.deepEqual(
+    model.rules?.[0]?.unsupportedForms?.map(({ form, detail: refused }) => ({ form, refused })),
+    [{ form: 'view-target', refused: detail }],
+  );
+});
+
+test('applies routine comments, owners, grants, and explicit PUBLIC revokes', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `CREATE FUNCTION app.f(a integer) RETURNS integer LANGUAGE sql AS $$SELECT a$$;`,
+      `COMMENT ON FUNCTION app.f(integer) IS 'ef';`,
+      `ALTER FUNCTION app.f(integer) OWNER TO app;`,
+      `GRANT EXECUTE ON FUNCTION app.f(integer) TO app_user;`,
+      `REVOKE ALL ON FUNCTION app.f(integer) FROM PUBLIC;`,
+      `CREATE FUNCTION app.gone() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `DROP FUNCTION app.gone();`,
+      `CREATE TRIGGER trg AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
+      `COMMENT ON TRIGGER trg ON app.t IS 'tee';`,
+      `DROP TRIGGER trg ON app.t;`,
+      `CREATE RULE r AS ON INSERT TO app.t DO NOTHING;`,
+      `COMMENT ON RULE r ON app.t IS 'ar';`,
+      `DROP RULE r ON app.t;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines, [
+    {
+      schema: 'app',
+      name: 'f',
+      args: ['pg_catalog.int4'],
+      kind: 'function',
+      parameters: [{ mode: 'in', name: 'a', type: 'integer' }],
+      body: '$$SELECT a$$',
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+      owner: 'app',
+      privileges: [
+        { grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' },
+        { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+      ],
+      comment: 'ef',
+    },
+  ]);
+  // The dropped trigger and rule leave no array behind.
+  assert.equal('triggers' in model, false);
+  assert.equal('rules' in model, false);
+});
+
+test('a grant after a PUBLIC revoke cancels the revoke marker', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO PUBLIC;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'grant' },
+  ]);
+});
+
+test('a PUBLIC revoke after a PUBLIC grant keeps the revoke marker', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO PUBLIC;`,
+      `REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;`,
+    ].join('\n'),
+  );
+
+  // The explicit grant is gone and PUBLIC's implicit EXECUTE is revoked: only the marker
+  // can reproduce the final state.
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+  ]);
+});
+
+test('refuses OR REPLACE that renames an input argument or changes OUT names', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.renamed(first integer) RETURNS integer LANGUAGE sql AS $$SELECT first$$;`,
+      `CREATE OR REPLACE FUNCTION app.renamed(second integer) RETURNS integer LANGUAGE sql AS $$SELECT second$$;`,
+      `CREATE FUNCTION app.outs(OUT a integer, OUT b text) RETURNS record LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+      `CREATE OR REPLACE FUNCTION app.outs(OUT c integer, OUT d text) RETURNS record LANGUAGE sql AS $$SELECT 2, 'y'$$;`,
+      `CREATE FUNCTION app.allowed(integer) RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `CREATE OR REPLACE FUNCTION app.allowed(value integer) RETURNS integer LANGUAGE sql AS $$SELECT value$$;`,
+    ].join('\n'),
+  );
+
+  const renameDetail =
+    'CREATE OR REPLACE FUNCTION app.renamed(pg_catalog.int4) cannot rename input argument "first" to "second"; the routine is marked unsupported';
+  const outDetail =
+    'CREATE OR REPLACE FUNCTION app.outs() cannot change OUT parameter names; the routine is marked unsupported';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.renamed(pg_catalog.int4)',
+      message: renameDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.outs()',
+      message: outDetail,
+    },
+  ]);
+
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  assert.deepEqual(
+    byName.get('renamed')?.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'argument-rename', detail: renameDetail }],
+  );
+  assert.deepEqual(
+    byName.get('outs')?.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'out-name-change', detail: outDetail }],
+  );
+  // The refused definition still wins (last definition), and a legal name addition is no refusal.
+  assert.deepEqual(
+    byName.get('outs')?.parameters?.map((parameter) => parameter.name),
+    ['c', 'd'],
+  );
+  assert.equal(byName.get('allowed')?.unsupportedForms, undefined);
+  assert.deepEqual(byName.get('allowed')?.parameters, [
+    { mode: 'in', name: 'value', type: 'integer' },
+  ]);
 });
