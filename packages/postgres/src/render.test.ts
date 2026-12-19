@@ -16,17 +16,20 @@ import type {
   IdentityInput,
   Index,
   Model,
+  ObjectPrivilegeTarget,
   Plan,
   Policy,
   PrimaryKey,
   RowLevelSecurity,
   Routine,
+  Rule,
   Sequence,
   SequenceOwner,
   Step,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   UnsupportedFormTarget,
   View,
@@ -6183,4 +6186,220 @@ test('a standalone index comment target collides with a backing index create on 
       `refusing to render: index creates on public.t would share the name "${stored}": ${description} and a comment on index "${stored}"`,
     );
   }
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+  schema = 'public',
+): Routine => ({
+  schema,
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A table-targeted `AFTER INSERT` trigger on `tableName`, calling routine `f` by default. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Trigger, 'table' | 'name'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: identity('f'),
+  ...fields,
+});
+
+/** A `DO NOTHING` rule on `tableName`, `ON SELECT` unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'select',
+  ...fields,
+});
+
+test('create-routine renders the modeled options in grammar order', () => {
+  const full = routine('f', {
+    parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }],
+    returnType: 'integer',
+    language: 'sql',
+    volatility: 'immutable',
+    strict: true,
+    security: 'definer',
+    parallel: 'safe',
+    cost: 10,
+    rows: 5,
+    support: 'public.support',
+    set: { search_path: 'public' },
+    body: '$$ SELECT 1 $$',
+  });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: full })),
+    "BEGIN;\nCREATE FUNCTION public.f(a text DEFAULT 'x') RETURNS integer LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER PARALLEL SAFE COST 10 ROWS 5 SUPPORT public.support SET search_path TO public AS $$ SELECT 1 $$;\nCOMMIT;\n",
+  );
+
+  const procedure = routine('p', { kind: 'procedure', language: 'sql' });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: procedure, replace: true })),
+    'BEGIN;\nCREATE OR REPLACE PROCEDURE public.p() LANGUAGE sql AS $$ SELECT 1 $$;\nCOMMIT;\n',
+  );
+
+  const tableFunction = routine('tf', {
+    parameters: [
+      { mode: 'in', name: 'a', type: 'text' },
+      { mode: 'table', name: 'x', type: 'integer' },
+    ],
+    returnType: 'TABLE (x integer)',
+    language: 'sql',
+  });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: tableFunction })),
+    'BEGIN;\nCREATE FUNCTION public.tf(a text) RETURNS TABLE (x integer) LANGUAGE sql AS $$ SELECT 1 $$;\nCOMMIT;\n',
+  );
+});
+
+test('drop-routine renders the kind and canonical signature', () => {
+  assert.equal(
+    renderSql(
+      planOf({
+        kind: 'drop-routine',
+        routine: {
+          schema: 'public',
+          name: 'f',
+          args: ['pg_catalog.int4', 'text'],
+          kind: 'function',
+        },
+      }),
+    ),
+    'BEGIN;\nDROP FUNCTION public.f(pg_catalog.int4, text);\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(
+      planOf({
+        kind: 'drop-routine',
+        routine: { schema: 'public', name: 'p', args: [], kind: 'procedure' },
+      }),
+    ),
+    'BEGIN;\nDROP PROCEDURE public.p();\nCOMMIT;\n',
+  );
+});
+
+test('trigger steps render their events, columns, WHEN, and function', () => {
+  const triggerStep: Step = {
+    kind: 'create-trigger',
+    trigger: trigger('t', 'tg', {
+      timing: 'before',
+      events: ['insert', 'update'],
+      columns: ['a', 'b'],
+      level: 'row',
+      when: 'NEW.a > 0',
+      function: identity('f'),
+    }),
+  };
+  assert.equal(
+    renderSql(planOf(triggerStep)),
+    'BEGIN;\nCREATE TRIGGER tg BEFORE INSERT OR UPDATE OF a, b ON public.t FOR EACH ROW WHEN (NEW.a > 0) EXECUTE FUNCTION public.f();\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(planOf({ kind: 'drop-trigger', trigger: { table: identity('t'), name: 'tg' } })),
+    'BEGIN;\nDROP TRIGGER tg ON public.t;\nCOMMIT;\n',
+  );
+});
+
+test('rule steps render DO NOTHING with ALSO and INSTEAD', () => {
+  assert.equal(
+    renderSql(
+      planOf({
+        kind: 'create-rule',
+        rule: rule('t', 'r', { event: 'insert', also: true, where: 'true' }),
+        replace: true,
+      }),
+    ),
+    'BEGIN;\nCREATE OR REPLACE RULE r AS ON INSERT TO public.t WHERE true DO ALSO NOTHING;\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(planOf({ kind: 'drop-rule', rule: { table: identity('t'), name: 'r' } })),
+    'BEGIN;\nDROP RULE r ON public.t;\nCOMMIT;\n',
+  );
+});
+
+test('routine, trigger, and rule comments render their COMMENT ON object forms', () => {
+  const targets: readonly [CommentTarget, string][] = [
+    [
+      {
+        kind: 'routine',
+        routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+      },
+      "COMMENT ON FUNCTION public.f(integer) IS 'note';",
+    ],
+    [
+      { kind: 'routine', routine: { schema: 'public', name: 'p', args: [], kind: 'procedure' } },
+      'COMMENT ON PROCEDURE public.p() IS NULL;',
+    ],
+    [
+      { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+      "COMMENT ON TRIGGER tg ON public.t IS 'note';",
+    ],
+    [
+      { kind: 'rule', rule: { table: identity('t'), name: 'r' } },
+      "COMMENT ON RULE r ON public.t IS 'note';",
+    ],
+  ];
+  for (const [target, expected] of targets) {
+    const text = target.kind === 'routine' && target.routine.name === 'p' ? undefined : 'note';
+    assert.equal(
+      renderSql(planOf({ kind: 'comment', target, ...(text === undefined ? {} : { text }) })),
+      `BEGIN;\n${expected}\nCOMMIT;\n`,
+    );
+  }
+});
+
+test('routine privilege steps render FUNCTION/PROCEDURE grammar', () => {
+  const object: ObjectPrivilegeTarget = {
+    kind: 'routine',
+    routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+  };
+  assert.equal(
+    renderSql(
+      planOf({ kind: 'grant', object, grant: { grantee: 'reader', privileges: ['EXECUTE'] } }),
+    ),
+    'BEGIN;\nGRANT EXECUTE ON FUNCTION public.f(integer) TO reader;\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(
+      planOf({ kind: 'revoke', object, grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] } }),
+    ),
+    'BEGIN;\nREVOKE EXECUTE ON FUNCTION public.f(integer) FROM PUBLIC;\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(planOf({ kind: 'alter-owner', object, owner: 'app' })),
+    'BEGIN;\nALTER FUNCTION public.f(integer) OWNER TO app;\nCOMMIT;\n',
+  );
+});
+
+test('a routine body change plans and renders CREATE OR REPLACE', () => {
+  const baseline: Model = { ...model(), routines: [routine('f', { language: 'sql' })] };
+  const target: Model = {
+    ...model(),
+    routines: [routine('f', { language: 'sql', body: '$$ SELECT 2 $$' })],
+  };
+  assert.equal(
+    renderSql(plan(baseline, target)),
+    'BEGIN;\nCREATE OR REPLACE FUNCTION public.f() LANGUAGE sql AS $$ SELECT 2 $$;\nCOMMIT;\n',
+  );
 });

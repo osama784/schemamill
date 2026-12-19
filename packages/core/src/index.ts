@@ -14,7 +14,14 @@ export {
   sameDefaultPrivileges,
   sameGrants,
 } from './privileges.ts';
-export { assertNever, plan, SequenceOwnershipError, ViewDependencyError } from './plan.ts';
+export {
+  assertNever,
+  plan,
+  ProgrammableDependencyError,
+  RoutineReplaceError,
+  SequenceOwnershipError,
+  ViewDependencyError,
+} from './plan.ts';
 export type { TransactionGroup } from './plan.ts';
 export {
   defaultSequenceMax,

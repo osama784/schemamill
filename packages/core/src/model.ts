@@ -186,6 +186,18 @@ export interface RoutineIdentity {
 }
 
 /**
+ * A routine named by a step or comment: its identity, the canonical input-argument types that
+ * complete it, and its function/procedure kind. `Routine` is assignable to it, so a step can
+ * carry either the whole node or the reference alone.
+ */
+export interface RoutineReference extends RoutineIdentity {
+  /** The canonical input-argument types, in declaration order; part of identity. */
+  readonly args: readonly string[];
+  /** Functions and procedures share one model family, discriminated here. */
+  readonly kind: 'function' | 'procedure';
+}
+
+/**
  * A function or procedure. Identity is `(schema, name, canonical input-argument types)`; argument
  * names and defaults do not participate. `kind` discriminates functions from procedures in one
  * array. `body` is opaque verbatim text with `bodyKind: 'as'`. Modeled options are normalized

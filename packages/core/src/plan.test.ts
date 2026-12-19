@@ -11,6 +11,8 @@ import {
   effectiveSequence,
   indexElementsKey,
   plan,
+  ProgrammableDependencyError,
+  RoutineReplaceError,
   SequenceOwnershipError,
   sequenceTypeBounds,
   sequenceTypeChange,
@@ -40,13 +42,19 @@ import type {
   Model,
   Policy,
   PrimaryKey,
+  ProgrammableObjectIdentity,
   RowLevelSecurity,
+  Routine,
+  RoutinePrivilege,
+  RoutineReference,
+  Rule,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   UnsupportedFormTarget,
   View,
@@ -60,7 +68,13 @@ import type {
   Step,
   TransactionGroup,
 } from './plan.ts';
-import { applyChange, emptyChangeApplication, groupSteps, TRANSACTIONAL } from './plan.ts';
+import {
+  applyChange,
+  emptyChangeApplication,
+  groupSteps,
+  orderProgrammableKeys,
+  TRANSACTIONAL,
+} from './plan.ts';
 
 /**
  * Tests for the migration plan: the thirteen global phases and their lettered inserts with the
@@ -290,6 +304,67 @@ const extensionModel = (extensions: readonly Extension[], ...tables: Table[]): M
   extensions,
 });
 
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+  schema = 'public',
+): Routine => ({
+  schema,
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A table-targeted `AFTER INSERT` trigger on `tableName`, calling routine `f` by default. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Trigger, 'table' | 'name'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: identity('f'),
+  ...fields,
+});
+
+/** A `DO NOTHING` rule on `tableName`, `ON SELECT` unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'select',
+  ...fields,
+});
+
+/** A model of the given programmable families, empty unless supplied. */
+const programmableModel = (parts: {
+  readonly tables?: readonly Table[];
+  readonly routines?: readonly Routine[];
+  readonly triggers?: readonly Trigger[];
+  readonly rules?: readonly Rule[];
+}): Model => ({
+  tables: parts.tables ?? [],
+  sequences: [],
+  views: [],
+  extensions: [],
+  ...(parts.routines === undefined ? {} : { routines: parts.routines }),
+  ...(parts.triggers === undefined ? {} : { triggers: parts.triggers }),
+  ...(parts.rules === undefined ? {} : { rules: parts.rules }),
+});
+
 /**
  * Asserts that planning `baseline` to `target` yields exactly `expected`, in one transactional
  * group: every kind the tests that use this helper plan is transactional, and a plan of
@@ -359,8 +434,19 @@ interface SimulatedState {
   readonly sequences: Map<string, Mutable<Sequence>>;
   readonly views: Map<string, Mutable<View>>;
   readonly extensions: Map<string, Mutable<Extension>>;
+  readonly routines: Map<string, Mutable<Routine>>;
+  readonly triggers: Map<string, Mutable<Trigger>>;
+  readonly rules: Map<string, Mutable<Rule>>;
   readonly defaultPrivileges: Mutable<DefaultPrivilege>[];
 }
+
+/** The map key of a routine identity: schema, name, and canonical argument types. */
+const routineKey = (identity: RoutineReference): string =>
+  JSON.stringify([identity.schema, identity.name, identity.args]);
+
+/** The map key of a table-targeted trigger or rule identity: target table, then name. */
+const programmableKey = (identity: ProgrammableObjectIdentity): string =>
+  JSON.stringify([identity.table.schema, identity.table.name, identity.name]);
 
 /** The map key of a table identity; JSON keeps any characters unambiguous. */
 const keyOf = (identity: TableIdentity): string => JSON.stringify([identity.schema, identity.name]);
@@ -495,8 +581,17 @@ const stateOf = (model: Model): SimulatedState => {
   for (const source of model.views) views.set(keyOf(source), { ...source });
   const extensions = new Map<string, Mutable<Extension>>();
   for (const source of model.extensions) extensions.set(extensionKey(source), { ...source });
+  const routines = new Map<string, Mutable<Routine>>();
+  for (const source of model.routines ?? [])
+    routines.set(routineKey(source), structuredClone(source));
+  const triggers = new Map<string, Mutable<Trigger>>();
+  for (const source of model.triggers ?? [])
+    triggers.set(programmableKey(source), structuredClone(source));
+  const rules = new Map<string, Mutable<Rule>>();
+  for (const source of model.rules ?? [])
+    rules.set(programmableKey(source), structuredClone(source));
   const defaultPrivileges = (model.defaultPrivileges ?? []).map((entry) => structuredClone(entry));
-  return { tables, sequences, views, extensions, defaultPrivileges };
+  return { tables, sequences, views, extensions, routines, triggers, rules, defaultPrivileges };
 };
 
 /**
@@ -646,6 +741,24 @@ const commentTargetNode = (
       assert.ok(found !== undefined, `comment on missing extension ${key}`);
       return found;
     }
+    case 'routine': {
+      const key = routineKey(target.routine);
+      const found = state.routines.get(key);
+      assert.ok(found !== undefined, `comment on missing routine ${key}`);
+      return found;
+    }
+    case 'trigger': {
+      const key = programmableKey(target.trigger);
+      const found = state.triggers.get(key);
+      assert.ok(found !== undefined, `comment on missing trigger ${key}`);
+      return found;
+    }
+    case 'rule': {
+      const key = programmableKey(target.rule);
+      const found = state.rules.get(key);
+      assert.ok(found !== undefined, `comment on missing rule ${key}`);
+      return found;
+    }
     case 'index': {
       const key = keyOf(target.table);
       const table = state.tables.get(key);
@@ -716,12 +829,28 @@ interface PrivilegeNode {
   privileges: readonly Grant[] | undefined;
 }
 
-/** The live table or sequence a privilege step addresses. */
+/** The live table, sequence, or routine a privilege step addresses. */
 const privilegeNode = (state: SimulatedState, object: ObjectPrivilegeTarget): PrivilegeNode => {
-  const key = object.kind === 'table' ? keyOf(object.table) : keyOf(object.sequence);
-  const node = object.kind === 'table' ? state.tables.get(key) : state.sequences.get(key);
-  assert.ok(node !== undefined, `privilege step on missing object ${key}`);
-  return node as PrivilegeNode;
+  switch (object.kind) {
+    case 'table': {
+      const node = state.tables.get(keyOf(object.table));
+      assert.ok(node !== undefined, `privilege step on missing table ${keyOf(object.table)}`);
+      return node;
+    }
+    case 'sequence': {
+      const node = state.sequences.get(keyOf(object.sequence));
+      assert.ok(node !== undefined, `privilege step on missing sequence ${keyOf(object.sequence)}`);
+      return node as PrivilegeNode;
+    }
+    case 'routine': {
+      const node = state.routines.get(routineKey(object.routine));
+      assert.ok(
+        node !== undefined,
+        `privilege step on missing routine ${routineKey(object.routine)}`,
+      );
+      return node as PrivilegeNode;
+    }
+  }
 };
 
 /** The scope key of a default-privilege statement, ignoring its grants. */
@@ -1353,6 +1482,75 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       const node = commentTargetNode(state, step.target);
       if (step.text === undefined) delete node.comment;
       else node.comment = step.text;
+      return;
+    }
+    case 'create-routine': {
+      const key = routineKey(step.routine);
+      if (step.replace === true) {
+        assert.ok(state.routines.has(key), `create-routine replace of missing routine ${key}`);
+      } else {
+        assert.equal(state.routines.has(key), false, `create-routine of live routine ${key}`);
+      }
+      state.routines.set(key, structuredClone(step.routine));
+      return;
+    }
+    case 'drop-routine': {
+      const key = routineKey(step.routine);
+      assert.ok(state.routines.has(key), `drop-routine of missing routine ${key}`);
+      for (const trigger of state.triggers.values()) {
+        assert.ok(
+          !(
+            trigger.function.schema === step.routine.schema &&
+            trigger.function.name === step.routine.name
+          ),
+          `drop-routine ${key} while live trigger ${programmableKey(trigger)} calls it`,
+        );
+      }
+      state.routines.delete(key);
+      return;
+    }
+    case 'create-trigger': {
+      const key = programmableKey(step.trigger);
+      assert.equal(state.triggers.has(key), false, `create-trigger of live trigger ${key}`);
+      assert.ok(
+        state.tables.has(keyOf(step.trigger.table)),
+        `create-trigger on missing table ${keyOf(step.trigger.table)}`,
+      );
+      assert.ok(
+        [...state.routines.values()].some(
+          (routine) =>
+            routine.schema === step.trigger.function.schema &&
+            routine.name === step.trigger.function.name,
+        ),
+        `create-trigger ${key} calls missing routine ${step.trigger.function.schema}.${step.trigger.function.name}`,
+      );
+      state.triggers.set(key, structuredClone(step.trigger));
+      return;
+    }
+    case 'drop-trigger': {
+      const key = programmableKey(step.trigger);
+      assert.ok(state.triggers.has(key), `drop-trigger of missing trigger ${key}`);
+      state.triggers.delete(key);
+      return;
+    }
+    case 'create-rule': {
+      const key = programmableKey(step.rule);
+      if (step.replace === true) {
+        assert.ok(state.rules.has(key), `create-rule replace of missing rule ${key}`);
+      } else {
+        assert.equal(state.rules.has(key), false, `create-rule of live rule ${key}`);
+      }
+      assert.ok(
+        state.tables.has(keyOf(step.rule.table)),
+        `create-rule on missing table ${keyOf(step.rule.table)}`,
+      );
+      state.rules.set(key, structuredClone(step.rule));
+      return;
+    }
+    case 'drop-rule': {
+      const key = programmableKey(step.rule);
+      assert.ok(state.rules.has(key), `drop-rule of missing rule ${key}`);
+      state.rules.delete(key);
       return;
     }
     case 'create-policy':
@@ -2479,6 +2677,12 @@ test('every current step kind is classified, and only the concurrent index kinds
     'create-extension',
     'alter-extension',
     'drop-extension',
+    'create-routine',
+    'drop-routine',
+    'create-trigger',
+    'drop-trigger',
+    'create-rule',
+    'drop-rule',
     'alter-owner',
     'grant',
     'revoke',
@@ -2486,12 +2690,12 @@ test('every current step kind is classified, and only the concurrent index kinds
     'comment',
   ];
 
-  assert.equal(kinds.length, 49);
+  assert.equal(kinds.length, 55);
   assert.deepStrictEqual(Object.keys(TRANSACTIONAL).sort(), [...kinds].sort());
   assert.equal(
     kinds.filter((kind) => TRANSACTIONAL[kind]).length,
-    47,
-    '47 kinds are transactional at the kind level',
+    53,
+    '53 kinds are transactional at the kind level',
   );
   assert.equal(TRANSACTIONAL['create-policy'], true);
   assert.equal(TRANSACTIONAL['drop-policy'], true);
@@ -6651,6 +6855,10 @@ const applicationArrays = [
   'viewCreates',
   'viewIndexCreates',
   'viewReplaces',
+  'routineCreates',
+  'routineDrops',
+  'triggerRuleDrops',
+  'triggerRuleCreates',
   'revokeSteps',
   'grantSteps',
   'ownerAlters',
@@ -6714,6 +6922,10 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
     viewCreates: 0,
     viewIndexCreates: 0,
     viewReplaces: 0,
+    routineCreates: 0,
+    routineDrops: 0,
+    triggerRuleDrops: 0,
+    triggerRuleCreates: 0,
     revokeSteps: 0,
     grantSteps: 0,
     ownerAlters: 0,
@@ -6967,6 +7179,72 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
       case 'extension-changed':
         if (change.changes.length > 0) count('extensionAlters');
         break;
+      case 'routine-added': {
+        count('routineCreates');
+        counts.ownerAlters += change.routine.owner === undefined ? 0 : 1;
+        for (const privilege of change.routine.privileges ?? []) {
+          if (privilege.action === 'revoke') count('revokeSteps');
+          else count('grantSteps');
+        }
+        break;
+      }
+      case 'routine-removed':
+        count('routineDrops');
+        break;
+      case 'routine-changed': {
+        const structural = change.changes.filter(
+          (field) => field.field !== 'owner' && field.field !== 'privileges',
+        );
+        if (structural.length > 0) count('routineCreates');
+        for (const field of change.changes) {
+          if (field.field === 'owner' && field.after !== undefined) count('ownerAlters');
+          if (field.field !== 'privileges') continue;
+          const before = field.before ?? [];
+          const after = field.after ?? [];
+          const key = (privilege: RoutinePrivilege): string => JSON.stringify(privilege);
+          counts.revokeSteps += before.filter(
+            (privilege) =>
+              !after.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'grant',
+          ).length;
+          counts.grantSteps += before.filter(
+            (privilege) =>
+              !after.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'revoke',
+          ).length;
+          counts.grantSteps += after.filter(
+            (privilege) =>
+              !before.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'grant',
+          ).length;
+          counts.revokeSteps += after.filter(
+            (privilege) =>
+              !before.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'revoke',
+          ).length;
+        }
+        break;
+      }
+      case 'trigger-added':
+        count('triggerRuleCreates');
+        break;
+      case 'trigger-removed':
+        count('triggerRuleDrops');
+        break;
+      case 'trigger-changed':
+        count('triggerRuleDrops');
+        count('triggerRuleCreates');
+        if (change.after.comment !== undefined) count('comments');
+        break;
+      case 'rule-added':
+        count('triggerRuleCreates');
+        break;
+      case 'rule-removed':
+        count('triggerRuleDrops');
+        break;
+      case 'rule-changed':
+        count('triggerRuleCreates');
+        break;
       case 'default-privileges-changed': {
         const before = new Map(
           change.before.map((scope) => [defaultPrivilegeScope(scope), scope] as const),
@@ -7040,6 +7318,10 @@ const appendApplication = (target: ChangeApplication, source: ChangeApplication)
   target.viewCreates.push(...source.viewCreates);
   target.viewIndexCreates.push(...source.viewIndexCreates);
   target.viewReplaces.push(...source.viewReplaces);
+  target.routineCreates.push(...source.routineCreates);
+  target.routineDrops.push(...source.routineDrops);
+  target.triggerRuleDrops.push(...source.triggerRuleDrops);
+  target.triggerRuleCreates.push(...source.triggerRuleCreates);
   target.comments.push(...source.comments);
   target.ownershipChanges.push(...source.ownershipChanges);
   target.removedSequences.push(...source.removedSequences);
@@ -7095,7 +7377,7 @@ test('seeded diffs are consumed exactly once by the change application', () => {
 test('randomized step-kind sequences partition into transaction groups', () => {
   const random = randomOf(GROUP_SEED);
   const kinds = Object.keys(TRANSACTIONAL) as Step['kind'][];
-  assert.equal(kinds.length, 49, 'every step kind must be classified');
+  assert.equal(kinds.length, 55, 'every step kind must be classified');
   const seen = new Set<Step['kind']>();
   for (let round = 0; round < PROPERTY_ROUNDS; round += 1) {
     const length = round === 0 ? 0 : Math.floor(random.next() * 13);
@@ -9238,6 +9520,380 @@ test('a removed table carries its grants away without a revoke step', () => {
   );
   const steps = plan(baseline, model()).steps;
   assert.deepStrictEqual(kindsOf(steps), ['drop-table']);
+});
+
+/** One routine privilege assignment with its explicit action. */
+const routinePrivilege = (
+  grantee: string,
+  action: 'grant' | 'revoke',
+  privileges: Grant['privileges'] = ['EXECUTE'],
+): RoutinePrivilege => ({ grantee, privileges, action });
+
+/** The reference a step or comment carries for routine `name`. */
+const routineRef = (
+  name: string,
+  args: readonly string[] = [],
+  kind: Routine['kind'] = 'function',
+): RoutineReference => ({ schema: 'public', name, args, kind });
+
+test('programmable steps land in their exact global slots', () => {
+  const baseline = deepFreeze(
+    programmableModel({
+      tables: [table('t')],
+      routines: [
+        routine('keep', {
+          privileges: [routinePrivilege('reader', 'grant')],
+          owner: 'old',
+          comment: 'before',
+        }),
+        routine('gone'),
+      ],
+      triggers: [trigger('t', 'tg', { function: identity('keep') })],
+      rules: [rule('t', 'r')],
+    }),
+  );
+  const target = deepFreeze(
+    programmableModel({
+      tables: [table('t')],
+      routines: [
+        routine('fresh'),
+        routine('keep', {
+          body: '$$ SELECT 2 $$',
+          privileges: [routinePrivilege('app', 'grant')],
+          owner: 'new',
+          comment: 'after',
+        }),
+      ],
+      triggers: [trigger('t', 'tg', { function: identity('keep'), when: 'true' })],
+      rules: [rule('t', 'r', { where: 'true' })],
+    }),
+  );
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), [
+    // 1c: routine creates (and the replace) after create-extension, before every table phase.
+    'create-routine',
+    'create-routine',
+    // 3b: the baseline-only grant is revoked with the table revokes.
+    'revoke',
+    // 4a: trigger drops, dependents-first, before the table drops.
+    'drop-trigger',
+    // 8b: rule and trigger creates, after the table creates and foreign-key adds.
+    'create-rule',
+    'create-trigger',
+    // 18b: grants then role owners.
+    'grant',
+    'alter-owner',
+    // 12a: routine drops immediately before the comment phase.
+    'drop-routine',
+    'comment',
+  ]);
+  assert.deepStrictEqual(steps[0], { kind: 'create-routine', routine: routine('fresh') });
+  assert.equal((steps[1] as Extract<Step, { kind: 'create-routine' }>).replace, true);
+  assert.deepStrictEqual(steps[2], {
+    kind: 'revoke',
+    object: { kind: 'routine', routine: routineRef('keep') },
+    grant: { grantee: 'reader', privileges: ['EXECUTE'] },
+  });
+  assert.deepStrictEqual(steps[4], {
+    kind: 'create-rule',
+    rule: rule('t', 'r', { where: 'true' }),
+    replace: true,
+  });
+  assert.deepStrictEqual(steps[5], {
+    kind: 'create-trigger',
+    trigger: trigger('t', 'tg', { function: identity('keep'), when: 'true' }),
+  });
+  assert.deepStrictEqual(steps[6], {
+    kind: 'grant',
+    object: { kind: 'routine', routine: routineRef('keep') },
+    grant: { grantee: 'app', privileges: ['EXECUTE'] },
+  });
+  assert.deepStrictEqual(steps[7], {
+    kind: 'alter-owner',
+    object: { kind: 'routine', routine: routineRef('keep') },
+    owner: 'new',
+  });
+  assert.deepStrictEqual(steps[8], { kind: 'drop-routine', routine: routineRef('gone') });
+  assert.deepStrictEqual(steps[9], {
+    kind: 'comment',
+    target: { kind: 'routine', routine: routineRef('keep') },
+    text: 'after',
+  });
+});
+
+test('a target trigger on an unmodeled table refuses the plan', () => {
+  const target = programmableModel({
+    routines: [routine('f')],
+    triggers: [trigger('missing', 'tg')],
+  });
+  assert.throws(
+    () => plan(model(), target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-table');
+      assert.match(error.message, /trigger public\.missing\.tg targets table public\.missing/);
+      assert.deepStrictEqual(error.identities, ['public.missing', 'trigger public.missing.tg']);
+      return true;
+    },
+  );
+});
+
+test('a target trigger calling an unmodeled routine refuses the plan', () => {
+  const target = programmableModel({ tables: [table('t')], triggers: [trigger('t', 'tg')] });
+  assert.throws(
+    () => plan(model(), target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      assert.match(error.message, /trigger public\.t\.tg calls routine public\.f/);
+      return true;
+    },
+  );
+});
+
+test('an unchanged trigger calling an unmodeled routine is not re-validated', () => {
+  // The routine may be an extension function the model never carries. Only scheduled creates
+  // must resolve, mirroring the view pass's scheduled-only scope.
+  const unchanged = programmableModel({ tables: [table('t')], triggers: [trigger('t', 'tg')] });
+  assert.deepStrictEqual(plan(unchanged, unchanged), { steps: [], groups: [] });
+});
+
+test('a surviving trigger whose routine is dropped refuses the plan', () => {
+  const baseline = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f')],
+    triggers: [trigger('t', 'tg')],
+  });
+  const target = programmableModel({ tables: [table('t')], triggers: [trigger('t', 'tg')] });
+  assert.throws(
+    () => plan(baseline, target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      return true;
+    },
+  );
+});
+
+test('the programmable ordering pass is stable and dependencies-first', () => {
+  const creates = orderProgrammableKeys(
+    ['trigger', 'routine', 'rule'],
+    new Map([['trigger', ['routine']]]),
+  );
+  assert.deepStrictEqual(creates, { ordered: ['routine', 'rule', 'trigger'], cyclic: [] });
+});
+
+test('the programmable ordering pass refuses a dependency cycle', () => {
+  const result = orderProgrammableKeys(
+    ['a', 'b', 'c'],
+    new Map([
+      ['a', ['b']],
+      ['b', ['a']],
+    ]),
+  );
+  assert.deepStrictEqual(result, { ordered: ['c'], cyclic: ['a', 'b'] });
+});
+
+test('a refused form on a routine, trigger, or rule rides the terminal refusal phase', () => {
+  const marker = {
+    form: 'sql-body',
+    detail: 'SQL-standard bodies are not represented yet',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const baseline = programmableModel({ tables: [table('t')], routines: [routine('f')] });
+  const target = programmableModel({
+    tables: [table('t')],
+    // `f` is otherwise unchanged: the marker alone must still refuse the plan.
+    routines: [routine('f', { unsupportedForms: [marker] })],
+    triggers: [trigger('t', 'tg', { unsupportedForms: [marker] })],
+    rules: [rule('t', 'r', { unsupportedForms: [marker] })],
+  });
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), [
+    'create-rule',
+    'create-trigger',
+    'refuse-unsupported-form',
+    'refuse-unsupported-form',
+    'refuse-unsupported-form',
+  ]);
+  const identities = steps
+    .filter((step) => step.kind === 'refuse-unsupported-form')
+    .map((step) => step.identity);
+  assert.deepStrictEqual(identities, [
+    { kind: 'routine', routine: identity('f') },
+    { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+    { kind: 'rule', rule: { table: identity('t'), name: 'r' } },
+  ]);
+});
+
+test('a changed trigger split by a concurrent index refuses the plan', () => {
+  const baseline = programmableModel({
+    tables: [
+      table('t', { columns: [column('a'), column('b')], indexes: [index(['a'], { name: 'i' })] }),
+    ],
+    routines: [routine('f')],
+    triggers: [trigger('t', 'tg', { function: identity('f') })],
+  });
+  const target = (concurrently: boolean): Model =>
+    programmableModel({
+      tables: [
+        table('t', {
+          columns: [column('a'), column('b')],
+          indexes: [
+            index(['a', 'b'], { name: 'i', ...(concurrently ? { concurrently: true } : {}) }),
+          ],
+        }),
+      ],
+      routines: [routine('f')],
+      triggers: [trigger('t', 'tg', { function: identity('f'), when: 'true' })],
+    });
+
+  assert.throws(
+    () => plan(baseline, target(true)),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'split-replacement');
+      assert.match(error.message, /trigger public\.t\.tg is dropped and re-created/);
+      return true;
+    },
+  );
+
+  const transactional = plan(baseline, target(false));
+  assert.deepStrictEqual(kindsOf(transactional.steps), [
+    'drop-index',
+    'drop-trigger',
+    'create-index',
+    'create-trigger',
+  ]);
+  assert.deepStrictEqual(transactional.groups, [{ start: 0, end: 4, transactional: true }]);
+});
+
+test('a routine body change re-creates with CREATE OR REPLACE', () => {
+  const steps = plan(
+    programmableModel({ routines: [routine('f')] }),
+    programmableModel({ routines: [routine('f', { body: '$$ SELECT 2 $$' })] }),
+  ).steps;
+  assert.deepStrictEqual(steps, [
+    { kind: 'create-routine', routine: routine('f', { body: '$$ SELECT 2 $$' }), replace: true },
+  ]);
+});
+
+test('an in-place routine change PostgreSQL cannot replace refuses the plan', () => {
+  const cases: readonly (readonly [
+    Partial<Omit<Routine, 'schema' | 'name'>>,
+    Partial<Omit<Routine, 'schema' | 'name'>>,
+    readonly string[],
+  ])[] = [
+    [{}, { returnType: 'integer' }, ['returnType']],
+    [{}, { parameters: [{ mode: 'out', name: 'x', type: 'integer' }] }, ['parameters']],
+    [
+      { parameters: [{ mode: 'in', name: 'a', type: 'text' }] },
+      { parameters: [{ mode: 'in', name: 'b', type: 'text' }] },
+      ['parameters'],
+    ],
+    [{}, { kind: 'procedure' }, ['kind']],
+  ];
+  for (const [before, after, fields] of cases) {
+    assert.throws(
+      () =>
+        plan(
+          programmableModel({ routines: [routine('f', before)] }),
+          programmableModel({ routines: [routine('f', after)] }),
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof RoutineReplaceError);
+        assert.match(error.message, /^routine public\.f\(\) cannot be replaced in place:/);
+        assert.deepStrictEqual(error.fields, fields);
+        return true;
+      },
+    );
+  }
+});
+
+test('a routine parameter default change still replaces in place', () => {
+  const steps = plan(
+    programmableModel({
+      routines: [routine('f', { parameters: [{ mode: 'in', name: 'a', type: 'text' }] })],
+    }),
+    programmableModel({
+      routines: [
+        routine('f', { parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }] }),
+      ],
+    }),
+  ).steps;
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0]!.kind, 'create-routine');
+});
+
+test('a routine revoke marker is honoured in both directions', () => {
+  // A baseline revoke marker that the target drops is re-granted: it replaced the default ACL.
+  const restored = plan(
+    programmableModel({
+      routines: [routine('f', { privileges: [routinePrivilege('PUBLIC', 'revoke')] })],
+    }),
+    programmableModel({ routines: [routine('f')] }),
+  ).steps;
+  assert.deepStrictEqual(restored, [
+    {
+      kind: 'grant',
+      object: { kind: 'routine', routine: routineRef('f') },
+      grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] },
+    },
+  ]);
+
+  // A target-only revoke marker becomes a REVOKE.
+  const revoked = plan(
+    programmableModel({ routines: [routine('f')] }),
+    programmableModel({
+      routines: [routine('f', { privileges: [routinePrivilege('PUBLIC', 'revoke')] })],
+    }),
+  ).steps;
+  assert.deepStrictEqual(revoked, [
+    {
+      kind: 'revoke',
+      object: { kind: 'routine', routine: routineRef('f') },
+      grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] },
+    },
+  ]);
+});
+
+test('a rule identity change is a drop and create; a same-identity change replaces', () => {
+  const dropped = plan(
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'old')] }),
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'new')] }),
+  ).steps;
+  assert.deepStrictEqual(kindsOf(dropped), ['drop-rule', 'create-rule']);
+  assert.equal((dropped[1] as Extract<Step, { kind: 'create-rule' }>).replace, undefined);
+
+  const replaced = plan(
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'r')] }),
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'r', { where: 'true' })] }),
+  ).steps;
+  assert.deepStrictEqual(replaced, [
+    { kind: 'create-rule', rule: rule('t', 'r', { where: 'true' }), replace: true },
+  ]);
+});
+
+test('a re-created trigger re-asserts its comment', () => {
+  const steps = plan(
+    programmableModel({
+      tables: [table('t')],
+      routines: [routine('f')],
+      triggers: [trigger('t', 'tg', { function: identity('f') })],
+    }),
+    programmableModel({
+      tables: [table('t')],
+      routines: [routine('f')],
+      triggers: [trigger('t', 'tg', { function: identity('f'), when: 'true', comment: 'note' })],
+    }),
+  ).steps;
+  assert.deepStrictEqual(kindsOf(steps), ['drop-trigger', 'create-trigger', 'comment']);
+  assert.deepStrictEqual(steps[2], {
+    kind: 'comment',
+    target: { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+    text: 'note',
+  });
 });
 
 test('default privileges land in phase 8a, after ownership attaches and before option alters', () => {

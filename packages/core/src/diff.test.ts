@@ -16,12 +16,15 @@ import type {
   Policy,
   PrimaryKey,
   RowLevelSecurity,
+  Routine,
+  Rule,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   View,
   ViewOutputColumn,
@@ -5958,4 +5961,247 @@ test('a refused form on an otherwise unchanged table still produces its finding'
   const added = diff(model(), model(after));
   assert.deepStrictEqual(added, [{ kind: 'table-added', table: after }]);
   assert.deepStrictEqual((added[0] as { table: Table }).table.unsupportedForms, [marker]);
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+  schema = 'public',
+): Routine => ({
+  schema,
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A table-targeted `AFTER INSERT` trigger on `tableName`, calling routine `f` by default. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Trigger, 'table' | 'name'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: identity('f'),
+  ...fields,
+});
+
+/** A `DO NOTHING` rule on `tableName`, `ON SELECT` unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'select',
+  ...fields,
+});
+
+/** A model of the given programmable families, empty unless supplied. */
+const programmableModel = (parts: {
+  readonly tables?: readonly Table[];
+  readonly routines?: readonly Routine[];
+  readonly triggers?: readonly Trigger[];
+  readonly rules?: readonly Rule[];
+}): Model => ({
+  tables: parts.tables ?? [],
+  sequences: [],
+  views: [],
+  extensions: [],
+  ...(parts.routines === undefined ? {} : { routines: parts.routines }),
+  ...(parts.triggers === undefined ? {} : { triggers: parts.triggers }),
+  ...(parts.rules === undefined ? {} : { rules: parts.rules }),
+});
+
+test('routines merge-walk by identity and report every structural field in order', () => {
+  const baseline = programmableModel({
+    routines: [routine('f', { body: '$$ SELECT 1 $$', owner: 'old' })],
+  });
+  const target = programmableModel({
+    routines: [
+      routine('f', {
+        parameters: [{ mode: 'in', name: 'a', type: 'text' }],
+        body: '$$ SELECT 2 $$',
+        language: 'sql',
+        volatility: 'stable',
+        strict: true,
+        security: 'definer',
+        parallel: 'safe',
+        cost: 10,
+        rows: 5,
+        support: 'public.support',
+        set: { search_path: 'public' },
+        window: true,
+        leakproof: true,
+        returnType: 'integer',
+        owner: 'new',
+        privileges: [{ grantee: 'reader', privileges: ['EXECUTE'], action: 'grant' }],
+      }),
+    ],
+  });
+  const changes = diff(baseline, target);
+  assert.equal(changes.length, 1);
+  const change = changes[0] as Extract<Change, { kind: 'routine-changed' }>;
+  assert.deepStrictEqual(
+    change.changes.map((field) => field.field),
+    [
+      'parameters',
+      'body',
+      'language',
+      'volatility',
+      'strict',
+      'security',
+      'parallel',
+      'cost',
+      'rows',
+      'support',
+      'set',
+      'window',
+      'leakproof',
+      'returnType',
+      'owner',
+      'privileges',
+    ],
+  );
+  assert.deepStrictEqual(change.routine, {
+    schema: 'public',
+    name: 'f',
+    args: [],
+    kind: 'function',
+  });
+});
+
+test('a routine replace declaration is not structure', () => {
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ routines: [routine('f')] }),
+      programmableModel({ routines: [routine('f', { replace: true })] }),
+    ),
+    [],
+  );
+});
+
+test('routine privileges compare the explicit action', () => {
+  const grantMarker = routine('f', {
+    privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+  });
+  const revokeMarker = routine('f', {
+    privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+  });
+  const changes = diff(
+    programmableModel({ routines: [grantMarker] }),
+    programmableModel({ routines: [revokeMarker] }),
+  );
+  assert.equal(changes.length, 1);
+  const change = changes[0] as Extract<Change, { kind: 'routine-changed' }>;
+  assert.deepStrictEqual(change.changes, [
+    {
+      field: 'privileges',
+      before: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+      after: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+    },
+  ]);
+});
+
+test('triggers and rules merge-walk by table identity and report their fields', () => {
+  const baseline = programmableModel({
+    tables: [table('t')],
+    triggers: [trigger('t', 'tg')],
+    rules: [rule('t', 'r')],
+  });
+  const target = programmableModel({
+    tables: [table('t')],
+    triggers: [
+      trigger('t', 'tg', {
+        timing: 'before',
+        events: ['update', 'delete'],
+        level: 'row',
+        function: identity('g'),
+        columns: ['a'],
+        when: 'true',
+        constraint: true,
+      }),
+    ],
+    rules: [rule('t', 'r', { event: 'insert', also: true, where: 'true' })],
+  });
+  const changes = diff(baseline, target);
+  assert.deepStrictEqual(
+    changes.map((change) => change.kind),
+    ['trigger-changed', 'rule-changed'],
+  );
+  const triggerChange = changes[0] as Extract<Change, { kind: 'trigger-changed' }>;
+  assert.deepStrictEqual(
+    triggerChange.changes.map((field) => field.field),
+    ['timing', 'events', 'level', 'function', 'columns', 'when', 'constraint'],
+  );
+  const ruleChange = changes[1] as Extract<Change, { kind: 'rule-changed' }>;
+  assert.deepStrictEqual(
+    ruleChange.changes.map((field) => field.field),
+    ['event', 'also', 'where'],
+  );
+});
+
+test('a routine argument-type or trigger identity change removes then adds', () => {
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ routines: [routine('f', { args: ['pg_catalog.int4'] })] }),
+      programmableModel({ routines: [routine('f', { args: ['pg_catalog.text'] })] }),
+    ).map((change) => change.kind),
+    ['routine-removed', 'routine-added'],
+  );
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ triggers: [trigger('t', 'old')] }),
+      programmableModel({ triggers: [trigger('t', 'new')] }),
+    ).map((change) => change.kind),
+    // The merge walk reports the target-only identity where it sorts, before the baseline-only one.
+    ['trigger-added', 'trigger-removed'],
+  );
+});
+
+test('programmable arrays compare independent of source order', () => {
+  const one = programmableModel({
+    routines: [routine('b'), routine('a')],
+    triggers: [trigger('t', 'z'), trigger('t', 'a')],
+    rules: [rule('t', 'z'), rule('t', 'a')],
+  });
+  const two = programmableModel({
+    routines: [routine('a'), routine('b')],
+    triggers: [trigger('t', 'a'), trigger('t', 'z')],
+    rules: [rule('t', 'a'), rule('t', 'z')],
+  });
+  assert.deepStrictEqual(diff(one, two), []);
+});
+
+test('routine, trigger, and rule comments travel through the comment pass', () => {
+  const baseline = programmableModel({
+    routines: [routine('f', { comment: 'old' })],
+    triggers: [trigger('t', 'tg', { comment: 'old' })],
+    rules: [rule('t', 'r')],
+  });
+  const target = programmableModel({
+    routines: [routine('f', { comment: 'new' })],
+    triggers: [trigger('t', 'tg')],
+    rules: [rule('t', 'r', { comment: 'added' })],
+  });
+  const changes = diff(baseline, target);
+  assert.deepStrictEqual(
+    changes.map((change) => change.kind),
+    ['comment-changed', 'comment-changed', 'comment-changed'],
+  );
+  const targets = changes.map(
+    (change) => (change as Extract<Change, { kind: 'comment-changed' }>).target.kind,
+  );
+  assert.deepStrictEqual(targets, ['routine', 'rule', 'trigger']);
 });

@@ -4,12 +4,23 @@ import type {
   ColumnFieldChange,
   ExtensionFieldChange,
   IdentityFieldChange,
+  RoutineFieldChange,
   SequenceFieldChange,
 } from './diff.ts';
 import type { SourcePosition } from './diagnostic.ts';
 import type { Identity } from './identity.ts';
-import { canonicalGrants, compareDefaultPrivileges, compareGrants } from './privileges.ts';
-import { canonicalPolicies, canonicalRowLevelSecurity } from './workspace.ts';
+import {
+  canonicalGrants,
+  canonicalRoutinePrivileges,
+  compareDefaultPrivileges,
+  compareGrants,
+  compareRoutinePrivileges,
+} from './privileges.ts';
+import {
+  canonicalPolicies,
+  canonicalRowLevelSecurity,
+  compareProgrammableObjects,
+} from './workspace.ts';
 import type {
   CheckConstraint,
   Column,
@@ -25,12 +36,19 @@ import type {
   Model,
   Policy,
   PrimaryKey,
+  ProgrammableObjectIdentity,
+  Routine,
+  RoutineArgument,
+  RoutinePrivilege,
+  RoutineReference,
+  Rule,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   UnsupportedFormTarget,
   View,
@@ -52,7 +70,7 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * partitions its steps into transaction groups, telling a renderer what applies as one unit;
  * hazards are a separate analysis.
  *
- * A step is one of forty-nine kinds. A schema the target's objects use but the baseline's do
+ * A step is one of fifty-five kinds. A schema the target's objects use but the baseline's do
  * not becomes a create-schema step. A table addition becomes a create-table step carrying
  * the table's columns and primary key as they are, plus one add-foreign-key step per foreign
  * key, one add-unique-constraint step per unique constraint, one add-check-constraint step per
@@ -129,6 +147,19 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * changed extension maps field by field — today its install schema alone — into an
  * alter-extension step carrying the identity and only the differing value-carrying fields, so
  * the destination is `field.after` and the plan needs no baseline lookup.
+ *
+ * A routine addition becomes a create-routine step in global phase 1c, before every table phase
+ * (a routine may be a column default or a trigger body); a removal becomes a drop-routine step in
+ * phase 12a, after every table and view step, immediately before the comments. A changed routine
+ * becomes one create-routine step with `replace: true` when PostgreSQL's `CREATE OR REPLACE` can
+ * carry the change; a changed routine kind, return type, or parameter shape throws
+ * `RoutineReplaceError` instead, because the server requires an explicit drop and create.
+ * Triggers never replace in place: a changed trigger is a drop-trigger in phase 4a and a
+ * create-trigger in phase 8b, and the plan refuses when a non-transactional step would separate
+ * the pair. A changed rule is a create-rule with `replace: true`. Both families are ordered by a
+ * stable topological pass: a trigger create follows the routine creates it calls, and a trigger
+ * drop precedes the routine drops it called. Routine revokes join table phase 3b, grants and
+ * role-owner alters phase 18b, and comments stay in phase 12.
  *
  * A comment addition, change, or removal becomes a comment step carrying a `CommentTarget` and
  * the target's text, absent text meaning `COMMENT … IS NULL`. The target's copied nodes never
@@ -423,15 +454,19 @@ export type CommentTarget =
       readonly kind: 'foreign-key';
       readonly table: TableIdentity;
       readonly foreignKey: ForeignKey;
-    };
+    }
+  | { readonly kind: 'routine'; readonly routine: RoutineReference }
+  | { readonly kind: 'trigger'; readonly trigger: ProgrammableObjectIdentity }
+  | { readonly kind: 'rule'; readonly rule: ProgrammableObjectIdentity };
 
 /**
- * The object a privilege step addresses: a table or a sequence. Both carry opaque role names
- * and neither is a grantor — non-owner grantors stay named import skips.
+ * The object a privilege step addresses: a table, a sequence, or a routine. All three carry
+ * opaque role names and none is a grantor — non-owner grantors stay named import skips.
  */
 export type ObjectPrivilegeTarget =
   | { readonly kind: 'table'; readonly table: TableIdentity }
-  | { readonly kind: 'sequence'; readonly sequence: SequenceIdentity };
+  | { readonly kind: 'sequence'; readonly sequence: SequenceIdentity }
+  | { readonly kind: 'routine'; readonly routine: RoutineReference };
 
 /** One planned action. */
 export type Step =
@@ -627,6 +662,21 @@ export type Step =
     }
   /** The baseline has an extension the target does not. */
   | { kind: 'drop-extension'; extension: ExtensionIdentity }
+  /**
+   * The target has a routine the baseline does not, or a changed routine the plan re-creates:
+   * `replace` marks `CREATE OR REPLACE` (only for a same-identity change PostgreSQL accepts).
+   */
+  | { kind: 'create-routine'; routine: Routine; replace?: true }
+  /** The baseline has a routine the target does not. */
+  | { kind: 'drop-routine'; routine: RoutineReference }
+  /** The target has a trigger the baseline does not. */
+  | { kind: 'create-trigger'; trigger: Trigger }
+  /** The baseline has a trigger the target does not, or the drop half of a changed one. */
+  | { kind: 'drop-trigger'; trigger: ProgrammableObjectIdentity }
+  /** The target has a rule the baseline does not, or a changed one re-created with `replace`. */
+  | { kind: 'create-rule'; rule: Rule; replace?: true }
+  /** The baseline has a rule the target does not. */
+  | { kind: 'drop-rule'; rule: ProgrammableObjectIdentity }
   /** The target has a view the baseline does not; `materialized` decides the rendered keyword. */
   | { kind: 'create-view'; view: View }
   /**
@@ -719,6 +769,12 @@ export const TRANSACTIONAL: Record<Step['kind'], boolean> = {
   'create-extension': true,
   'alter-extension': true,
   'drop-extension': true,
+  'create-routine': true,
+  'drop-routine': true,
+  'create-trigger': true,
+  'drop-trigger': true,
+  'create-rule': true,
+  'drop-rule': true,
   'alter-owner': true,
   grant: true,
   revoke: true,
@@ -782,6 +838,7 @@ function schemaInventory(model: Model): readonly string[] {
   for (const sequence of model.sequences) schemas.add(sequence.schema);
   for (const view of model.views) schemas.add(view.schema);
   for (const extension of model.extensions) schemas.add(extension.schema);
+  for (const routine of model.routines ?? []) schemas.add(routine.schema);
   schemas.delete('public');
   return [...schemas].sort(compareStrings);
 }
@@ -827,6 +884,97 @@ export class SequenceOwnershipError extends Error {
     this.sequence = copySequenceIdentity(sequence);
     this.owner = copyOwner(owner);
     this.missing = missing;
+  }
+}
+
+/**
+ * Thrown by `plan` when a routine cannot be re-created with `CREATE OR REPLACE`: PostgreSQL
+ * refuses a changed routine kind, return type, or parameter shape (an `OUT`/`TABLE` change, a
+ * renamed input argument, or a changed input mode), so the author must drop and create it
+ * explicitly. `fields` names the offending diff fields; no step is returned.
+ */
+export class RoutineReplaceError extends Error {
+  /** The routine, copied from the target model. */
+  readonly routine: RoutineReference;
+  /** The offending field names, in the diff's fixed order. */
+  readonly fields: readonly RoutineFieldChange['field'][];
+
+  constructor(routine: RoutineReference, fields: readonly RoutineFieldChange['field'][]) {
+    super(
+      `routine ${routine.schema}.${routine.name}(${routine.args.join(', ')}) cannot be replaced in place: ` +
+        `${fields.join(', ')} changed; drop and recreate it explicitly`,
+    );
+    this.name = 'RoutineReplaceError';
+    this.routine = copyRoutineReference(routine);
+    this.fields = [...fields];
+  }
+}
+
+/** The reason a programmable dependency graph cannot be executed safely. */
+export type ProgrammableDependencyErrorReason =
+  'cycle' | 'dangling-table' | 'dangling-routine' | 'split-replacement';
+
+/**
+ * Thrown by `plan` when the programmable objects' dependency graph is unsafe: a target trigger
+ * or rule names a table the target model does not carry, a target trigger calls a routine the
+ * target model does not carry, the scheduled nodes form a cycle, or a changed trigger's drop
+ * and create land in different transaction groups (a non-transactional step between the 4a and
+ * 8b slots). `identities` names the offenders in canonical order; no step is returned.
+ */
+export class ProgrammableDependencyError extends Error {
+  readonly reason: ProgrammableDependencyErrorReason;
+  /** The offending identities as unquoted text, in canonical order. */
+  readonly identities: readonly string[];
+
+  private constructor(
+    reason: ProgrammableDependencyErrorReason,
+    message: string,
+    identities: readonly string[],
+  ) {
+    super(message);
+    this.name = 'ProgrammableDependencyError';
+    this.reason = reason;
+    this.identities = [...identities].sort(compareStrings);
+  }
+
+  /** A target trigger or rule targets a table its model does not carry. */
+  static danglingTable(owner: string, table: TableIdentity): ProgrammableDependencyError {
+    const name = `${table.schema}.${table.name}`;
+    return new ProgrammableDependencyError(
+      'dangling-table',
+      `programmable dependency: ${owner} targets table ${name}, which the target model does not carry`,
+      [owner, name],
+    );
+  }
+
+  /** A target trigger calls a routine its model does not carry. */
+  static danglingRoutine(owner: string, routine: TableIdentity): ProgrammableDependencyError {
+    const name = `${routine.schema}.${routine.name}`;
+    return new ProgrammableDependencyError(
+      'dangling-routine',
+      `programmable dependency: ${owner} calls routine ${name}, which the target model does not carry`,
+      [owner, name],
+    );
+  }
+
+  /** The dependency graph's remaining nodes form a cycle. */
+  static cycle(nodes: readonly string[]): ProgrammableDependencyError {
+    const sorted = [...nodes].sort(compareStrings);
+    return new ProgrammableDependencyError(
+      'cycle',
+      `programmable dependency cycle: ${sorted.join(', ')}`,
+      sorted,
+    );
+  }
+
+  /** A changed trigger's drop and create would run in different transaction groups. */
+  static splitReplacement(trigger: ProgrammableObjectIdentity): ProgrammableDependencyError {
+    const name = `${trigger.table.schema}.${trigger.table.name}.${trigger.name}`;
+    return new ProgrammableDependencyError(
+      'split-replacement',
+      `trigger ${name} is dropped and re-created across transaction groups; a non-transactional step between the drop and create slots would split the replacement`,
+      [name],
+    );
   }
 }
 
@@ -1140,6 +1288,268 @@ function orderViewPhases(
   };
 }
 
+/**
+ * The plan-time programmable dependency pass. Creates are ordered dependencies-first and drops
+ * dependents-first over one graph per direction, stable-tie-broken by the node's JavaScript
+ * string key: a trigger depends on its table and its declared routine, a `DO NOTHING` rule on its
+ * table. Edges only join programmable nodes; table ordering is already guaranteed by the phase
+ * slots. The ordered nodes are split back into their phase buckets, so a routine create always
+ * precedes a trigger create that calls it even when both land in the same phase.
+ */
+function orderProgrammablePhases(
+  baseline: Model,
+  application: ChangeApplication,
+): ProgrammablePhases {
+  const createNodes = programmableNodes(
+    [...application.routineCreates, ...application.triggerRuleCreates],
+    'create',
+    baseline,
+  );
+  const dropNodes = programmableNodes(
+    [...application.triggerRuleDrops, ...application.routineDrops],
+    'drop',
+    baseline,
+  );
+  const orderedCreates = orderProgrammableNodes(createNodes);
+  const orderedDrops = orderProgrammableNodes(dropNodes);
+  return {
+    routineCreates: orderedCreates.filter((step) => step.kind === 'create-routine'),
+    triggerRuleCreates: orderedCreates.filter(
+      (step) => step.kind === 'create-trigger' || step.kind === 'create-rule',
+    ),
+    triggerRuleDrops: orderedDrops.filter(
+      (step) => step.kind === 'drop-trigger' || step.kind === 'drop-rule',
+    ),
+    routineDrops: orderedDrops.filter((step) => step.kind === 'drop-routine'),
+  };
+}
+
+/** The four phase buckets the programmable pass orders. */
+interface ProgrammablePhases {
+  readonly routineCreates: Step[];
+  readonly triggerRuleCreates: Step[];
+  readonly triggerRuleDrops: Step[];
+  readonly routineDrops: Step[];
+}
+
+/** One node of the programmable dependency graph: its step and the keys that must precede it. */
+interface ProgrammableNode {
+  readonly key: string;
+  readonly step: Step;
+  readonly dependencies: readonly string[];
+}
+
+/** The graph key of a programmable step; `undefined` for every other kind. */
+function programmableNodeKey(step: Step): string | undefined {
+  if (step.kind === 'create-routine' || step.kind === 'drop-routine') {
+    return `${step.kind}:${routineIdentityKey(step.routine)}`;
+  }
+  if (step.kind === 'create-trigger' || step.kind === 'drop-trigger') {
+    return `${step.kind}:${programmableIdentityKey(step.trigger)}`;
+  }
+  if (step.kind === 'create-rule' || step.kind === 'drop-rule') {
+    return `${step.kind}:${programmableIdentityKey(step.rule)}`;
+  }
+  return undefined;
+}
+
+/** The unquoted identity a cycle diagnostic prints for one node. */
+function programmableNodeLabel(node: ProgrammableNode): string {
+  const step = node.step;
+  if (step.kind === 'create-routine' || step.kind === 'drop-routine') {
+    return `routine ${step.routine.schema}.${step.routine.name}(${step.routine.args.join(', ')})`;
+  }
+  if (step.kind === 'create-trigger' || step.kind === 'drop-trigger') {
+    return `trigger ${step.trigger.table.schema}.${step.trigger.table.name}.${step.trigger.name}`;
+  }
+  if (step.kind === 'create-rule' || step.kind === 'drop-rule') {
+    return `rule ${step.rule.table.schema}.${step.rule.table.name}.${step.rule.name}`;
+  }
+  throw new Error(`step kind ${step.kind} is not a programmable step`);
+}
+
+/**
+ * The dependency nodes for one direction. In the create graph a trigger depends on the routine
+ * creates that match its `function` name (every overload: the model resolves by name, and
+ * depending on all is the safe direction); in the drop graph a routine drop depends on the
+ * trigger drops that call it, so the trigger goes first. The baseline supplies the trigger's
+ * declared function for a drop, because the drop step carries only the trigger identity.
+ */
+function programmableNodes(
+  steps: readonly Step[],
+  mode: 'create' | 'drop',
+  baseline: Model,
+): ProgrammableNode[] {
+  const nodes = new Map<string, { step: Step; dependencies: Set<string> }>();
+  for (const step of steps) {
+    const key = programmableNodeKey(step);
+    if (key === undefined) continue;
+    nodes.set(key, { step, dependencies: new Set() });
+  }
+
+  /** Routine node keys by unqualified `schema.name`, across every overload. */
+  const routineKeys = new Map<string, string[]>();
+  for (const [key, node] of nodes) {
+    if (node.step.kind !== 'create-routine' && node.step.kind !== 'drop-routine') continue;
+    const name = `${node.step.routine.schema}.${node.step.routine.name}`;
+    const keys = routineKeys.get(name) ?? [];
+    keys.push(key);
+    routineKeys.set(name, keys);
+  }
+
+  if (mode === 'create') {
+    for (const node of nodes.values()) {
+      if (node.step.kind !== 'create-trigger') continue;
+      const name = `${node.step.trigger.function.schema}.${node.step.trigger.function.name}`;
+      for (const routineKey of routineKeys.get(name) ?? []) node.dependencies.add(routineKey);
+    }
+  } else {
+    const baselineTriggers = new Map(
+      (baseline.triggers ?? []).map((trigger) => [programmableIdentityKey(trigger), trigger]),
+    );
+    for (const node of nodes.values()) {
+      if (node.step.kind !== 'drop-routine') continue;
+      const routineName = `${node.step.routine.schema}.${node.step.routine.name}`;
+      for (const [triggerKey, triggerNode] of nodes) {
+        if (triggerNode.step.kind !== 'drop-trigger') continue;
+        const trigger = baselineTriggers.get(programmableIdentityKey(triggerNode.step.trigger));
+        if (trigger === undefined) continue;
+        if (`${trigger.function.schema}.${trigger.function.name}` !== routineName) continue;
+        node.dependencies.add(triggerKey);
+      }
+    }
+  }
+
+  return [...nodes.entries()].map(([key, node]) => ({
+    key,
+    step: node.step,
+    dependencies: [...node.dependencies],
+  }));
+}
+
+/**
+ * A stable topological order of `keys`: dependencies first, smallest JavaScript string key among
+ * the ready nodes. Keys left over when nothing is ready form a cycle and come back sorted for the
+ * caller to refuse. Pure, so the cycle branch is testable without a model that can produce one.
+ */
+export function orderProgrammableKeys(
+  keys: readonly string[],
+  dependencies: ReadonlyMap<string, readonly string[]>,
+): { readonly ordered: string[]; readonly cyclic: string[] } {
+  const remaining = new Set(keys);
+  const ordered: string[] = [];
+  while (remaining.size > 0) {
+    const ready = [...remaining].filter((key) =>
+      (dependencies.get(key) ?? []).every((dependency) => !remaining.has(dependency)),
+    );
+    if (ready.length === 0) break;
+    ready.sort(compareStrings);
+    const next = ready[0]!;
+    remaining.delete(next);
+    ordered.push(next);
+  }
+  return { ordered, cyclic: [...remaining].sort(compareStrings) };
+}
+
+/**
+ * The ordered programmable steps: `orderProgrammableKeys` over the node graph, refusing a cycle.
+ */
+function orderProgrammableNodes(nodes: readonly ProgrammableNode[]): Step[] {
+  const byKey = new Map(nodes.map((node) => [node.key, node]));
+  const { ordered, cyclic } = orderProgrammableKeys(
+    [...byKey.keys()],
+    new Map(nodes.map((node) => [node.key, node.dependencies])),
+  );
+  if (cyclic.length > 0) {
+    throw ProgrammableDependencyError.cycle(
+      cyclic.map((key) => programmableNodeLabel(byKey.get(key)!)),
+    );
+  }
+  return ordered.map((key) => byKey.get(key)!.step);
+}
+
+/**
+ * Throws `ProgrammableDependencyError` when a trigger or rule cannot survive the plan: every
+ * target trigger and rule must name a target table, every scheduled trigger create must resolve
+ * its `function` to a target routine, and a surviving trigger must not call a routine the plan
+ * drops (present in the baseline, absent from the target). A routine missing from both models is
+ * an external function the model never carries, so an unchanged trigger calling one stays
+ * untouched; a drop needs no resolution. Walked in identity order, so the offender is
+ * deterministic.
+ */
+function assertProgrammableDependencies(
+  baseline: Model,
+  target: Model,
+  application: ChangeApplication,
+): void {
+  const tables = new Set(target.tables.map(keyOf));
+  const routines = new Set(
+    (target.routines ?? []).map((routine) => `${routine.schema}.${routine.name}`),
+  );
+  const baselineRoutines = new Set(
+    (baseline.routines ?? []).map((routine) => `${routine.schema}.${routine.name}`),
+  );
+  const scheduledTriggers = new Set(
+    application.triggerRuleCreates
+      .filter(
+        (step): step is Extract<Step, { kind: 'create-trigger' }> => step.kind === 'create-trigger',
+      )
+      .map((step) => programmableIdentityKey(step.trigger)),
+  );
+  for (const trigger of [...(target.triggers ?? [])].sort(compareProgrammableObjects)) {
+    const owner = `trigger ${trigger.table.schema}.${trigger.table.name}.${trigger.name}`;
+    if (!tables.has(keyOf(trigger.table))) {
+      throw ProgrammableDependencyError.danglingTable(owner, trigger.table);
+    }
+    const routineName = `${trigger.function.schema}.${trigger.function.name}`;
+    if (routines.has(routineName)) continue;
+    if (
+      scheduledTriggers.has(programmableIdentityKey(trigger)) ||
+      baselineRoutines.has(routineName)
+    ) {
+      throw ProgrammableDependencyError.danglingRoutine(owner, trigger.function);
+    }
+  }
+  for (const rule of [...(target.rules ?? [])].sort(compareProgrammableObjects)) {
+    if (tables.has(keyOf(rule.table))) continue;
+    throw ProgrammableDependencyError.danglingTable(
+      `rule ${rule.table.schema}.${rule.table.name}.${rule.name}`,
+      rule.table,
+    );
+  }
+}
+
+/**
+ * Refuses a changed trigger whose drop and create land in different transaction groups: a
+ * non-transactional step (a concurrent index) between the 4a and 8b slots would commit the drop
+ * before the create runs, leaving the trigger absent in between.
+ */
+function assertTriggerReplacementsTogether(
+  steps: readonly Step[],
+  groups: readonly TransactionGroup[],
+): void {
+  const groupOf: number[] = [];
+  for (const [groupIndex, group] of groups.entries()) {
+    for (let index = group.start; index < group.end; index += 1) groupOf[index] = groupIndex;
+  }
+  const drops = new Map<string, { index: number; trigger: ProgrammableObjectIdentity }>();
+  const creates = new Map<string, number>();
+  for (const [index, step] of steps.entries()) {
+    if (step.kind === 'drop-trigger') {
+      drops.set(programmableIdentityKey(step.trigger), { index, trigger: step.trigger });
+    } else if (step.kind === 'create-trigger') {
+      creates.set(programmableIdentityKey(step.trigger), index);
+    }
+  }
+  for (const [key, drop] of drops) {
+    const create = creates.get(key);
+    if (create === undefined) continue;
+    if (groupOf[drop.index] !== groupOf[create]) {
+      throw ProgrammableDependencyError.splitReplacement(drop.trigger);
+    }
+  }
+}
+
 /** The four ordered parts of one table's policy phase, in D6 order. */
 interface PolicyPhaseParts {
   readonly negative: Step[];
@@ -1405,6 +1815,11 @@ export function plan(baseline: Model, target: Model): Plan {
 
   const application = emptyChangeApplication();
   for (const change of changesToApply) applyChange(application, change, resolveTargetColumn);
+  // Refused source forms on routines, triggers, and rules ride the same terminal refusal
+  // phase as a table's markers. Scanning the target (not the diff) covers an otherwise
+  // unchanged object whose marker the structural diff never reports.
+  application.refusals.push(...programmableRefusalSteps(target));
+  assertProgrammableDependencies(baseline, target, application);
   const policyPhases = orderPolicyPhases(changesToApply, application);
 
   const { drops: tableDrops, breaks } = orderTableDrops(application.removedTables);
@@ -1507,10 +1922,12 @@ export function plan(baseline: Model, target: Model): Plan {
 
   const schemaCreates = schemaSteps(baseline, target);
   const viewPhases = orderViewPhases(baseline, target, application);
+  const programmable = orderProgrammablePhases(baseline, application);
 
   const steps: Step[] = [
     ...schemaCreates,
     ...application.extensionCreates,
+    ...programmable.routineCreates,
     ...application.identityDrops,
     ...application.sequenceCreates,
     ...ownershipDetaches,
@@ -1526,6 +1943,7 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.revokeSteps,
     ...application.partitionDetaches,
     ...application.uniqueConstraintDrops,
+    ...programmable.triggerRuleDrops,
     ...tableDrops,
     ...application.primaryKeyDrops,
     ...application.columnDrops,
@@ -1545,6 +1963,7 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.indexCreates,
     ...application.foreignKeyAdds,
     ...dependentKeyAdds,
+    ...programmable.triggerRuleCreates,
     ...application.grantSteps,
     ...application.ownerAlters,
     ...viewPhases.creates,
@@ -1557,15 +1976,18 @@ export function plan(baseline: Model, target: Model): Plan {
     ...application.identityAdds,
     ...application.identityAlters,
     ...policyPhases.late,
+    ...programmable.routineDrops,
     ...commentPhase(application.comments),
     ...application.refusals,
     ...application.extensionAlters,
     ...application.extensionDrops,
   ];
 
+  const groups = groupSteps(steps);
+  assertTriggerReplacementsTogether(steps, groups);
   return {
     steps,
-    groups: groupSteps(steps),
+    groups,
     ...(policyPhases.refusal === undefined ? {} : { policyRefusal: policyPhases.refusal }),
   };
 }
@@ -1660,6 +2082,14 @@ export interface ChangeApplication {
   readonly viewIndexCreates: Step[];
   /** Changed plain views, applied with `CREATE OR REPLACE VIEW` after the table phases. */
   readonly viewReplaces: Step[];
+  /** Added and changed routines, first in global phase 1c. */
+  readonly routineCreates: Step[];
+  /** Removed routines, in global phase 12a immediately before the comments. */
+  readonly routineDrops: Step[];
+  /** Trigger and rule drops, dependents-first, in global phase 4a. */
+  readonly triggerRuleDrops: Step[];
+  /** Trigger and rule creates, dependencies-first, in global phase 8b. */
+  readonly triggerRuleCreates: Step[];
   /** Baseline-only grants on kept tables and sequences, in table phase 3b. */
   readonly revokeSteps: Step[];
   /** Target-only grants on tables and sequences, in table phase 18b. */
@@ -1730,6 +2160,10 @@ export function emptyChangeApplication(): ChangeApplication {
     viewCreates: [],
     viewIndexCreates: [],
     viewReplaces: [],
+    routineCreates: [],
+    routineDrops: [],
+    triggerRuleDrops: [],
+    triggerRuleCreates: [],
     revokeSteps: [],
     grantSteps: [],
     ownerAlters: [],
@@ -1749,9 +2183,14 @@ export function emptyChangeApplication(): ChangeApplication {
  */
 /** An independent copy of a privilege step's object identity. */
 function copyPrivilegeTarget(object: ObjectPrivilegeTarget): ObjectPrivilegeTarget {
-  return object.kind === 'table'
-    ? { kind: 'table', table: copyIdentity(object.table) }
-    : { kind: 'sequence', sequence: copySequenceIdentity(object.sequence) };
+  switch (object.kind) {
+    case 'table':
+      return { kind: 'table', table: copyIdentity(object.table) };
+    case 'sequence':
+      return { kind: 'sequence', sequence: copySequenceIdentity(object.sequence) };
+    case 'routine':
+      return { kind: 'routine', routine: copyRoutineReference(object.routine) };
+  }
 }
 
 /**
@@ -1799,6 +2238,48 @@ function addOwnerStep(
     object: copyPrivilegeTarget(object),
     owner,
   });
+}
+
+/**
+ * Emits one step per routine privilege that differs, honouring the explicit `action`: a
+ * baseline-only `grant` is revoked and a baseline-only `revoke` marker is re-granted (it
+ * materialized a NULL ACL's missing default), while a target-only entry applies its own action.
+ * Revokes land in table phase 3b, grants in 18b, like table and sequence privileges.
+ */
+function addRoutinePrivilegeSteps(
+  application: ChangeApplication,
+  routine: RoutineReference,
+  before: readonly RoutinePrivilege[] | undefined,
+  after: readonly RoutinePrivilege[] | undefined,
+): void {
+  const baseline = canonicalRoutinePrivileges(before ?? []);
+  const target = canonicalRoutinePrivileges(after ?? []);
+  const emit = (privilege: RoutinePrivilege, action: 'grant' | 'revoke'): void => {
+    const object: ObjectPrivilegeTarget = {
+      kind: 'routine',
+      routine: copyRoutineReference(routine),
+    };
+    const grant: Grant = {
+      grantee: privilege.grantee,
+      privileges: privilege.privileges === 'ALL' ? 'ALL' : [...privilege.privileges],
+      ...(privilege.columns === undefined ? {} : { columns: [...privilege.columns] }),
+      ...(privilege.grantOption === undefined ? {} : { grantOption: privilege.grantOption }),
+    };
+    if (action === 'revoke') {
+      application.revokeSteps.push({ kind: 'revoke', object, grant });
+    } else {
+      application.grantSteps.push({ kind: 'grant', object, grant });
+    }
+  };
+  for (const privilege of baseline) {
+    if (target.some((candidate) => compareRoutinePrivileges(candidate, privilege) === 0)) continue;
+    emit(privilege, privilege.action === 'grant' ? 'revoke' : 'grant');
+  }
+  for (const privilege of target) {
+    if (baseline.some((candidate) => compareRoutinePrivileges(candidate, privilege) === 0))
+      continue;
+    emit(privilege, privilege.action);
+  }
 }
 
 /** The scope identity of a default privilege: roles, schemas, object type, and action. */
@@ -2657,6 +3138,100 @@ export function applyChange(
       }
       break;
     }
+    case 'routine-added': {
+      const reference = routineReference(change.routine);
+      application.routineCreates.push({
+        kind: 'create-routine',
+        routine: copyRoutine(change.routine),
+      });
+      addOwnerStep(application, { kind: 'routine', routine: reference }, change.routine.owner);
+      addRoutinePrivilegeSteps(application, reference, undefined, change.routine.privileges);
+      break;
+    }
+    case 'routine-removed': {
+      application.routineDrops.push({
+        kind: 'drop-routine',
+        routine: routineReference(change.routine),
+      });
+      break;
+    }
+    case 'routine-changed': {
+      const reference = routineReference(change.after);
+      const structural = change.changes.filter(
+        (field) => field.field !== 'owner' && field.field !== 'privileges',
+      );
+      if (structural.length > 0) {
+        // CREATE OR REPLACE cannot change a routine's kind, return type, or parameter shape.
+        // Refuse before any step exists rather than render SQL PostgreSQL rejects.
+        const refused = routineReplaceRefusal(change.before, change.after);
+        if (refused.length > 0) throw new RoutineReplaceError(reference, refused);
+        application.routineCreates.push({
+          kind: 'create-routine',
+          routine: copyRoutine(change.after),
+          replace: true,
+        });
+      }
+      for (const field of change.changes) {
+        if (field.field === 'owner') {
+          addOwnerStep(application, { kind: 'routine', routine: reference }, field.after);
+        } else if (field.field === 'privileges') {
+          addRoutinePrivilegeSteps(application, reference, field.before, field.after);
+        }
+      }
+      break;
+    }
+    case 'trigger-added': {
+      application.triggerRuleCreates.push({
+        kind: 'create-trigger',
+        trigger: copyTrigger(change.trigger),
+      });
+      break;
+    }
+    case 'trigger-removed': {
+      application.triggerRuleDrops.push({
+        kind: 'drop-trigger',
+        trigger: copyProgrammableIdentity(change.trigger),
+      });
+      break;
+    }
+    case 'trigger-changed': {
+      // PostgreSQL's CREATE OR REPLACE TRIGGER exists only on 14+ and not for every form; a
+      // drop plus create is version-independent. The plan guard keeps the pair together.
+      application.triggerRuleDrops.push({
+        kind: 'drop-trigger',
+        trigger: copyProgrammableIdentity(change.trigger),
+      });
+      application.triggerRuleCreates.push({
+        kind: 'create-trigger',
+        trigger: copyTrigger(change.after),
+      });
+      pushRecreateComment(
+        application,
+        { kind: 'trigger', trigger: copyProgrammableIdentity(change.after) },
+        change.after.comment,
+      );
+      break;
+    }
+    case 'rule-added': {
+      application.triggerRuleCreates.push({ kind: 'create-rule', rule: copyRule(change.rule) });
+      break;
+    }
+    case 'rule-removed': {
+      application.triggerRuleDrops.push({
+        kind: 'drop-rule',
+        rule: copyProgrammableIdentity(change.rule),
+      });
+      break;
+    }
+    case 'rule-changed': {
+      // Same identity by construction: CREATE OR REPLACE RULE keeps the rule's comment.
+      application.triggerRuleCreates.push({
+        kind: 'create-rule',
+        rule: copyRule(change.after),
+        replace: true,
+      });
+      break;
+    }
     case 'default-privileges-changed': {
       application.defaultPrivilegeSteps.push(...defaultPrivilegeSteps(change.before, change.after));
       break;
@@ -2815,6 +3390,53 @@ function refusalSteps(table: Table): Step[] {
   }));
 }
 
+/**
+ * One refusal step per unsupported form on every target routine, trigger, and rule, in the
+ * target's canonical array order (routines, then triggers, then rules). The identity keeps the
+ * family's own minimal spelling: a routine by schema and name, a trigger or rule by target
+ * table and name.
+ */
+function programmableRefusalSteps(target: Model): Step[] {
+  const steps: Step[] = [];
+  for (const routine of target.routines ?? []) {
+    for (const form of routine.unsupportedForms ?? []) {
+      steps.push({
+        kind: 'refuse-unsupported-form',
+        identity: { kind: 'routine', routine: { schema: routine.schema, name: routine.name } },
+        form: form.form,
+        detail: form.detail,
+        position: copyStepPayload(form.position),
+      });
+    }
+  }
+  for (const trigger of target.triggers ?? []) {
+    for (const form of trigger.unsupportedForms ?? []) {
+      steps.push({
+        kind: 'refuse-unsupported-form',
+        identity: {
+          kind: 'trigger',
+          trigger: { table: copyIdentity(trigger.table), name: trigger.name },
+        },
+        form: form.form,
+        detail: form.detail,
+        position: copyStepPayload(form.position),
+      });
+    }
+  }
+  for (const rule of target.rules ?? []) {
+    for (const form of rule.unsupportedForms ?? []) {
+      steps.push({
+        kind: 'refuse-unsupported-form',
+        identity: { kind: 'rule', rule: { table: copyIdentity(rule.table), name: rule.name } },
+        form: form.form,
+        detail: form.detail,
+        position: copyStepPayload(form.position),
+      });
+    }
+  }
+  return steps;
+}
+
 /** The attachment step for a table whose target states a parent and bound. */
 function attachStep(table: TableIdentity, membership: NonNullable<Table['partitionOf']>): Step {
   return {
@@ -2878,6 +3500,157 @@ function copyExclusionConstraint(exclusionConstraint: ExclusionConstraint): Excl
 /** A copy of `index`, independent of the caller's model. */
 function copyIndex(index: Index): Index {
   return copyStepPayload(index);
+}
+
+/** The reference a step or comment needs to name `routine` without its structure. */
+function routineReference(routine: Routine): RoutineReference {
+  return {
+    schema: routine.schema,
+    name: routine.name,
+    args: [...routine.args],
+    kind: routine.kind,
+  };
+}
+
+/** A copy of a routine reference, independent of the caller's change. */
+function copyRoutineReference(reference: RoutineReference): RoutineReference {
+  return {
+    schema: reference.schema,
+    name: reference.name,
+    args: [...reference.args],
+    kind: reference.kind,
+  };
+}
+
+/** The identity key of a routine: schema, name, and canonical argument types. */
+function routineIdentityKey(routine: RoutineReference): string {
+  return JSON.stringify([routine.schema, routine.name, routine.args]);
+}
+
+/** The identity key of a table-targeted trigger or rule: target table, then name. */
+function programmableIdentityKey(identity: ProgrammableObjectIdentity): string {
+  return JSON.stringify([identity.table.schema, identity.table.name, identity.name]);
+}
+
+/** A copy of one routine argument, independent of the caller's change. */
+function copyRoutineArgument(argument: RoutineArgument): RoutineArgument {
+  return {
+    mode: argument.mode,
+    ...(argument.name === undefined ? {} : { name: argument.name }),
+    type: argument.type,
+    ...(argument.default === undefined ? {} : { default: argument.default }),
+  };
+}
+
+/** A copy of `routine`, independent of the caller's change: every nested value is fresh. */
+function copyRoutine(routine: Routine): Routine {
+  return {
+    ...routine,
+    args: [...routine.args],
+    ...(routine.parameters === undefined
+      ? {}
+      : { parameters: routine.parameters.map(copyRoutineArgument) }),
+    ...(routine.set === undefined ? {} : { set: { ...routine.set } }),
+    ...(routine.privileges === undefined
+      ? {}
+      : { privileges: canonicalRoutinePrivileges(routine.privileges) }),
+    ...(routine.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: routine.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/** A copy of a trigger or rule identity, independent of the caller's change. */
+function copyProgrammableIdentity(
+  identity: ProgrammableObjectIdentity,
+): ProgrammableObjectIdentity {
+  return { table: copyIdentity(identity.table), name: identity.name };
+}
+
+/** A copy of `trigger`, independent of the caller's change. */
+function copyTrigger(trigger: Trigger): Trigger {
+  return {
+    ...trigger,
+    table: copyIdentity(trigger.table),
+    events: [...trigger.events],
+    function: copyIdentity(trigger.function),
+    ...(trigger.columns === undefined ? {} : { columns: [...trigger.columns] }),
+    ...(trigger.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: trigger.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/** A copy of `rule`, independent of the caller's change. */
+function copyRule(rule: Rule): Rule {
+  return {
+    ...rule,
+    table: copyIdentity(rule.table),
+    ...(rule.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: rule.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/**
+ * The fields of a same-identity routine change that `CREATE OR REPLACE` cannot apply, in the
+ * diff's fixed order: a changed routine kind, a changed return type, or a parameter shape change
+ * (an `OUT`/`TABLE` change, an input-argument rename, or an input-mode change). Empty when the
+ * replace is legal; PostgreSQL refuses each of these with "cannot change ..." errors.
+ */
+function routineReplaceRefusal(before: Routine, after: Routine): RoutineFieldChange['field'][] {
+  const fields: RoutineFieldChange['field'][] = [];
+  if (before.kind !== after.kind) fields.push('kind');
+  if (before.returnType !== after.returnType) fields.push('returnType');
+  if (!sameReplaceableParameters(before.parameters ?? [], after.parameters ?? [])) {
+    fields.push('parameters');
+  }
+  return fields;
+}
+
+/** Whether `CREATE OR REPLACE` can carry the parameter change from `before` to `after`. */
+function sameReplaceableParameters(
+  before: readonly RoutineArgument[],
+  after: readonly RoutineArgument[],
+): boolean {
+  const shape = (parameters: readonly RoutineArgument[]): string[] =>
+    parameters
+      .filter((argument) => argument.mode === 'out' || argument.mode === 'table')
+      .map((argument) => `${argument.mode}:${argument.type}`);
+  const beforeShape = shape(before);
+  const afterShape = shape(after);
+  if (
+    beforeShape.length !== afterShape.length ||
+    !beforeShape.every((value, index) => value === afterShape[index])
+  ) {
+    return false;
+  }
+  const inputs = (parameters: readonly RoutineArgument[]): RoutineArgument[] =>
+    parameters.filter((argument) => argument.mode !== 'out' && argument.mode !== 'table');
+  const beforeInputs = inputs(before);
+  const afterInputs = inputs(after);
+  if (beforeInputs.length !== afterInputs.length) return false;
+  return beforeInputs.every((argument, index) => {
+    const other = afterInputs[index]!;
+    if (argument.mode !== other.mode) return false;
+    // PostgreSQL refuses to rename an input argument that already has a name.
+    return argument.name === undefined || other.name === argument.name;
+  });
 }
 
 /** An independent owner payload for a table-owned index step. */
@@ -2968,6 +3741,12 @@ function copyCommentTarget(target: CommentTarget): CommentTarget {
       };
     case 'extension':
       return { kind: 'extension', extension: copyExtensionIdentity(target.extension) };
+    case 'routine':
+      return { kind: 'routine', routine: copyRoutineReference(target.routine) };
+    case 'trigger':
+      return { kind: 'trigger', trigger: copyProgrammableIdentity(target.trigger) };
+    case 'rule':
+      return { kind: 'rule', rule: copyProgrammableIdentity(target.rule) };
     case 'index': {
       const index: Mutable<Index> = copyIndex(target.index);
       delete index.comment;
@@ -3040,6 +3819,27 @@ function commentTargetKey(target: CommentTarget): string {
       return JSON.stringify([target.view.schema, target.view.name, 'view', '']);
     case 'extension':
       return JSON.stringify(['', target.extension.name, 'extension', '']);
+    case 'routine':
+      return JSON.stringify([
+        target.routine.schema,
+        target.routine.name,
+        'routine',
+        target.routine.args,
+      ]);
+    case 'trigger':
+      return JSON.stringify([
+        target.trigger.table.schema,
+        target.trigger.table.name,
+        'trigger',
+        target.trigger.name,
+      ]);
+    case 'rule':
+      return JSON.stringify([
+        target.rule.table.schema,
+        target.rule.table.name,
+        'rule',
+        target.rule.name,
+      ]);
     case 'index':
       return JSON.stringify([
         target.table.schema,

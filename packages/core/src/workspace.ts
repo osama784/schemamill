@@ -619,12 +619,12 @@ function compareStrings(left: string, right: string): number {
 }
 
 /** Routines in canonical identity order: schema, name, then the input argument types. */
-function compareRoutines(left: Routine, right: Routine): number {
+export function compareRoutines(left: Routine, right: Routine): number {
   return compareNames(left, right) || compareStringArrayValues(left.args, right.args);
 }
 
 /** Triggers and rules in canonical identity order: target table, then their own name. */
-function compareProgrammableObjects(
+export function compareProgrammableObjects(
   left: ProgrammableObjectIdentity,
   right: ProgrammableObjectIdentity,
 ): number {

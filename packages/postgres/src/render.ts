@@ -26,6 +26,11 @@ import type {
   Policy,
   PolicyPhaseRefusal,
   PrimaryKey,
+  ProgrammableObjectIdentity,
+  Routine,
+  RoutineArgument,
+  RoutineReference,
+  Rule,
   Sequence,
   SequenceFieldChange,
   SequenceIdentity,
@@ -33,6 +38,7 @@ import type {
   Step,
   Table,
   TableIdentity,
+  Trigger,
   UniqueConstraint,
   UnsupportedFormTarget,
   View,
@@ -696,6 +702,9 @@ function wholeNodeCommentTarget(target: CommentTarget): WholeNodeCommentTarget |
     case 'sequence':
     case 'view':
     case 'extension':
+    case 'routine':
+    case 'trigger':
+    case 'rule':
       return undefined;
     default:
       return assertNever(target, 'comment target');
@@ -1174,11 +1183,19 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'drop-index':
     case 'create-index-concurrently':
     case 'drop-index-concurrently':
-      return step.owner.kind === 'table' ? step.owner.table : undefined;
+      return indexOwnerRelation(step.owner);
     case 'alter-owner':
     case 'grant':
     case 'revoke':
-      return step.object.kind === 'table' ? step.object.table : undefined;
+      switch (step.object.kind) {
+        case 'table':
+          return step.object.table;
+        case 'sequence':
+        case 'routine':
+          return undefined;
+        default:
+          return assertNever(step.object, 'privilege object');
+      }
     case 'alter-default-privileges':
       return undefined;
     case 'refuse-unsupported-form':
@@ -1188,6 +1205,12 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'alter-policy':
     case 'alter-row-level-security':
       return step.table;
+    case 'create-trigger':
+    case 'drop-trigger':
+      return step.trigger.table;
+    case 'create-rule':
+    case 'drop-rule':
+      return step.rule.table;
     case 'create-schema':
     case 'create-sequence':
     case 'drop-sequence':
@@ -1195,6 +1218,8 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'create-extension':
     case 'alter-extension':
     case 'drop-extension':
+    case 'create-routine':
+    case 'drop-routine':
     case 'create-view':
     case 'replace-view':
     case 'drop-view':
@@ -1438,6 +1463,18 @@ function renderStep(step: Step, targetVersion: number, detectedMajor?: number): 
       return renderAlterExtension(step.extension, step.fields);
     case 'drop-extension':
       return renderDropExtension(step.extension);
+    case 'create-routine':
+      return renderRoutine(step.routine, step.replace === true);
+    case 'drop-routine':
+      return renderDropRoutine(step.routine);
+    case 'create-trigger':
+      return renderCreateTrigger(step.trigger);
+    case 'drop-trigger':
+      return renderDropTrigger(step.trigger);
+    case 'create-rule':
+      return renderCreateRule(step.rule, step.replace === true);
+    case 'drop-rule':
+      return renderDropRule(step.rule);
     case 'create-view':
       return renderView(step.view, false);
     case 'replace-view':
@@ -1515,6 +1552,12 @@ function renderCommentTarget(target: CommentTarget): string {
       return `${target.materialized ? 'MATERIALIZED VIEW' : 'VIEW'} ${renderTable(target.view)}`;
     case 'extension':
       return `EXTENSION ${quoteIdentifier(target.extension.name)}`;
+    case 'routine':
+      return `${target.routine.kind === 'procedure' ? 'PROCEDURE' : 'FUNCTION'} ${renderRoutineSignature(target.routine)}`;
+    case 'trigger':
+      return `TRIGGER ${quoteIdentifier(target.trigger.name)} ON ${renderTable(target.trigger.table)}`;
+    case 'rule':
+      return `RULE ${quoteIdentifier(target.rule.name)} ON ${renderTable(target.rule.table)}`;
     case 'index': {
       const { name, originalName } = commentTargetServerName(target);
       return `INDEX ${quoteIdentifier(target.table.schema)}.${quoteIdentifier(originalName ?? name)}`;
@@ -2028,7 +2071,7 @@ function renderExclusionConstraint(exclusionConstraint: ExclusionConstraint): st
  * and the partial clause is carried exactly as stored (ADR 0024, render as declared).
  */
 function renderCreateIndex(owner: IndexOwner, index: Index, concurrently: boolean): string {
-  const relation = owner.kind === 'table' ? owner.table : owner.view;
+  const relation = indexOwnerRelation(owner);
   const unique = index.unique ? 'UNIQUE ' : '';
   const concurrent = concurrently ? 'CONCURRENTLY ' : '';
   const name = index.name === undefined ? '' : `${quoteIdentifier(index.name)} `;
@@ -2052,7 +2095,7 @@ function renderCreateIndex(owner: IndexOwner, index: Index, concurrently: boolea
  * of the relation it belongs to.
  */
 function renderDropIndex(owner: IndexOwner, index: Index, concurrently: boolean): string {
-  const relation = owner.kind === 'table' ? owner.table : owner.view;
+  const relation = indexOwnerRelation(owner);
   const concurrent = concurrently ? 'CONCURRENTLY ' : '';
   const name = index.name ?? synthesizedIndexName(relation, index);
   return `DROP INDEX ${concurrent}${quoteIdentifier(relation.schema)}.${quoteIdentifier(name)};`;
@@ -2279,6 +2322,118 @@ function renderSequence(identity: SequenceIdentity): string {
   return renderTable(identity);
 }
 
+/** `name(arg, …)` for a routine reference; argument types are opaque canonical text. */
+function renderRoutineSignature(routine: RoutineReference): string {
+  return `${renderQualifiedName(routine)}(${routine.args.join(', ')})`;
+}
+
+/** One parameter of a routine: mode (IN omitted), quoted name, opaque type, and DEFAULT text. */
+function renderRoutineArgument(argument: RoutineArgument): string {
+  const mode =
+    argument.mode === 'inout'
+      ? 'INOUT '
+      : argument.mode === 'out'
+        ? 'OUT '
+        : argument.mode === 'variadic'
+          ? 'VARIADIC '
+          : '';
+  const name = argument.name === undefined ? '' : `${quoteIdentifier(argument.name)} `;
+  const defaultValue = argument.default === undefined ? '' : ` DEFAULT ${argument.default}`;
+  return `${mode}${name}${argument.type}${defaultValue}`;
+}
+
+/** One `RETURNS TABLE` column: quoted name when stated, then the opaque type. */
+function renderTableParameter(argument: RoutineArgument): string {
+  return `${argument.name === undefined ? '' : `${quoteIdentifier(argument.name)} `}${argument.type}`;
+}
+
+/**
+ * `CREATE [OR REPLACE] FUNCTION|PROCEDURE …` with the modeled options in PostgreSQL's grammar
+ * order: `RETURNS`, `LANGUAGE`, `WINDOW`, volatility, `LEAKPROOF`, `STRICT`, security,
+ * `PARALLEL`, `COST`, `ROWS`, `SUPPORT`, `SET … TO`, then the opaque `AS` body verbatim.
+ * `TABLE` parameters are shape, not arguments: they render as `RETURNS TABLE (…)` and never in
+ * the argument list. A procedure never states `RETURNS`.
+ */
+function renderRoutine(routine: Routine, replace: boolean): string {
+  const kind = routine.kind === 'procedure' ? 'PROCEDURE' : 'FUNCTION';
+  const parameters = routine.parameters ?? [];
+  const tableParameters = parameters.filter((parameter) => parameter.mode === 'table');
+  const argumentList = parameters
+    .filter((parameter) => parameter.mode !== 'table')
+    .map(renderRoutineArgument);
+  const returns =
+    routine.kind === 'procedure'
+      ? ''
+      : tableParameters.length > 0
+        ? ` RETURNS TABLE (${tableParameters.map(renderTableParameter).join(', ')})`
+        : routine.returnType === undefined
+          ? ''
+          : ` RETURNS ${routine.returnType}`;
+  const clauses: string[] = [];
+  if (routine.language !== undefined) clauses.push(`LANGUAGE ${quoteIdentifier(routine.language)}`);
+  if (routine.window === true) clauses.push('WINDOW');
+  if (routine.volatility !== 'volatile') clauses.push(routine.volatility.toUpperCase());
+  if (routine.leakproof === true) clauses.push('LEAKPROOF');
+  if (routine.strict) clauses.push('STRICT');
+  if (routine.security === 'definer') clauses.push('SECURITY DEFINER');
+  if (routine.parallel !== 'unsafe') clauses.push(`PARALLEL ${routine.parallel.toUpperCase()}`);
+  if (routine.cost !== undefined) clauses.push(`COST ${routine.cost}`);
+  if (routine.rows !== undefined) clauses.push(`ROWS ${routine.rows}`);
+  if (routine.support !== undefined) clauses.push(`SUPPORT ${routine.support}`);
+  for (const key of Object.keys(routine.set ?? {}).sort()) {
+    clauses.push(`SET ${key} TO ${routine.set![key]!}`);
+  }
+  clauses.push(`AS ${routine.body}`);
+  return `CREATE ${replace ? 'OR REPLACE ' : ''}${kind} ${renderQualifiedName(routine)}(${argumentList.join(', ')})${returns} ${clauses.join(' ')};`;
+}
+
+/** `DROP FUNCTION|PROCEDURE name(args)`; the argument list is the identity's canonical types. */
+function renderDropRoutine(routine: RoutineReference): string {
+  const kind = routine.kind === 'procedure' ? 'PROCEDURE' : 'FUNCTION';
+  return `DROP ${kind} ${renderRoutineSignature(routine)};`;
+}
+
+/** `CREATE TRIGGER …`: timing, events (with `UPDATE OF` columns), level, WHEN, then the function. */
+function renderCreateTrigger(trigger: Trigger): string {
+  const timing = trigger.timing.toUpperCase();
+  const events = trigger.events
+    .map((event) =>
+      event === 'update' && trigger.columns !== undefined && trigger.columns.length > 0
+        ? `UPDATE OF ${trigger.columns.map(quoteIdentifier).join(', ')}`
+        : event.toUpperCase(),
+    )
+    .join(' OR ');
+  const level = `FOR EACH ${trigger.level === 'row' ? 'ROW' : 'STATEMENT'}`;
+  const when = trigger.when === undefined ? '' : ` WHEN (${trigger.when})`;
+  const constraint = trigger.constraint === true ? 'CONSTRAINT ' : '';
+  return (
+    `CREATE ${constraint}TRIGGER ${quoteIdentifier(trigger.name)} ${timing} ${events}` +
+    ` ON ${renderTable(trigger.table)} ${level}${when}` +
+    ` EXECUTE FUNCTION ${renderQualifiedName(trigger.function)}();`
+  );
+}
+
+/** `DROP TRIGGER name ON table`. */
+function renderDropTrigger(trigger: ProgrammableObjectIdentity): string {
+  return `DROP TRIGGER ${quoteIdentifier(trigger.name)} ON ${renderTable(trigger.table)};`;
+}
+
+/** `CREATE [OR REPLACE] RULE … DO [ALSO|INSTEAD] NOTHING`; only action-free rules are modeled. */
+function renderCreateRule(rule: Rule, replace: boolean): string {
+  const where = rule.where === undefined ? '' : ` WHERE ${rule.where}`;
+  const action = rule.also === true ? 'ALSO' : 'INSTEAD';
+  return (
+    `CREATE ${replace ? 'OR REPLACE ' : ''}RULE ${quoteIdentifier(rule.name)}` +
+    ` AS ON ${rule.event.toUpperCase()} TO ${renderTable(rule.table)}${where}` +
+    ` DO ${action} NOTHING;`
+  );
+}
+
+/** `DROP RULE name ON table`. */
+function renderDropRule(rule: ProgrammableObjectIdentity): string {
+  return `DROP RULE ${quoteIdentifier(rule.name)} ON ${renderTable(rule.table)};`;
+}
+
 /** `ALTER TABLE|SEQUENCE <qname> OWNER TO <role>`; role names are opaque quoted identifiers. */
 function renderAlterOwner(object: ObjectPrivilegeTarget, owner: string): string {
   return `ALTER ${renderPrivilegeObject(object)} OWNER TO ${quoteIdentifier(owner)};`;
@@ -2286,9 +2441,24 @@ function renderAlterOwner(object: ObjectPrivilegeTarget, owner: string): string 
 
 /** The object a grant, revoke, or owner alter addresses, in PostgreSQL's object grammar. */
 function renderPrivilegeObject(object: ObjectPrivilegeTarget): string {
-  return object.kind === 'table'
-    ? `TABLE ${renderTable(object.table)}`
-    : `SEQUENCE ${renderSequence(object.sequence)}`;
+  switch (object.kind) {
+    case 'table':
+      return `TABLE ${renderTable(object.table)}`;
+    case 'sequence':
+      return `SEQUENCE ${renderSequence(object.sequence)}`;
+    case 'routine':
+      return `${object.routine.kind === 'procedure' ? 'PROCEDURE' : 'FUNCTION'} ${renderRoutineSignature(object.routine)}`;
+  }
+}
+
+/** The relation an index belongs to: its table or its materialized view. */
+function indexOwnerRelation(owner: IndexOwner): TableIdentity {
+  switch (owner.kind) {
+    case 'table':
+      return owner.table;
+    case 'materialized-view':
+      return owner.view;
+  }
 }
 
 /** `PUBLIC` is SQL's keyword and stays bare; every other grantee is a quoted role name. */

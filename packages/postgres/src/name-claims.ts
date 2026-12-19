@@ -426,6 +426,12 @@ export function collectNameClaims(plan: Plan, options?: NameClaimOptions): reado
       case 'create-extension':
       case 'alter-extension':
       case 'drop-extension':
+      case 'create-routine':
+      case 'drop-routine':
+      case 'create-trigger':
+      case 'drop-trigger':
+      case 'create-rule':
+      case 'drop-rule':
       case 'create-view':
       case 'drop-view':
       case 'replace-view':
