@@ -15,6 +15,7 @@ import type {
 } from '@schemamill/core';
 
 import {
+  analyzeHazards,
   assertDeclarationsSupported,
   collectDeclarationFacts,
   RenderRefusalError,
@@ -330,6 +331,42 @@ test('a model-carried declaration on an untouched table refuses at the default t
     refusal(13, 'named NOT NULL', 'public.keep column c', 18),
   );
   assert.equal(renderSql(planned), 'BEGIN;\nCREATE SCHEMA IF NOT EXISTS app;\nCOMMIT;\n');
+});
+
+test('a model-carried NOT NULL comment on an untouched table refuses below 18', () => {
+  // No `notNullName` and no `comment` step: at base the only possible fact is the model-carried
+  // `notNullComment`, which the collector omits, so this refusal must fail until D1 lands.
+  const target = model(
+    table('keep', { columns: [column('c', { notNull: true, notNullComment: 'on c' })] }),
+  );
+  const planned = planOf({ kind: 'create-schema', schema: 'app' });
+
+  assertRefusal(
+    () => renderSql(planned, { targetModel: target }),
+    refusal(13, 'NOT NULL comment', 'public.keep column c', 18),
+  );
+  assert.equal(renderSql(planned), 'BEGIN;\nCREATE SCHEMA IF NOT EXISTS app;\nCOMMIT;\n');
+
+  // Positive floor pin at 18: the same target model must not refuse AND the comment must actually
+  // be emitted. A `comment` step makes the emission observable; the target model stays identical
+  // to the refusal case so a gate that silently drops the comment is caught.
+  const commentTarget: CommentTarget = {
+    kind: 'not-null',
+    table: identity('keep'),
+    column: column('c', { notNull: true, notNullName: 'keep_c_nn' }),
+  };
+  const withComment = planOf({ kind: 'comment', target: commentTarget, text: 'on c' });
+  const at18 = renderSql(withComment, { targetModel: target, targetVersion: 18 });
+  assert.match(at18, /COMMENT ON CONSTRAINT keep_c_nn ON public\.keep IS 'on c';/);
+
+  // Hazard pin: a zero-step plan carrying both a not-null name and a comment reports no hazards;
+  // first-offender order stays name -> comment.
+  const withName = model(
+    table('keep', {
+      columns: [column('c', { notNull: true, notNullName: 'keep_c_nn', notNullComment: 'on c' })],
+    }),
+  );
+  assert.deepEqual(analyzeHazards(withName, withName, planOf(), { targetVersion: 13 }), []);
 });
 
 test('a zero-step plan still validates the target model', () => {

@@ -109,8 +109,9 @@ export function collectDeclarationFacts(
 }
 
 /**
- * The model-carried facts of one table: columns first (not-null name, then compression), then
- * check constraints, then foreign keys. This is also the order `create-table` emits them.
+ * The model-carried facts of one table: columns first (not-null name, then not-null comment, then
+ * compression), then check constraints, then foreign keys. This is also the order `create-table`
+ * emits them.
  */
 function collectTableFacts(
   facts: DeclarationFact[],
@@ -125,7 +126,7 @@ function collectTableFacts(
   }
 }
 
-/** A column's named not-null fact and its explicit compression method, when stated. */
+/** A column's not-null name, not-null comment, and explicit compression facts, when stated. */
 function collectColumnFacts(
   facts: DeclarationFact[],
   table: TableIdentity,
@@ -136,6 +137,16 @@ function collectColumnFacts(
   if (column.notNull && column.notNullName !== undefined) {
     facts.push({
       form: 'named-not-null',
+      origin,
+      step,
+      table,
+      column: column.name,
+      floor: NOT_NULL_DECLARATION_MIN_MAJOR,
+    });
+  }
+  if (column.notNull && column.notNullComment !== undefined) {
+    facts.push({
+      form: 'not-null-comment',
       origin,
       step,
       table,
