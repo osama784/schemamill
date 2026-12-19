@@ -808,7 +808,7 @@ const HAZARD_ENTITY_KEYS: Record<HazardEntity['kind'], readonly string[]> = {
   table: ['kind', 'table'],
   'name-collision': ['kind', 'scope', 'schema', 'table?', 'names'],
   'unsupported-declaration': ['kind', 'schema', 'table?', 'declaration', 'targetVersion', 'floor'],
-  'refused-form': ['kind', 'table', 'form', 'detail', 'position'],
+  'refused-form': ['kind', 'table?', 'routine?', 'trigger?', 'rule?', 'form', 'detail', 'position'],
   'partition-detach': ['kind', 'table', 'mode'],
 };
 
@@ -941,6 +941,9 @@ const ALLOWED_KEYS = new Set<string>([
   'notNullComment',
   'default',
   'identity',
+  'routine',
+  'trigger',
+  'rule',
   'collation',
   'storage',
   'compression',
@@ -1870,4 +1873,58 @@ test('partition findings, steps, and refusal hazards map with exact DTO keys', (
     hazards.map((hazard) => ({ ...hazard })),
   );
   assert.deepEqual(assertNoInternalKeys(planned), []);
+});
+
+test('refusal step identities and hazard keys map per target family', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 4, line: 2, column: 5 },
+  };
+  const steps: Step[] = [
+    { kind: 'refuse-unsupported-form', identity: TABLE_ID, ...marker },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'public', name: 'calculate' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'trigger', trigger: { table: TABLE_ID, name: 'audit' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'rule', rule: { table: TABLE_ID, name: 'rewrite' } },
+      ...marker,
+    },
+  ];
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: TABLE_ID, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', routine: { schema: 'public', name: 'calculate' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: { kind: 'refused-form', trigger: { table: TABLE_ID, name: 'audit' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 3,
+      entity: { kind: 'refused-form', rule: { table: TABLE_ID, name: 'rewrite' }, ...marker },
+    },
+  ];
+  const document = buildJsonDocument(
+    planInput(steps, hazards, [{ start: 0, end: steps.length, transactional: true }]),
+  ) as Extract<JsonDocument, { command: 'plan' }>;
+  assert.deepEqual(document.result.steps, steps);
+  assert.deepEqual(document.result.hazards, hazards);
+  assert.deepEqual(assertNoInternalKeys(document), []);
 });

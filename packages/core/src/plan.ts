@@ -32,6 +32,7 @@ import type {
   TableIdentity,
   TablePersistence,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
   ViewDependency,
   ViewIdentity,
@@ -523,12 +524,15 @@ export type Step =
     }
   /**
    * A source form the importer refused by name. The marker rides on the step itself, verbatim,
-   * so neither diffing nor rendering can silently drop it.
+   * so neither diffing nor rendering can silently drop it. `identity` names the table, routine,
+   * trigger, or rule the form was refused on; the table variant keeps its original spelling.
+   * `form` is the family's own form name: the table markers use `like`, `inherits`, or
+   * `alter-partition-by`, and a programmable object carries its refused DDL form as written.
    */
   | {
       kind: 'refuse-unsupported-form';
-      identity: TableIdentity;
-      form: NonNullable<Table['unsupportedForms']>[number]['form'];
+      identity: UnsupportedFormTarget;
+      form: string;
       detail: string;
       position: SourcePosition;
     }

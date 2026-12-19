@@ -34,6 +34,7 @@ import type {
   Table,
   TableIdentity,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
 } from '@schemamill/core';
 
@@ -393,8 +394,32 @@ export class RenderRefusalError extends Error {
 }
 
 /** The pinned message for a source form the importer refused by name. */
-function unsupportedMemberMessage(table: TableIdentity): string {
-  return `unsupported member on ${renderTable(table)} cannot be planned or rendered`;
+function unsupportedMemberMessage(target: UnsupportedFormTarget): string {
+  return `unsupported member on ${renderUnsupportedFormTarget(target)} cannot be planned or rendered`;
+}
+
+/**
+ * A refused form's target as the renderer names it: each identifier quoted only as much as SQL
+ * requires. The table branch keeps the original `renderTable` spelling; a routine is
+ * `schema.name`, and a trigger or rule is `table.name`.
+ */
+function renderUnsupportedFormTarget(target: UnsupportedFormTarget): string {
+  if (!('kind' in target)) return renderTable(target);
+  switch (target.kind) {
+    case 'routine':
+      return renderQualifiedName(target.routine);
+    case 'trigger':
+      return `${renderTable(target.trigger.table)}.${quoteIdentifier(target.trigger.name)}`;
+    case 'rule':
+      return `${renderTable(target.rule.table)}.${quoteIdentifier(target.rule.name)}`;
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
+}
+
+/** `schema.name`, each part quoted as needed. */
+function renderQualifiedName(identity: { readonly schema: string; readonly name: string }): string {
+  return `${quoteIdentifier(identity.schema)}.${quoteIdentifier(identity.name)}`;
 }
 
 /** Refuses a plan that still carries any refused source form, from steps or from the target. */
@@ -409,6 +434,21 @@ function assertUnsupportedFormsSupported(plan: Plan, targetModel: Model | undefi
   for (const table of targetModel?.tables ?? []) {
     if ((table.unsupportedForms ?? []).length > 0) {
       throw new RenderRefusalError(unsupportedMemberMessage(table));
+    }
+  }
+  for (const routine of targetModel?.routines ?? []) {
+    if ((routine.unsupportedForms ?? []).length > 0) {
+      throw new RenderRefusalError(unsupportedMemberMessage({ kind: 'routine', routine }));
+    }
+  }
+  for (const trigger of targetModel?.triggers ?? []) {
+    if ((trigger.unsupportedForms ?? []).length > 0) {
+      throw new RenderRefusalError(unsupportedMemberMessage({ kind: 'trigger', trigger }));
+    }
+  }
+  for (const rule of targetModel?.rules ?? []) {
+    if ((rule.unsupportedForms ?? []).length > 0) {
+      throw new RenderRefusalError(unsupportedMemberMessage({ kind: 'rule', rule }));
     }
   }
 }
@@ -1098,8 +1138,9 @@ function stepGroupIndices(plan: Plan): number[] {
  * and policy/row-level-security — answers with its `table`; schema, sequence, extension, view, and comment steps answer
  * `undefined`, because a `referencedTable`, an `ownedBy`, or a view body is never a step's
  * principal table. A materialized-view-owned index also answers `undefined`: it alters a view,
- * not a table. The switch is exhaustive over `Step`, so a new kind cannot quietly acquire an
- * accidental answer.
+ * not a table. A refusal answers its identity only when the refused target is a table, never a
+ * routine, trigger, or rule. The switch is exhaustive over `Step`, so a new kind cannot quietly
+ * acquire an accidental answer.
  */
 function stepPrincipalTable(step: Step): TableIdentity | undefined {
   switch (step.kind) {
@@ -1141,7 +1182,7 @@ function stepPrincipalTable(step: Step): TableIdentity | undefined {
     case 'alter-default-privileges':
       return undefined;
     case 'refuse-unsupported-form':
-      return step.identity;
+      return 'kind' in step.identity ? undefined : step.identity;
     case 'create-policy':
     case 'drop-policy':
     case 'alter-policy':

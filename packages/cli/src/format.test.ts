@@ -2371,3 +2371,102 @@ test('partition refusals print the marker detail and the standalone detach mode'
     ].join('\n'),
   );
 });
+
+test('refusal steps spell every target family raw, without SQL quoting', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 2, line: 3, column: 4 },
+  };
+  const steps: Step[] = [
+    { kind: 'refuse-unsupported-form', identity: { schema: 'app', name: 'child' }, ...marker },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'app', name: 'calculate' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: {
+        kind: 'trigger',
+        trigger: { table: { schema: 'app', name: 'child' }, name: 'audit' },
+      },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: {
+        kind: 'rule',
+        rule: { table: { schema: 'app', name: 'child' }, name: 'rewrite' },
+      },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'app', name: 'odd name' } },
+      ...marker,
+    },
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+  assert.equal(
+    formatPlan({ steps, groups: [{ start: 0, end: steps.length, transactional: true }] }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ` 1. ${'refuse-unsupported-form'.padEnd(width)}  app.child: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 2. ${'refuse-unsupported-form'.padEnd(width)}  app.calculate: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 3. ${'refuse-unsupported-form'.padEnd(width)}  app.child.audit: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 4. ${'refuse-unsupported-form'.padEnd(width)}  app.child.rewrite: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 5. ${'refuse-unsupported-form'.padEnd(width)}  app.odd name: refused sql_body at line 3: SQL-standard body is not modeled`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('refused-form hazards label every target family by its own identity key', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 2, line: 3, column: 4 },
+  };
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: { schema: 'app', name: 'child' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', routine: { schema: 'app', name: 'calculate' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: {
+        kind: 'refused-form',
+        trigger: { table: { schema: 'app', name: 'child' }, name: 'audit' },
+        ...marker,
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 3,
+      entity: {
+        kind: 'refused-form',
+        rule: { table: { schema: 'app', name: 'child' }, name: 'rewrite' },
+        ...marker,
+      },
+    },
+  ];
+  assert.equal(
+    formatHazards(hazards),
+    [
+      'Hazards:',
+      '  step 1 render-refusal app.child: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 2 render-refusal app.calculate: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 3 render-refusal app.child.audit: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 4 render-refusal app.child.rewrite: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '',
+    ].join('\n'),
+  );
+});

@@ -20,6 +20,7 @@ import type {
   Policy,
   PrimaryKey,
   RowLevelSecurity,
+  Routine,
   Sequence,
   SequenceOwner,
   Step,
@@ -27,6 +28,7 @@ import type {
   TableIdentity,
   TablePersistence,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
 } from '@schemamill/core';
 
@@ -5768,6 +5770,71 @@ test('a refused source form refuses rendering with the pinned message', () => {
     (error: unknown) =>
       error instanceof RenderRefusalError &&
       error.message === 'unsupported member on public.t cannot be planned or rendered',
+  );
+});
+
+test('a refused form on a routine, trigger, or rule refuses with its own identity renderer', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const cases = [
+    [
+      { kind: 'routine', routine: { schema: 'public', name: 'calculate' } },
+      'unsupported member on public.calculate cannot be planned or rendered',
+    ],
+    [
+      { kind: 'trigger', trigger: { table: identity('t'), name: 'audit' } },
+      'unsupported member on public.t.audit cannot be planned or rendered',
+    ],
+    [
+      { kind: 'rule', rule: { table: identity('t'), name: 'rewrite' } },
+      'unsupported member on public.t.rewrite cannot be planned or rendered',
+    ],
+    [
+      { kind: 'routine', routine: { schema: 'public', name: 'odd name' } },
+      'unsupported member on public."odd name" cannot be planned or rendered',
+    ],
+  ] as const satisfies readonly (readonly [UnsupportedFormTarget, string])[];
+  for (const [target, message] of cases) {
+    assert.throws(
+      () =>
+        renderSql({
+          steps: [{ kind: 'refuse-unsupported-form', identity: target, ...marker }],
+          groups: [{ start: 0, end: 1, transactional: true }],
+        }),
+      (error: unknown) => error instanceof RenderRefusalError && error.message === message,
+      message,
+    );
+  }
+});
+
+test('a refused form carried by a programmable object in the target model refuses rendering', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const routine: Routine = {
+    schema: 'public',
+    name: 'calculate',
+    args: ['pg_catalog.int4'],
+    kind: 'function',
+    body: 'SELECT 1',
+    bodyKind: 'as',
+    volatility: 'volatile',
+    strict: false,
+    security: 'invoker',
+    parallel: 'unsafe',
+    unsupportedForms: [marker],
+  };
+  const target: Model = { ...model(), routines: [routine] };
+  assert.throws(
+    () => renderSql(plan(model(), target), { targetModel: target }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message === 'unsupported member on public.calculate cannot be planned or rendered',
   );
 });
 

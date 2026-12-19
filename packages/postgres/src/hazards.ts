@@ -1,4 +1,9 @@
-import { canonicalIntType, sequenceTypeBounds, sequenceTypeChange } from '@schemamill/core';
+import {
+  assertNever,
+  canonicalIntType,
+  sequenceTypeBounds,
+  sequenceTypeChange,
+} from '@schemamill/core';
 import type {
   Column,
   Hazard,
@@ -8,6 +13,7 @@ import type {
   Identity,
   Model,
   Plan,
+  RefusedFormIdentity,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -15,6 +21,7 @@ import type {
   Step,
   Table,
   TableIdentity,
+  UnsupportedFormTarget,
 } from '@schemamill/core';
 
 import { collectDeclarationFacts } from './declaration-facts.ts';
@@ -148,7 +155,7 @@ export function analyzeHazards(
   }
   hazards.push(...renderRefusalHazards(baseline, plan, options));
   hazards.push(...declarationHazards(target, plan, targetVersion));
-  hazards.push(...partitionRefusalHazards(plan));
+  hazards.push(...refusalHazards(plan));
   // The generated rewrite is destructive even when every modeled dependent is re-created, so
   // the hazard is reported from the same collector that drives the render refusal.
   for (const fact of collectGeneratedRewriteFacts(baseline, target, plan)) {
@@ -252,10 +259,11 @@ function declarationHazards(target: Model, plan: Plan, targetVersion: number): r
 }
 
 /**
- * The partition-family facts the renderer acts on: a refused source form rides through as a
- * `refuse-unsupported-form` step, and a `CONCURRENTLY`/`FINALIZE` detach as a standalone step.
+ * The refusal facts the renderer acts on: a refused source form on any target family rides
+ * through as a `refuse-unsupported-form` step, and a `CONCURRENTLY`/`FINALIZE` detach as a
+ * standalone step.
  */
-function partitionRefusalHazards(plan: Plan): readonly Hazard[] {
+function refusalHazards(plan: Plan): readonly Hazard[] {
   const hazards: Hazard[] = [];
   for (const [index, step] of plan.steps.entries()) {
     if (step.kind === 'refuse-unsupported-form') {
@@ -264,7 +272,7 @@ function partitionRefusalHazards(plan: Plan): readonly Hazard[] {
         step: index,
         entity: {
           kind: 'refused-form',
-          table: step.identity,
+          ...refusedFormIdentity(step.identity),
           form: step.form,
           detail: step.detail,
           position: step.position,
@@ -280,6 +288,34 @@ function partitionRefusalHazards(plan: Plan): readonly Hazard[] {
     }
   }
   return hazards;
+}
+
+/**
+ * The hazard identity key for a refused form's target. The table variant keeps the original
+ * top-level `table` key; the programmable families nest their identity under their own key.
+ */
+function refusedFormIdentity(target: UnsupportedFormTarget): RefusedFormIdentity {
+  if (!('kind' in target)) return { table: { schema: target.schema, name: target.name } };
+  switch (target.kind) {
+    case 'routine':
+      return { routine: { schema: target.routine.schema, name: target.routine.name } };
+    case 'trigger':
+      return {
+        trigger: {
+          table: { schema: target.trigger.table.schema, name: target.trigger.table.name },
+          name: target.trigger.name,
+        },
+      };
+    case 'rule':
+      return {
+        rule: {
+          table: { schema: target.rule.table.schema, name: target.rule.table.name },
+          name: target.rule.name,
+        },
+      };
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
 }
 
 /** The as-written name when stated, otherwise the conventional prediction the guard compared. */

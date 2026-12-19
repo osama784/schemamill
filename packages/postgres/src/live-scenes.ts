@@ -49,6 +49,13 @@ function joinIndexElements(elements: readonly IndexElement[], separator = ','): 
   return elements.map(serializeIndexElement).join(separator);
 }
 
+/** The `schema.name` a refused step names when its target is a table; undefined otherwise. */
+function refusedTableName(
+  step: Extract<Step, { kind: 'refuse-unsupported-form' }>,
+): string | undefined {
+  return 'kind' in step.identity ? undefined : `${step.identity.schema}.${step.identity.name}`;
+}
+
 /**
  * Scenes for the live-PostgreSQL harness (`live-pg.test.ts`).
  *
@@ -5919,8 +5926,7 @@ const likeRefusalScene = (): LiveScene => {
           if (
             step.form !== 'like' ||
             step.detail !== detail ||
-            step.identity.schema !== 'public' ||
-            step.identity.name !== 'like_copy' ||
+            refusedTableName(step) !== 'public.like_copy' ||
             step.position.line !== 1 ||
             step.position.column !== 1
           ) {
@@ -6018,8 +6024,7 @@ const inheritsRefusalScene = (): LiveScene => {
           if (
             step.form !== 'inherits' ||
             step.detail !== detail ||
-            step.identity.schema !== 'public' ||
-            step.identity.name !== 'inh_child'
+            refusedTableName(step) !== 'public.inh_child'
           ) {
             return `refusal step: ${JSON.stringify(step)}`;
           }
@@ -6124,8 +6129,7 @@ const planRenderRefusalScene = (): LiveScene => {
               step?.kind !== 'refuse-unsupported-form' ||
               step.form !== form.form ||
               step.detail !== form.detail ||
-              step.identity.schema !== 'public' ||
-              step.identity.name !== 't' ||
+              refusedTableName(step) !== 'public.t' ||
               step.position.line !== 1 ||
               step.position.column !== 1
             ) {

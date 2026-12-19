@@ -48,6 +48,7 @@ import type {
   TableIdentity,
   TablePersistence,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
   ViewDependency,
   ViewOutputColumn,
@@ -10007,4 +10008,28 @@ test('a refused form on an unchanged table carries its marker on the refusal ste
     { kind: 'refuse-unsupported-form', identity: identity('t'), ...marker },
   ]);
   assert.deepStrictEqual(groups, [{ start: 0, end: 1, transactional: true }]);
+});
+
+test('a refusal step identity keeps the table spelling bare and tags the programmable families', () => {
+  const marker = {
+    form: 'inherits' as const,
+    detail: 'INHERITS is not modeled',
+    position: { offset: 9, line: 2, column: 5 },
+  };
+  const targets: UnsupportedFormTarget[] = [
+    identity('t'),
+    { kind: 'routine', routine: { schema: 'app', name: 'calculate' } },
+    { kind: 'trigger', trigger: { table: identity('t'), name: 'audit' } },
+    { kind: 'rule', rule: { table: identity('t'), name: 'rewrite' } },
+  ];
+  const steps: Extract<Step, { kind: 'refuse-unsupported-form' }>[] = targets.map((target) => ({
+    kind: 'refuse-unsupported-form',
+    identity: target,
+    ...marker,
+  }));
+  assert.deepStrictEqual(
+    steps.map((step) => step.identity),
+    targets,
+  );
+  assert.deepStrictEqual(steps[0]?.identity, { schema: 'public', name: 't' });
 });

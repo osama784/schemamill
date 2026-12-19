@@ -301,6 +301,18 @@ export interface TableIdentity {
   readonly name: string;
 }
 
+/**
+ * The object a refused source form belongs to: a table, a routine, a trigger, or a rule. The
+ * table variant is the bare `TableIdentity` spelling, so every existing table refusal keeps its
+ * exact bytes; the programmable families carry a `kind` discriminant and their own identity
+ * shape (a routine by schema and name, a trigger or rule by its target table and name).
+ */
+export type UnsupportedFormTarget =
+  | TableIdentity
+  | { readonly kind: 'routine'; readonly routine: RoutineIdentity }
+  | { readonly kind: 'trigger'; readonly trigger: ProgrammableObjectIdentity }
+  | { readonly kind: 'rule'; readonly rule: ProgrammableObjectIdentity };
+
 /** The canonical model: the whole schema, as tables, sequences, views, and extensions. */
 export interface Model {
   /** Every imported table, in the model's deterministic order. */

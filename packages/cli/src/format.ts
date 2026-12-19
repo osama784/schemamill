@@ -30,9 +30,9 @@ import type {
   Step,
   Table,
   TableChange,
-  TableIdentity,
   TablePersistence,
   UnsupportedDeclarationForm,
+  UnsupportedFormTarget,
   UniqueConstraint,
   View,
   ViewFieldChange,
@@ -191,11 +191,25 @@ function formatEntity(entity: HazardEntity): string {
     case 'unsupported-declaration':
       return entity.table === undefined ? entity.schema : `${entity.schema}.${entity.table}`;
     case 'refused-form':
+      return formatRefusedFormIdentity(entity);
     case 'partition-detach':
       return formatIdentity(entity.table);
     default:
       return assertNever(entity, 'HazardEntity');
   }
+}
+
+/**
+ * A refused form's target in the raw CLI spelling: no SQL quoting, exactly as stored.
+ * `schema.name` for a table or routine, `table.name` for a trigger or rule.
+ */
+function formatRefusedFormIdentity(
+  entity: Extract<HazardEntity, { kind: 'refused-form' }>,
+): string {
+  if ('table' in entity) return formatIdentity(entity.table);
+  if ('routine' in entity) return formatIdentity(entity.routine);
+  if ('trigger' in entity) return `${formatIdentity(entity.trigger.table)}.${entity.trigger.name}`;
+  return `${formatIdentity(entity.rule.table)}.${entity.rule.name}`;
 }
 
 /** A partitioning descriptor as `strategy (key, …)` or `none`. */
@@ -226,8 +240,8 @@ function formatBound(bound: NonNullable<Table['partitionOf']>['bound']): string 
   }
 }
 
-/** A refused partition or inheritance form's compact name. */
-function formatRefusedForm(form: 'like' | 'inherits' | 'alter-partition-by'): string {
+/** A refused form's compact name; a form with no special spelling prints as stored. */
+function formatRefusedForm(form: string): string {
   switch (form) {
     case 'like':
       return 'LIKE';
@@ -235,6 +249,8 @@ function formatRefusedForm(form: 'like' | 'inherits' | 'alter-partition-by'): st
       return 'INHERITS';
     case 'alter-partition-by':
       return 'ALTER TABLE … PARTITION BY';
+    default:
+      return form;
   }
 }
 
@@ -645,7 +661,7 @@ function formatStep(step: Step): string {
     case 'alter-partitioning':
       return `${formatIdentity(step.table)}: partitioning ${formatPartition(step.partition)}`;
     case 'refuse-unsupported-form':
-      return `${formatIdentity(step.identity)}: refused ${formatRefusedForm(step.form)} at line ${step.position.line}: ${step.detail}`;
+      return `${formatUnsupportedFormTarget(step.identity)}: refused ${formatRefusedForm(step.form)} at line ${step.position.line}: ${step.detail}`;
     case 'add-identity':
     case 'drop-identity':
       return `${formatIdentity(step.table)}.${step.name}`;
@@ -748,8 +764,26 @@ function formatDefaultPrivilege(privilege: DefaultPrivilege): string {
 }
 
 /** `schema.name`, exactly as stored; no SQL quoting. */
-function formatIdentity(identity: TableIdentity): string {
+function formatIdentity(identity: { readonly schema: string; readonly name: string }): string {
   return `${formatPresent(identity.schema)}.${formatPresent(identity.name)}`;
+}
+
+/**
+ * A refusal target in the raw CLI spelling: no SQL quoting, exactly as stored. The table variant
+ * is `schema.name`; a routine is `schema.name`, and a trigger or rule is `table.name`.
+ */
+function formatUnsupportedFormTarget(target: UnsupportedFormTarget): string {
+  if (!('kind' in target)) return formatIdentity(target);
+  switch (target.kind) {
+    case 'routine':
+      return formatIdentity(target.routine);
+    case 'trigger':
+      return `${formatIdentity(target.trigger.table)}.${target.trigger.name}`;
+    case 'rule':
+      return `${formatIdentity(target.rule.table)}.${target.rule.name}`;
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
 }
 
 /**

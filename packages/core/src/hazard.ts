@@ -1,5 +1,7 @@
 import type { SourcePosition } from './diagnostic.ts';
 import type {
+  ProgrammableObjectIdentity,
+  RoutineIdentity,
   SequenceDataType,
   SequenceIdentity,
   TableIdentity,
@@ -20,10 +22,10 @@ import type {
  * `render-refusal` is a render-guard refusal surfaced as a hazard kind, not a fourth family: it
  * covers a `name-collision` (two claims occupy one index or constraint name), an
  * `unsupported-declaration` (a declaration form newer than the declared target's PostgreSQL
- * floor), a `refused-form` (a partition or inheritance DDL form the importer refused by name),
- * and a `partition-detach` whose `CONCURRENTLY` or `FINALIZE` mode makes it non-transactional;
- * the renderer refuses a refused form before emitting SQL and runs a non-transactional detach
- * outside a wrapper. The canonical enumeration is in
+ * floor), a `refused-form` (a source DDL form the importer refused by name on a table, routine,
+ * trigger, or rule), and a `partition-detach` whose `CONCURRENTLY` or `FINALIZE` mode makes it
+ * non-transactional; the renderer refuses a refused form before emitting SQL and runs a
+ * non-transactional detach outside a wrapper. The canonical enumeration is in
  * [docs/plans/hazards.md](../../../docs/plans/hazards.md).
  *
  * Every hazard carries `step`: the index into `Plan.steps` of the step that carries it, and
@@ -138,14 +140,27 @@ export type UnsupportedDeclarationForm =
   | 'explicit-compression';
 
 /**
+ * The identity key a refused form's hazard entity carries: exactly one of `table`, `routine`,
+ * `trigger`, or `rule`. The table key keeps its original top-level spelling, so existing
+ * table-refusal hazard JSON is byte-identical; the programmable families nest their identity
+ * under their own key.
+ */
+export type RefusedFormIdentity =
+  | { readonly table: TableIdentity }
+  | { readonly routine: RoutineIdentity }
+  | { readonly trigger: ProgrammableObjectIdentity }
+  | { readonly rule: ProgrammableObjectIdentity };
+
+/**
  * The model entity a hazard belongs to: a sequence, identified by schema and name; an identity
  * column, identified by its table and column name; a table, identified by schema and name; a name
  * collision, identified by its guard scope (schema-wide index or table-scoped constraint), the
  * schema, an optional table, and the two clashing claims' names in earlier-then-later order; an
  * unsupported declaration, identified by its schema, optional table, form, declared target major,
- * and the major its form first needs; a refused form, identified by its table, form, exact detail,
- * and source position; or a non-transactional detach, identified by its table and mode. Structured
- * rather than a display label so identities carrying dots or other punctuation stay unambiguous.
+ * and the major its form first needs; a refused form, identified by exactly one target identity
+ * (table, routine, trigger, or rule), its form, exact detail, and source position; or a
+ * non-transactional detach, identified by its table and mode. Structured rather than a display
+ * label so identities carrying dots or other punctuation stay unambiguous.
  */
 export type HazardEntity =
   | { readonly kind: 'sequence'; readonly sequence: SequenceIdentity }
@@ -167,13 +182,12 @@ export type HazardEntity =
       readonly targetVersion: number;
       readonly floor: number;
     }
-  | {
+  | ({
       readonly kind: 'refused-form';
-      readonly table: TableIdentity;
-      readonly form: 'like' | 'inherits' | 'alter-partition-by';
+      readonly form: string;
       readonly detail: string;
       readonly position: SourcePosition;
-    }
+    } & RefusedFormIdentity)
   | {
       readonly kind: 'partition-detach';
       readonly table: TableIdentity;

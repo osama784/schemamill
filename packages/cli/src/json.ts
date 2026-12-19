@@ -27,7 +27,9 @@ import type {
   Policy,
   PolicyPhaseRefusal,
   PrimaryKey,
+  ProgrammableObjectIdentity,
   RowLevelSecurity,
+  RoutineIdentity,
   Sequence,
   SequenceFieldChange,
   SequenceIdentity,
@@ -38,6 +40,7 @@ import type {
   TableIdentity,
   TransactionGroup,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
   ViewDependency,
   ViewFieldChange,
@@ -273,6 +276,32 @@ function mapPolicyPhaseRefusal(refusal: PolicyPhaseRefusal): JsonPolicyRefusalDt
 
 function mapTableIdentity(identity: TableIdentity): object {
   return { schema: identity.schema, name: identity.name };
+}
+
+function mapRoutineIdentity(identity: RoutineIdentity): object {
+  return { schema: identity.schema, name: identity.name };
+}
+
+function mapProgrammableObjectIdentity(identity: ProgrammableObjectIdentity): object {
+  return { table: mapTableIdentity(identity.table), name: identity.name };
+}
+
+/**
+ * A refusal target: the table variant keeps the bare `TableIdentity` spelling, and the
+ * programmable families carry their `kind` discriminant and nested identity.
+ */
+function mapUnsupportedFormTarget(target: UnsupportedFormTarget): object {
+  if (!('kind' in target)) return mapTableIdentity(target);
+  switch (target.kind) {
+    case 'routine':
+      return { kind: 'routine', routine: mapRoutineIdentity(target.routine) };
+    case 'trigger':
+      return { kind: 'trigger', trigger: mapProgrammableObjectIdentity(target.trigger) };
+    case 'rule':
+      return { kind: 'rule', rule: mapProgrammableObjectIdentity(target.rule) };
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
 }
 
 function mapSequenceIdentity(identity: SequenceIdentity): object {
@@ -691,6 +720,17 @@ function mapCommentTarget(target: CommentTarget): object {
   }
 }
 
+/**
+ * A refused form's hazard identity key: the table variant keeps its original top-level `table`
+ * spelling, and the programmable families nest their identity under their own key.
+ */
+function mapRefusedFormIdentity(entity: Extract<HazardEntity, { kind: 'refused-form' }>): object {
+  if ('table' in entity) return { table: mapTableIdentity(entity.table) };
+  if ('routine' in entity) return { routine: mapRoutineIdentity(entity.routine) };
+  if ('trigger' in entity) return { trigger: mapProgrammableObjectIdentity(entity.trigger) };
+  return { rule: mapProgrammableObjectIdentity(entity.rule) };
+}
+
 function mapHazardEntity(entity: HazardEntity): object {
   switch (entity.kind) {
     case 'sequence':
@@ -729,7 +769,7 @@ function mapHazardEntity(entity: HazardEntity): object {
     case 'refused-form':
       return {
         kind: 'refused-form',
-        table: mapTableIdentity(entity.table),
+        ...mapRefusedFormIdentity(entity),
         form: entity.form,
         detail: entity.detail,
         position: { ...entity.position },
@@ -1121,7 +1161,7 @@ function mapStep(step: Step): object {
     case 'refuse-unsupported-form':
       return {
         kind: 'refuse-unsupported-form',
-        identity: mapTableIdentity(step.identity),
+        identity: mapUnsupportedFormTarget(step.identity),
         form: step.form,
         detail: step.detail,
         position: { ...step.position },
