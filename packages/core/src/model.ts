@@ -23,6 +23,10 @@ import type { Identity } from './identity.ts';
  *   entity's shape, not of its identity.
  * - An extension is identified by its name alone: extension names are database-unique and are
  *   never schema-qualified. Its install schema is an attribute, not part of identity.
+ * - A routine is identified by its schema, name, and the canonical types of its input arguments
+ *   (`IN`/`INOUT`/`VARIADIC`, typmods discarded, default value and argument name ignored). `OUT`
+ *   and `TABLE` parameters are shape, not identity. A trigger or rule is identified by the schema
+ *   and name of its target table together with its own name; only table-targeted forms are modeled.
  *
  * Ordering — deterministic, so two models of the same schema compare structurally:
  * - `tables` are sorted by schema, then name (JavaScript string comparison).
@@ -129,6 +133,166 @@ export interface DefaultPrivilege {
   readonly grants: readonly Grant[];
 }
 
+/**
+ * One privilege assignment on a routine. A `Grant` plus an explicit `action`: routines default to
+ * `PUBLIC EXECUTE`, so a NULL `proacl` materializes a `revoke` marker that applying the model can
+ * reproduce. `action` is the final tie-break in canonical order; no grantor is modeled.
+ */
+export type RoutinePrivilege = Grant & { readonly action: 'grant' | 'revoke' };
+
+/** One input argument of a routine. `OUT`/`TABLE` arguments are shape, not identity. */
+export interface RoutineArgument {
+  /** Parameter mode; `OUT` and `TABLE` are excluded from identity. */
+  readonly mode: 'in' | 'inout' | 'out' | 'variadic' | 'table';
+  /** The argument's name as written; absent when PostgreSQL leaves it unnamed. */
+  readonly name?: string;
+  /** The argument type as written, whitespace-normalized; opaque to the model. */
+  readonly type: string;
+  /** The argument's `DEFAULT` expression as written; absent when it has none. */
+  readonly default?: string;
+}
+
+/** A routine's SQL-standard language name, e.g. `sql` or `plpgsql`. */
+export type RoutineLanguage = string;
+
+/** A routine's volatility, normalized to `volatile` when the source omits it. */
+export type RoutineVolatility = 'volatile' | 'stable' | 'immutable';
+
+/** A routine's security mode, normalized to `invoker` when the source omits it. */
+export type RoutineSecurity = 'invoker' | 'definer';
+
+/** A routine's parallel mode, normalized to `unsafe` when the source omits it. */
+export type RoutineParallel = 'unsafe' | 'restricted' | 'safe';
+
+/**
+ * One source form the importer refused by name rather than partially modeling: an
+ * `unsupportedForms` entry on a routine, trigger, or rule. `form` names the refused DDL form,
+ * `detail` is its exact diagnostic wording, and `position` points at the source. Refused forms
+ * ride on the family-independent `render-refusal` hazard.
+ */
+export type ProgrammableUnsupportedForm = {
+  form: string;
+  detail: string;
+  position: SourcePosition;
+};
+
+/** The `AS` body form of a routine: `AS $$…$$` or `AS 'lib','sym'`, opaque verbatim text. */
+export type RoutineBodyKind = 'as';
+
+/** Identifies a routine: schema, name, and canonical input-argument type strings. */
+export interface RoutineIdentity {
+  readonly schema: string;
+  readonly name: string;
+}
+
+/**
+ * A function or procedure. Identity is `(schema, name, canonical input-argument types)`; argument
+ * names and defaults do not participate. `kind` discriminates functions from procedures in one
+ * array. `body` is opaque verbatim text with `bodyKind: 'as'`. Modeled options are normalized
+ * explicitly to match `pg_get_functiondef`; any other `DefElem` or SQL-standard `sql_body` is a
+ * named `unsupportedForms` refusal. `replace` is a declaration flag only: excluded from structural
+ * equality, never populated by catalog introspection, and serialized only when `true`.
+ */
+export interface Routine extends RoutineIdentity {
+  /** The canonical input-argument types, in declaration order; part of identity. */
+  readonly args: readonly string[];
+  /** Functions and procedures share one model family, discriminated here. */
+  readonly kind: 'function' | 'procedure';
+  /** The routine's parameter descriptors, in declaration order; shape, not identity. */
+  readonly parameters?: readonly RoutineArgument[];
+  /** The opaque verbatim body text. */
+  readonly body: string;
+  /** The only modeled body form: `AS $$…$$` or `AS 'lib','sym'`. */
+  readonly bodyKind: RoutineBodyKind;
+  /** The SQL language name; absent when the source stated none. */
+  readonly language?: RoutineLanguage;
+  /** Volatility, always carried in normalized form. */
+  readonly volatility: RoutineVolatility;
+  /** Whether the routine is `STRICT`; always carried in normalized form. */
+  readonly strict: boolean;
+  /** Security mode, always carried in normalized form. */
+  readonly security: RoutineSecurity;
+  /** Parallel mode, always carried in normalized form. */
+  readonly parallel: RoutineParallel;
+  /** The explicit `COST` value; absent when the source stated none. */
+  readonly cost?: number;
+  /** The explicit `ROWS` value; absent when the source stated none. */
+  readonly rows?: number;
+  /** The explicit `SUPPORT` function name; absent when the source stated none. */
+  readonly support?: string;
+  /** The `SET` options as opaque key → textual value pairs; absent when none were stated. */
+  readonly set?: Readonly<Record<string, string>>;
+  /** Whether the routine is declared `WINDOW`. */
+  readonly window?: boolean;
+  /** Whether the routine is declared `LEAKPROOF`. */
+  readonly leakproof?: boolean;
+  /** The `RETURNS` type as written, whitespace-normalized; absent when there is none. */
+  readonly returnType?: string;
+  /** The routine's role-level object owner, an opaque role name; absent means unstated. */
+  readonly owner?: string;
+  /** The routine's object privileges, in canonical order; absent means unstated. */
+  readonly privileges?: readonly RoutinePrivilege[];
+  /** The routine's PostgreSQL comment, stored verbatim; absent means none. */
+  readonly comment?: string;
+  /** A `CREATE OR REPLACE` declaration flag; not structure, serialized only when true. */
+  readonly replace?: boolean;
+  /** Source DDL forms refused by name rather than partially modeling. */
+  readonly unsupportedForms?: readonly ProgrammableUnsupportedForm[];
+}
+
+/** Identifies a table-targeted trigger or rule: the target table identity and its own name. */
+export interface ProgrammableObjectIdentity {
+  /** The table this object targets, schema-qualified. */
+  readonly table: TableIdentity;
+  /** The trigger or rule's name, as written without quoting. */
+  readonly name: string;
+}
+
+/**
+ * A table-targeted trigger. Only `FOR`/`AFTER`/`BEFORE` row- or statement-level forms on a table
+ * are modeled; `INSTEAD OF` and view-targeted triggers are refused by name. A change is a
+ * drop-and-create pair, never an in-place replace. Triggers carry a comment only; GRANT/ALTER
+ * OWNER on them stay named skips.
+ */
+export interface Trigger extends ProgrammableObjectIdentity {
+  /** The declared timing relative to the triggering event. */
+  readonly timing: 'before' | 'after' | 'instead of';
+  /** The events that fire the trigger, in declaration order. */
+  readonly events: readonly ('insert' | 'update' | 'delete' | 'truncate')[];
+  /** `ROW` or `STATEMENT`; absent when the source stated neither (PostgreSQL defaults to STATEMENT). */
+  readonly level?: 'row' | 'statement';
+  /** The routine the trigger calls, schema-qualified, as declared by `funcname`. */
+  readonly function: TableIdentity;
+  /** The `UPDATE OF` column list; absent when the trigger fires on any update. */
+  readonly columns?: readonly string[];
+  /** The `WHEN` condition as opaque, whitespace-normalized text; absent when none. */
+  readonly when?: string;
+  /** Whether the trigger is declared `CONSTRAINT`; absent means not. */
+  readonly constraint?: boolean;
+  /** The trigger's PostgreSQL comment, stored verbatim; absent means none. */
+  readonly comment?: string;
+  /** Source DDL forms refused by name rather than partially modeling. */
+  readonly unsupportedForms?: readonly ProgrammableUnsupportedForm[];
+}
+
+/**
+ * A table-targeted rewrite rule. Only `DO NOTHING` rules (empty actions) are modeled; any rule
+ * with actions is refused by name with a typed diagnostic. Rules emit `CREATE OR REPLACE RULE`
+ * for a same-identity change and drop-and-create on identity change. Rules carry a comment only.
+ */
+export interface Rule extends ProgrammableObjectIdentity {
+  /** The event the rule fires on: `SELECT`, `INSERT`, `UPDATE`, or `DELETE`. */
+  readonly event: 'select' | 'insert' | 'update' | 'delete';
+  /** Whether the rule is declared `ALSO`; absent means it was declared `INSTEAD`. */
+  readonly also?: boolean;
+  /** The rule's `WHERE` condition as opaque, whitespace-normalized text; absent when none. */
+  readonly where?: string;
+  /** The rule's PostgreSQL comment, stored verbatim; absent means none. */
+  readonly comment?: string;
+  /** Source DDL forms refused by name rather than partially modeling. */
+  readonly unsupportedForms?: readonly ProgrammableUnsupportedForm[];
+}
+
 /** Identifies a table in the model: the schema-qualified name, e.g. `public.users`. */
 export interface TableIdentity {
   /** The namespace that qualifies the table, e.g. `public`. */
@@ -152,6 +316,12 @@ export interface Model {
    * means the source declared none. Default privileges are not part of any entity's identity.
    */
   readonly defaultPrivileges?: readonly DefaultPrivilege[];
+  /** Functions and procedures in canonical identity order; absent means none were declared. */
+  readonly routines?: readonly Routine[];
+  /** Table-targeted triggers in canonical identity order; absent means none were declared. */
+  readonly triggers?: readonly Trigger[];
+  /** Table-targeted `DO NOTHING` rules in canonical identity order; absent means none. */
+  readonly rules?: readonly Rule[];
 }
 
 /**

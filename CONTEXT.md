@@ -119,7 +119,7 @@ A column's explicit compression method: `pglz` or `lz4`. Absent means the type's
 _Avoid_: codec, encoding
 
 **Comment**:
-Descriptive text PostgreSQL stores on a modeled entity — a table, column, sequence, view, materialized view, primary key, unique/check/foreign-key/exclusion constraint, index, extension, identity column, or view output column — carried verbatim as the entity's `comment`, plus the text on a column's named not-null constraint, carried as the same column's `notNullComment`. An identity column's comment is the description stored on its **Identity sequence**, and a view output column's is its `col_description`; both use the same verbatim/absent posture as every other comment slot. The not-null surface is the same **Comment**, not a new entity: it travels as a `not-null` `CommentTarget` variant and renders against the column's **Not-null constraint name** or the name synthesized when a generated one was stripped. Absent means no comment; the empty string is not a model value, because `COMMENT … IS ''` removes a comment exactly as `IS NULL` does. A comment is never identity or structure, so a comment-only change never recreates the object it describes. Identity and view output-column comments are modeled and catalog-read but are not yet diffed or rendered by `compare` or `plan`.
+Descriptive text PostgreSQL stores on a modeled entity — a table, column, sequence, view, materialized view, primary key, unique/check/foreign-key/exclusion constraint, index, extension, identity column, view output column, routine, trigger, or rule — carried verbatim as the entity's `comment`, plus the text on a column's named not-null constraint, carried as the same column's `notNullComment`. An identity column's comment is the description stored on its **Identity sequence**, and a view output column's is its `col_description`; both use the same verbatim/absent posture as every other comment slot. The not-null surface is the same **Comment**, not a new entity: it travels as a `not-null` `CommentTarget` variant and renders against the column's **Not-null constraint name** or the name synthesized when a generated one was stripped. Absent means no comment; the empty string is not a model value, because `COMMENT … IS ''` removes a comment exactly as `IS NULL` does. A comment is never identity or structure, so a comment-only change never recreates the object it describes. Identity and view output-column comments are modeled and catalog-read but are not yet diffed or rendered by `compare` or `plan`.
 _Avoid_: description, annotation, docstring, metadata
 
 **Table persistence**:
@@ -233,6 +233,18 @@ _Avoid_: plugin, module, package
 **Built-in extension**:
 An extension created by `initdb` rather than installed by a user, identified by a `pg_extension.oid` below `FirstNormalObjectId` (16384). A dump never recreates one, so the model never carries one, and the catalog read excludes them by the same rule.
 _Avoid_: system extension, default extension
+
+**Routine**:
+A function or procedure stored in the model, identified by its schema, name, and the canonical types of its input arguments, with `kind: 'function' | 'procedure'` as a discriminator. Its body is opaque verbatim text and its modeled options are normalized explicitly; a routine a dump declares `CREATE OR REPLACE` carries a `replace` declaration flag that is excluded from structural identity. Routines carry owner, privileges, and **Comment**. The canonical argument spelling is resolved through the parser's canonical type names and is shared by DROP, COMMENT ON, and golden output.
+_Avoid_: function, procedure, stored procedure, UDF
+
+**Trigger**:
+A named object attached to a modeled table, identified by the table's schema and name together with the trigger's name. Table-targeted triggers are modeled; `INSTEAD OF` and view-targeted triggers are refused by name in this slice, and a view-target identity is deferred. A trigger carries **Comment** and depends on its table and its declared **Routine**. A change is a drop and create, never an in-place replace.
+_Avoid_: event, hook, callback
+
+**Rule**:
+A named rewrite rule attached to a modeled table, identified by the table's schema and name together with the rule's name. Only `DO NOTHING` rules (empty actions) are modeled; rules with actions are refused by name with a typed diagnostic, and canonical action text is deferred. A `DO NOTHING` rule carries **Comment** and depends on its table alone.
+_Avoid_: policy, rewrite, view rule
 
 ### Crossing the boundary
 

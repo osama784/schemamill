@@ -4281,3 +4281,153 @@ test('resolveWorkspace rejects zero-based source positions with a named JSON pat
     assert.equal(diagnostic.message, message, reason);
   }
 });
+
+/** A model with one routine, one trigger, and one rule, each exercising its optionals. */
+function programmableModel(): Model {
+  return {
+    tables: [],
+    sequences: [],
+    views: [],
+    extensions: [],
+    routines: [
+      {
+        schema: 'public',
+        name: 'add',
+        args: ['integer', 'integer'],
+        kind: 'function',
+        parameters: [
+          { mode: 'in', name: 'a', type: 'integer' },
+          { mode: 'in', name: 'b', type: 'integer', default: '1' },
+          { mode: 'out', type: 'integer' },
+        ],
+        body: 'select a + b',
+        bodyKind: 'as',
+        language: 'sql',
+        volatility: 'immutable',
+        strict: true,
+        security: 'definer',
+        parallel: 'safe',
+        cost: 1,
+        rows: 1,
+        support: 'int4pl',
+        set: { search_path: 'public' },
+        window: true,
+        leakproof: true,
+        returnType: 'integer',
+        owner: 'alice',
+        privileges: [
+          {
+            grantee: 'PUBLIC',
+            privileges: ['EXECUTE'],
+            action: 'revoke',
+          },
+          {
+            grantee: 'bob',
+            privileges: 'ALL',
+            action: 'grant',
+          },
+        ],
+        comment: 'adds two integers',
+        unsupportedForms: [
+          {
+            form: 'sql-body',
+            detail: 'SQL-standard function body is not supported',
+            position: { offset: 3, line: 1, column: 4 },
+          },
+        ],
+      },
+      {
+        schema: 'public',
+        name: 'noop',
+        args: [],
+        kind: 'procedure',
+        body: 'select 1',
+        bodyKind: 'as',
+        volatility: 'volatile',
+        strict: false,
+        security: 'invoker',
+        parallel: 'unsafe',
+        replace: true,
+      },
+    ],
+    triggers: [
+      {
+        table: { schema: 'public', name: 'events' },
+        name: 'audit',
+        timing: 'after',
+        events: ['insert', 'update'],
+        level: 'row',
+        function: { schema: 'public', name: 'audit_fn' },
+        columns: ['id'],
+        when: 'new.id > 0',
+        constraint: true,
+        comment: 'audit trigger',
+      },
+    ],
+    rules: [
+      {
+        table: { schema: 'public', name: 'events' },
+        name: 'do_nothing',
+        event: 'insert',
+        also: true,
+        where: 'true',
+        comment: 'rewrite rule',
+      },
+    ],
+  };
+}
+
+test('serializeModel round-trips routines, triggers, and rules through resolveWorkspace', async (t) => {
+  const model = programmableModel();
+  const bytes = serializeModel(model);
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, bytes);
+
+  const resolved = await resolveOk(dir);
+
+  assert.deepStrictEqual(resolved.model, model);
+  assert.equal(serializeModel(resolved.model), bytes);
+});
+
+test('serializeModel omits absent programmable-object arrays and keeps bare model bytes identical', () => {
+  const bare: Model = { tables: [], sequences: [], views: [], extensions: [] };
+  const bytes = serializeModel(bare);
+  assert.equal(bytes.includes('"routines"'), false);
+  assert.equal(bytes.includes('"triggers"'), false);
+  assert.equal(bytes.includes('"rules"'), false);
+  assert.equal(bytes, EMPTY_MODEL_BYTES);
+});
+
+test('serializeModel pins explicit revoke ordering and a replace flag only when true', () => {
+  const model = programmableModel();
+  const payload = JSON.parse(serializeModel(model)) as {
+    routines: Array<{
+      privileges: Array<{ action: string }>;
+      replace?: boolean;
+    }>;
+  };
+  assert.deepStrictEqual(
+    payload.routines[0]!.privileges.map((privilege) => privilege.action),
+    ['revoke', 'grant'],
+  );
+  assert.equal(payload.routines[1]!.replace, true);
+  const noReplace = JSON.parse(
+    serializeModel({
+      ...model,
+      routines: [{ ...model.routines![1]!, replace: false }],
+    }),
+  ) as { routines: Array<{ replace?: boolean }> };
+  assert.equal(noReplace.routines[0]!.replace, undefined);
+});
+
+test('resolveWorkspace fails closed on an unknown programmable-object field', async (t) => {
+  const payload = JSON.parse(serializeModel(programmableModel())) as Record<string, unknown>;
+  (payload.routines as Array<Record<string, unknown>>)[0]!.surprise = true;
+  const dir = await fixtureDir(t);
+  await writeWorkspace(dir, JSON.stringify(payload));
+
+  const diagnostic = await resolveFail(dir);
+
+  assert.equal(diagnostic.code, 'workspace-model-invalid');
+  assert.match(diagnostic.message, /unknown field routines\[0\]\.surprise/);
+});
