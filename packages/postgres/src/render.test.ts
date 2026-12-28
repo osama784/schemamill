@@ -5913,6 +5913,27 @@ test('an explicit comment target clipped to its stored name collides', () => {
   );
 });
 
+test('a non-colliding explicit comment target over 63 bytes renders its name as written', () => {
+  // The guard compares the comment target's 63-byte server form but has no create claim to
+  // collide with, so the renderer emits the model's explicit spelling in full — the residual
+  // named in docs/plans/render-refusal.md (PostgreSQL itself stores only the 63-byte clip).
+  assert.equal(
+    renderSql(
+      planOf(
+        commentStep(
+          {
+            kind: 'index',
+            table: identity('t1'),
+            index: tableIndex(['a'], { name: LONG_COMMENT_NAME }),
+          },
+          'note',
+        ),
+      ),
+    ),
+    ['BEGIN;', `COMMENT ON INDEX public.${LONG_COMMENT_NAME} IS 'note';`, 'COMMIT;', ''].join('\n'),
+  );
+});
+
 test('a baseline-supplied plan treats a comment target as existence, not a collision', () => {
   const baseline = model(table('t1', { indexes: [tableIndex(['a'], { name: 't1_a_idx' })] }));
   assert.equal(

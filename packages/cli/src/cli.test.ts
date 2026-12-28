@@ -1508,6 +1508,52 @@ test('a zero-step plan with an unsupported declaration refuses on plan and DDL e
   assert.equal(exported.code, 1);
 });
 
+test('model-only DDL export with a colliding comment target fires the earlier two-create guard first', async (t) => {
+  // On model-only export the baseline is empty, so every modeled index is a create claim. Two
+  // same-named indexes on different tables therefore trip the earlier two-create guard
+  // (`nameCollisionMessage`) before the comment-target loop; the comment on t1's index would
+  // otherwise collide with t2's create. The comment-target guard's export reachability stays
+  // OPEN — this pin records only that the earlier two-create refusal wins the ordering.
+  const root = await fixtureDir(t);
+  const collided: Model = {
+    tables: [
+      {
+        schema: 'public',
+        name: 't1',
+        columns: [{ name: 'a', type: 'integer', notNull: false }],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [{ name: 'shared_idx', unique: false, columns: ['a'], comment: 'note' }],
+        policies: [],
+      },
+      {
+        schema: 'public',
+        name: 't2',
+        columns: [{ name: 'b', type: 'integer', notNull: false }],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [{ name: 'shared_idx', unique: false, columns: ['b'] }],
+        policies: [],
+      },
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  };
+  await writeWorkspaceModel(root, serializeModel(collided));
+
+  const result = await runCli('export', '--format', 'ddl', { cwd: root });
+
+  assert.equal(result.stdout, '', 'no artifact written');
+  assert.equal(
+    result.stderr,
+    'schemamill: refusing to render: index creates on public.t2 would share the name "shared_idx": an index named "shared_idx" on (a) and an index named "shared_idx" on (b)\n',
+  );
+  assert.equal(result.code, 1, 'exit 1');
+});
+
 test('export --format json and markdown cannot refuse a declared workspace and stay byte-identical', async (t) => {
   // The markdown fixture carries a named NOT NULL, an explicit compression, and a NOT ENFORCED
   // check; both projections return before rendering, so neither can refuse at any target.
