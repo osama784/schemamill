@@ -14,6 +14,7 @@ import type {
   Plan,
   Policy,
   PrimaryKey,
+  Routine,
   Step,
   Table,
   TableChange,
@@ -1544,6 +1545,19 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
       },
     },
   ],
+  [
+    'function public.f(integer)',
+    {
+      kind: 'routine',
+      routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+    },
+  ],
+  [
+    'procedure public.p()',
+    { kind: 'routine', routine: { schema: 'public', name: 'p', args: [], kind: 'procedure' } },
+  ],
+  ['trigger public.users.tg', { kind: 'trigger', trigger: { table: users, name: 'tg' } }],
+  ['rule public.users.r', { kind: 'rule', rule: { table: users, name: 'r' } }],
 ];
 
 /** One `comment-changed` change, omitting the absent sides so `(none)` can print. */
@@ -2370,4 +2384,277 @@ test('partition refusals print the marker detail and the standalone detach mode'
       '',
     ].join('\n'),
   );
+});
+
+test('refusal steps spell every target family raw, without SQL quoting', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 2, line: 3, column: 4 },
+  };
+  const steps: Step[] = [
+    { kind: 'refuse-unsupported-form', identity: { schema: 'app', name: 'child' }, ...marker },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'app', name: 'calculate' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: {
+        kind: 'trigger',
+        trigger: { table: { schema: 'app', name: 'child' }, name: 'audit' },
+      },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: {
+        kind: 'rule',
+        rule: { table: { schema: 'app', name: 'child' }, name: 'rewrite' },
+      },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'app', name: 'odd name' } },
+      ...marker,
+    },
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+  assert.equal(
+    formatPlan({ steps, groups: [{ start: 0, end: steps.length, transactional: true }] }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ` 1. ${'refuse-unsupported-form'.padEnd(width)}  app.child: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 2. ${'refuse-unsupported-form'.padEnd(width)}  app.calculate: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 3. ${'refuse-unsupported-form'.padEnd(width)}  app.child.audit: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 4. ${'refuse-unsupported-form'.padEnd(width)}  app.child.rewrite: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 5. ${'refuse-unsupported-form'.padEnd(width)}  app.odd name: refused sql_body at line 3: SQL-standard body is not modeled`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('refused-form hazards label every target family by its own identity key', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 2, line: 3, column: 4 },
+  };
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: { schema: 'app', name: 'child' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', routine: { schema: 'app', name: 'calculate' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: {
+        kind: 'refused-form',
+        trigger: { table: { schema: 'app', name: 'child' }, name: 'audit' },
+        ...marker,
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 3,
+      entity: {
+        kind: 'refused-form',
+        rule: { table: { schema: 'app', name: 'child' }, name: 'rewrite' },
+        ...marker,
+      },
+    },
+  ];
+  assert.equal(
+    formatHazards(hazards),
+    [
+      'Hazards:',
+      '  step 1 render-refusal app.child: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 2 render-refusal app.calculate: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 3 render-refusal app.child.audit: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 4 render-refusal app.child.rewrite: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '',
+    ].join('\n'),
+  );
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+): Routine => ({
+  schema: 'public',
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+test('routine, trigger, and rule changes print their family lines and fields', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const changes: readonly Change[] = [
+    { kind: 'routine-added', routine: routine('f', { args: ['integer'], language: 'sql' }) },
+    { kind: 'routine-removed', routine: routine('gone') },
+    {
+      kind: 'routine-changed',
+      routine: routineRef,
+      changes: [
+        { field: 'body', before: '$$ SELECT 1 $$', after: '$$ SELECT 2 $$' },
+        { field: 'owner', before: 'old', after: 'new' },
+      ],
+      before: routine('f', { args: ['integer'], owner: 'old' }),
+      after: routine('f', { args: ['integer'], body: '$$ SELECT 2 $$', owner: 'new' }),
+    },
+    {
+      kind: 'trigger-changed',
+      trigger: { table: users, name: 'tg' },
+      changes: [{ field: 'timing', before: 'after', after: 'before' }],
+      before: {
+        table: users,
+        name: 'tg',
+        timing: 'after',
+        events: ['insert'],
+        function: { schema: 'public', name: 'f' },
+      },
+      after: {
+        table: users,
+        name: 'tg',
+        timing: 'before',
+        events: ['insert'],
+        function: { schema: 'public', name: 'f' },
+      },
+    },
+    {
+      kind: 'rule-changed',
+      rule: { table: users, name: 'r' },
+      changes: [{ field: 'where', before: undefined, after: 'true' }],
+      before: { table: users, name: 'r', event: 'select' },
+      after: { table: users, name: 'r', event: 'select', where: 'true' },
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '+ function public.f(integer)',
+      '    returns (none)',
+      '    parameters (none)',
+      '    language sql, volatility volatile, strict false, security invoker, parallel unsafe',
+      '    body $$ SELECT 1 $$',
+      '',
+      '- function public.gone()',
+      '    returns (none)',
+      '    parameters (none)',
+      '    language (none), volatility volatile, strict false, security invoker, parallel unsafe',
+      '    body $$ SELECT 1 $$',
+      '',
+      '~ function public.f(integer)',
+      '    body $$ SELECT 1 $$ → $$ SELECT 2 $$',
+      '    owner old → new',
+      '',
+      '~ trigger public.users.tg',
+      '    timing after → before',
+      '',
+      '~ rule public.users.r',
+      '    where (none) → true',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('routine privilege changes print their grant or revoke action', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const changes: readonly Change[] = [
+    {
+      kind: 'routine-changed',
+      routine: routineRef,
+      changes: [
+        {
+          field: 'privileges',
+          before: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+          after: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+        },
+      ],
+      before: routine('f', {
+        args: ['integer'],
+        privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+      }),
+      after: routine('f', {
+        args: ['integer'],
+        privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+      }),
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ function public.f(integer)',
+      '    privileges [grant PUBLIC: EXECUTE] → [revoke PUBLIC: EXECUTE]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('programmable plan steps print their payloads and privilege objects', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const plan: Plan = {
+    steps: [
+      { kind: 'create-routine', routine: routine('f', { args: ['integer'] }) },
+      { kind: 'drop-routine', routine: routineRef },
+      {
+        kind: 'create-trigger',
+        trigger: {
+          table: users,
+          name: 'tg',
+          timing: 'after',
+          events: ['insert'],
+          function: { schema: 'public', name: 'f' },
+        },
+      },
+      { kind: 'drop-trigger', trigger: { table: users, name: 'tg' } },
+      { kind: 'create-rule', rule: { table: users, name: 'r', event: 'select', also: true } },
+      { kind: 'drop-rule', rule: { table: users, name: 'r' } },
+      { kind: 'alter-owner', object: { kind: 'routine', routine: routineRef }, owner: 'app' },
+      {
+        kind: 'grant',
+        object: { kind: 'routine', routine: routineRef },
+        grant: { grantee: 'reader', privileges: ['EXECUTE'] },
+      },
+      {
+        kind: 'revoke',
+        object: { kind: 'routine', routine: routineRef },
+        grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] },
+      },
+    ],
+    groups: [{ start: 0, end: 9, transactional: true }],
+  };
+
+  const lines = formatPlan(plan).split('\n');
+  assert.equal(lines[0], '9 steps in one transaction:');
+  assert.equal(lines[1], ' 1. create-routine  public.f(integer)');
+  assert.equal(lines[2], ' 2. drop-routine    public.f(integer)');
+  assert.equal(
+    lines[3],
+    ' 3. create-trigger  public.users.tg: after insert on public.users execute function public.f()',
+  );
+  assert.equal(lines[4], ' 4. drop-trigger    public.users.tg');
+  assert.equal(lines[5], ' 5. create-rule     public.users.r: on select do also nothing');
+  assert.equal(lines[6], ' 6. drop-rule       public.users.r');
+  assert.equal(lines[7], ' 7. alter-owner     function public.f(integer): owner app');
+  assert.equal(lines[8], ' 8. grant           function public.f(integer): grant reader: EXECUTE');
+  assert.equal(lines[9], ' 9. revoke          function public.f(integer): revoke PUBLIC: EXECUTE');
 });

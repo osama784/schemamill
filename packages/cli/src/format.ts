@@ -24,15 +24,25 @@ import type {
   Plan,
   Policy,
   PrimaryKey,
+  ProgrammableObjectIdentity,
+  Routine,
+  RoutineArgument,
+  RoutineFieldChange,
+  RoutinePrivilege,
+  RoutineReference,
+  Rule,
+  RuleFieldChange,
   Sequence,
   SequenceFieldChange,
   SequenceOwner,
   Step,
   Table,
   TableChange,
-  TableIdentity,
   TablePersistence,
+  Trigger,
+  TriggerFieldChange,
   UnsupportedDeclarationForm,
+  UnsupportedFormTarget,
   UniqueConstraint,
   View,
   ViewFieldChange,
@@ -191,11 +201,26 @@ function formatEntity(entity: HazardEntity): string {
     case 'unsupported-declaration':
       return entity.table === undefined ? entity.schema : `${entity.schema}.${entity.table}`;
     case 'refused-form':
+      return formatRefusedFormIdentity(entity);
     case 'partition-detach':
       return formatIdentity(entity.table);
     default:
       return assertNever(entity, 'HazardEntity');
   }
+}
+
+/**
+ * A refused form's target in the raw CLI spelling: no SQL quoting, exactly as stored.
+ * `schema.name` for a table or routine, `table.name` for a trigger or rule.
+ */
+function formatRefusedFormIdentity(
+  entity: Extract<HazardEntity, { kind: 'refused-form' }>,
+): string {
+  if ('table' in entity) return formatIdentity(entity.table);
+  if ('routine' in entity) return formatIdentity(entity.routine);
+  if ('trigger' in entity) return `${formatIdentity(entity.trigger.table)}.${entity.trigger.name}`;
+  if ('rule' in entity) return `${formatIdentity(entity.rule.table)}.${entity.rule.name}`;
+  return assertNever(entity, 'RefusedFormIdentity');
 }
 
 /** A partitioning descriptor as `strategy (key, …)` or `none`. */
@@ -226,8 +251,8 @@ function formatBound(bound: NonNullable<Table['partitionOf']>['bound']): string 
   }
 }
 
-/** A refused partition or inheritance form's compact name. */
-function formatRefusedForm(form: 'like' | 'inherits' | 'alter-partition-by'): string {
+/** A refused form's compact name; a form with no special spelling prints as stored. */
+function formatRefusedForm(form: string): string {
   switch (form) {
     case 'like':
       return 'LIKE';
@@ -235,6 +260,8 @@ function formatRefusedForm(form: 'like' | 'inherits' | 'alter-partition-by'): st
       return 'INHERITS';
     case 'alter-partition-by':
       return 'ALTER TABLE … PARTITION BY';
+    default:
+      return form;
   }
 }
 
@@ -357,6 +384,24 @@ function formatChange(change: Change): string {
       return formatExtension('-', change.extension);
     case 'extension-changed':
       return formatExtensionChange(change.extension, change.changes);
+    case 'routine-added':
+      return formatRoutine('+', change.routine);
+    case 'routine-removed':
+      return formatRoutine('-', change.routine);
+    case 'routine-changed':
+      return formatRoutineChange(change.routine, change.changes);
+    case 'trigger-added':
+      return formatTrigger('+', change.trigger);
+    case 'trigger-removed':
+      return formatTrigger('-', change.trigger);
+    case 'trigger-changed':
+      return formatTriggerChange(change.trigger, change.changes);
+    case 'rule-added':
+      return formatRule('+', change.rule);
+    case 'rule-removed':
+      return formatRule('-', change.rule);
+    case 'rule-changed':
+      return formatRuleChange(change.rule, change.changes);
     case 'default-privileges-changed': {
       const afterScopes = new Set(change.after.map(defaultPrivilegeScopeKey));
       return [
@@ -645,7 +690,7 @@ function formatStep(step: Step): string {
     case 'alter-partitioning':
       return `${formatIdentity(step.table)}: partitioning ${formatPartition(step.partition)}`;
     case 'refuse-unsupported-form':
-      return `${formatIdentity(step.identity)}: refused ${formatRefusedForm(step.form)} at line ${step.position.line}: ${step.detail}`;
+      return `${formatUnsupportedFormTarget(step.identity)}: refused ${formatRefusedForm(step.form)} at line ${step.position.line}: ${step.detail}`;
     case 'add-identity':
     case 'drop-identity':
       return `${formatIdentity(step.table)}.${step.name}`;
@@ -695,6 +740,18 @@ function formatStep(step: Step): string {
       return step.extension.name;
     case 'alter-extension':
       return `${step.extension.name}: ${step.fields.map(formatExtensionField).join(', ')}`;
+    case 'create-routine':
+      return `${formatRoutineSignature(step.routine)}${step.replace === true ? ' (replace)' : ''}`;
+    case 'drop-routine':
+      return formatRoutineSignature(step.routine);
+    case 'create-trigger':
+      return `${formatProgrammableIdentity(step.trigger)}: ${step.trigger.timing} ${step.trigger.events.join(' or ')} on ${formatIdentity(step.trigger.table)} execute function ${formatIdentity(step.trigger.function)}()`;
+    case 'drop-trigger':
+      return formatProgrammableIdentity(step.trigger);
+    case 'create-rule':
+      return `${formatProgrammableIdentity(step.rule)}: on ${step.rule.event} do ${step.rule.also === true ? 'also' : 'instead'} nothing${step.replace === true ? ' (replace)' : ''}`;
+    case 'drop-rule':
+      return formatProgrammableIdentity(step.rule);
     case 'create-view':
     case 'replace-view':
     case 'drop-view':
@@ -722,9 +779,21 @@ function formatGrant(grant: Grant): string {
   return `${grant.grantee}${columns}: ${privileges}${option}`;
 }
 
-/** The table or sequence a privilege step addresses. */
+/** One routine privilege with its explicit action: `grant` or `revoke`, then the grant. */
+function formatRoutinePrivilege(privilege: RoutinePrivilege): string {
+  return `${privilege.action} ${formatGrant(privilege)}`;
+}
+
+/** The table, sequence, or routine a privilege step addresses. */
 function formatPrivilegeObject(object: ObjectPrivilegeTarget): string {
-  return `${object.kind} ${formatIdentity(object.kind === 'table' ? object.table : object.sequence)}`;
+  switch (object.kind) {
+    case 'table':
+      return `table ${formatIdentity(object.table)}`;
+    case 'sequence':
+      return `sequence ${formatIdentity(object.sequence)}`;
+    case 'routine':
+      return `${object.routine.kind} ${formatRoutineSignature(object.routine)}`;
+  }
 }
 
 /** A default-privilege scope identity, for pairing before and after scopes in the text report. */
@@ -748,8 +817,26 @@ function formatDefaultPrivilege(privilege: DefaultPrivilege): string {
 }
 
 /** `schema.name`, exactly as stored; no SQL quoting. */
-function formatIdentity(identity: TableIdentity): string {
+function formatIdentity(identity: { readonly schema: string; readonly name: string }): string {
   return `${formatPresent(identity.schema)}.${formatPresent(identity.name)}`;
+}
+
+/**
+ * A refusal target in the raw CLI spelling: no SQL quoting, exactly as stored. The table variant
+ * is `schema.name`; a routine is `schema.name`, and a trigger or rule is `table.name`.
+ */
+function formatUnsupportedFormTarget(target: UnsupportedFormTarget): string {
+  if (!('kind' in target)) return formatIdentity(target);
+  switch (target.kind) {
+    case 'routine':
+      return formatIdentity(target.routine);
+    case 'trigger':
+      return `${formatIdentity(target.trigger.table)}.${target.trigger.name}`;
+    case 'rule':
+      return `${formatIdentity(target.rule.table)}.${target.rule.name}`;
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
 }
 
 /**
@@ -970,6 +1057,218 @@ function formatExtensionField(field: ExtensionFieldChange): string {
   }
 }
 
+/** A routine's signature as the CLI prints it: `schema.name(arg, …)`. */
+function formatRoutineSignature(routine: RoutineReference): string {
+  return `${formatIdentity(routine)}(${routine.args.join(', ')})`;
+}
+
+/** One routine parameter as `mode name type [DEFAULT …]`. */
+function formatRoutineArgument(argument: RoutineArgument): string {
+  const name = argument.name === undefined ? '' : ` ${argument.name}`;
+  const defaultValue = argument.default === undefined ? '' : ` DEFAULT ${argument.default}`;
+  return `${argument.mode}${name} ${argument.type}${defaultValue}`;
+}
+
+/** A parameter list, `(none)` when absent. */
+function formatRoutineArgumentList(parameters: readonly RoutineArgument[] | undefined): string {
+  return parameters === undefined || parameters.length === 0
+    ? '(none)'
+    : parameters.map(formatRoutineArgument).join(', ');
+}
+
+/** A routine's line and its modeled fields, one per line. */
+function formatRoutine(sign: string, routine: Routine): string {
+  const lines = [
+    `${sign} ${routine.kind} ${formatRoutineSignature(routine)}`,
+    `    returns ${formatOptional(routine.returnType)}`,
+    `    parameters ${formatRoutineArgumentList(routine.parameters)}`,
+    `    language ${formatOptional(routine.language)}, volatility ${routine.volatility}, strict ${String(
+      routine.strict,
+    )}, security ${routine.security}, parallel ${routine.parallel}`,
+    `    body ${formatPresent(routine.body)}`,
+  ];
+  for (const key of Object.keys(routine.set ?? {}).sort()) {
+    lines.push(`    set ${key} = ${routine.set![key]!}`);
+  }
+  if (routine.owner !== undefined) lines.push(`    owner ${formatPresent(routine.owner)}`);
+  for (const privilege of routine.privileges ?? []) {
+    lines.push(`    ${formatRoutinePrivilege(privilege)}`);
+  }
+  for (const form of routine.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A changed routine: the signature line, then one line per differing field. */
+function formatRoutineChange(
+  routine: RoutineReference,
+  changes: readonly RoutineFieldChange[],
+): string {
+  const lines = [`~ ${routine.kind} ${formatRoutineSignature(routine)}`];
+  for (const field of changes) lines.push(`    ${formatRoutineField(field)}`);
+  return lines.join('\n');
+}
+
+/** One changed routine field; an absent side prints `(none)`. */
+function formatRoutineField(field: RoutineFieldChange): string {
+  switch (field.field) {
+    case 'kind':
+      return `kind ${field.before} → ${field.after}`;
+    case 'parameters':
+      return `parameters ${formatRoutineArgumentList(field.before)} → ${formatRoutineArgumentList(
+        field.after,
+      )}`;
+    case 'body':
+      return `body ${formatPresent(field.before)} → ${formatPresent(field.after)}`;
+    case 'bodyKind':
+      return `body kind ${field.before} → ${field.after}`;
+    case 'language':
+      return `language ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'volatility':
+      return `volatility ${field.before} → ${field.after}`;
+    case 'strict':
+      return `strict ${String(field.before)} → ${String(field.after)}`;
+    case 'security':
+      return `security ${field.before} → ${field.after}`;
+    case 'parallel':
+      return `parallel ${field.before} → ${field.after}`;
+    case 'cost':
+      return `cost ${formatOptional(String(field.before))} → ${formatOptional(String(field.after))}`;
+    case 'rows':
+      return `rows ${formatOptional(String(field.before))} → ${formatOptional(String(field.after))}`;
+    case 'support':
+      return `support ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'set':
+      return `set ${formatStorageParameters(field.before ?? {})} → ${formatStorageParameters(
+        field.after ?? {},
+      )}`;
+    case 'window':
+      return `window ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(field.after)}`;
+    case 'leakproof':
+      return `leakproof ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(
+        field.after,
+      )}`;
+    case 'returnType':
+      return `returns ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'owner':
+      return `owner ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'privileges':
+      return (
+        `privileges [${(field.before ?? []).map(formatRoutinePrivilege).join(', ')}] → ` +
+        `[${(field.after ?? []).map(formatRoutinePrivilege).join(', ')}]`
+      );
+  }
+}
+
+/** A trigger or rule identity as the CLI prints it: `table.name`. */
+function formatProgrammableIdentity(identity: ProgrammableObjectIdentity): string {
+  return `${formatIdentity(identity.table)}.${identity.name}`;
+}
+
+/** A trigger's line and its definition fields. */
+function formatTrigger(sign: string, trigger: Trigger): string {
+  const lines = [
+    `${sign} trigger ${formatProgrammableIdentity(trigger)}`,
+    `    ${trigger.timing} ${trigger.events.join(' or ')} for each ${
+      trigger.level === 'row' ? 'row' : 'statement'
+    }`,
+    `    execute function ${formatIdentity(trigger.function)}()`,
+  ];
+  if (trigger.columns !== undefined) lines.push(`    update of ${trigger.columns.join(', ')}`);
+  if (trigger.when !== undefined) lines.push(`    when (${trigger.when})`);
+  if (trigger.constraint === true) lines.push('    constraint');
+  if (trigger.comment !== undefined) lines.push(`    comment ${JSON.stringify(trigger.comment)}`);
+  for (const form of trigger.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A changed trigger: the identity line, then one line per differing field. */
+function formatTriggerChange(
+  trigger: ProgrammableObjectIdentity,
+  changes: readonly TriggerFieldChange[],
+): string {
+  const lines = [`~ trigger ${formatProgrammableIdentity(trigger)}`];
+  for (const field of changes) {
+    switch (field.field) {
+      case 'timing':
+        lines.push(`    timing ${field.before} → ${field.after}`);
+        break;
+      case 'events':
+        lines.push(`    events ${field.before.join(' or ')} → ${field.after.join(' or ')}`);
+        break;
+      case 'level':
+        lines.push(`    level ${formatOptional(field.before)} → ${formatOptional(field.after)}`);
+        break;
+      case 'function':
+        lines.push(`    function ${formatIdentity(field.before)} → ${formatIdentity(field.after)}`);
+        break;
+      case 'columns':
+        lines.push(
+          `    columns ${field.before?.join(', ') ?? '(none)'} → ${field.after?.join(', ') ?? '(none)'}`,
+        );
+        break;
+      case 'when':
+        lines.push(`    when ${formatOptional(field.before)} → ${formatOptional(field.after)}`);
+        break;
+      case 'constraint':
+        lines.push(
+          `    constraint ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(
+            field.after,
+          )}`,
+        );
+        break;
+    }
+  }
+  return lines.join('\n');
+}
+
+/** A rule's line and its definition fields. */
+function formatRule(sign: string, rule: Rule): string {
+  const lines = [
+    `${sign} rule ${formatProgrammableIdentity(rule)}`,
+    `    on ${rule.event} do ${rule.also === true ? 'also' : 'instead'} nothing`,
+  ];
+  if (rule.where !== undefined) lines.push(`    where ${rule.where}`);
+  if (rule.comment !== undefined) lines.push(`    comment ${JSON.stringify(rule.comment)}`);
+  for (const form of rule.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A changed rule: the identity line, then one line per differing field. */
+function formatRuleChange(
+  rule: ProgrammableObjectIdentity,
+  changes: readonly RuleFieldChange[],
+): string {
+  const lines = [`~ rule ${formatProgrammableIdentity(rule)}`];
+  for (const field of changes) {
+    switch (field.field) {
+      case 'event':
+        lines.push(`    event ${field.before} → ${field.after}`);
+        break;
+      case 'also':
+        lines.push(
+          `    also ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(field.after)}`,
+        );
+        break;
+      case 'where':
+        lines.push(`    where ${formatOptional(field.before)} → ${formatOptional(field.after)}`);
+        break;
+    }
+  }
+  return lines.join('\n');
+}
+
 /**
  * A comment change: `+` when the target gains a comment, `-` when it loses one, `~` when the
  * text changes. Each side is `JSON.stringify`-quoted so whitespace and escapes stay visible,
@@ -1034,6 +1333,12 @@ function formatCommentTarget(target: CommentTarget): string {
       )}) → ${formatIdentity(target.foreignKey.referencedTable)}`;
     case 'exclusion-constraint':
       return `exclusion constraint ${formatIdentity(target.table)} (${target.exclusionConstraint.elements})`;
+    case 'routine':
+      return `${target.routine.kind} ${formatRoutineSignature(target.routine)}`;
+    case 'trigger':
+      return `trigger ${formatProgrammableIdentity(target.trigger)}`;
+    case 'rule':
+      return `rule ${formatProgrammableIdentity(target.rule)}`;
   }
 }
 

@@ -25,6 +25,9 @@ import type {
   Policy,
   PolicyPhaseRefusal,
   PrimaryKey,
+  Routine,
+  RoutineReference,
+  Rule,
   Sequence,
   SequenceIdentity,
   Step,
@@ -32,6 +35,7 @@ import type {
   TableChange,
   TableIdentity,
   TransactionGroup,
+  Trigger,
   UniqueConstraint,
   View,
   ViewIdentity,
@@ -167,6 +171,38 @@ const TABLE: Table = {
 const TABLE_OWNER: IndexOwner = { kind: 'table', table: TABLE_ID };
 const MATVIEW_OWNER: IndexOwner = { kind: 'materialized-view', view: VIEW_ID };
 
+const ROUTINE: Routine = {
+  schema: 'public',
+  name: 'f',
+  args: ['integer'],
+  kind: 'function',
+  parameters: [{ mode: 'in', name: 'a', type: 'integer' }],
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  language: 'plpgsql',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  owner: 'postgres',
+  privileges: [{ ...GRANT, action: 'grant' }],
+  comment: 'a routine',
+};
+const ROUTINE_REF: RoutineReference = {
+  schema: 'public',
+  name: 'f',
+  args: ['integer'],
+  kind: 'function',
+};
+const TRIGGER: Trigger = {
+  table: TABLE_ID,
+  name: 'tg',
+  timing: 'after',
+  events: ['insert'],
+  function: { schema: 'public', name: 'f' },
+};
+const RULE: Rule = { table: TABLE_ID, name: 'r', event: 'select', also: true, where: 'true' };
+
 const COMMENT_TARGETS: readonly CommentTarget[] = [
   { kind: 'table', table: TABLE_ID },
   { kind: 'column', table: TABLE_ID, column: 'id' },
@@ -188,6 +224,9 @@ const COMMENT_TARGETS: readonly CommentTarget[] = [
     exclusionConstraint: EXCLUSION_CONSTRAINT,
   },
   { kind: 'foreign-key', table: TABLE_ID, foreignKey: FOREIGN_KEY },
+  { kind: 'routine', routine: ROUTINE_REF },
+  { kind: 'trigger', trigger: { table: TABLE_ID, name: 'tg' } },
+  { kind: 'rule', rule: { table: TABLE_ID, name: 'r' } },
 ];
 
 /** One instance of every `TableChange` kind, inside a single `table-changed` change. */
@@ -307,6 +346,41 @@ const CHANGES: readonly Change[] = [
     extension: EXTENSION_ID,
     changes: [{ field: 'schema', before: 'public', after: 'extensions' }],
   },
+  { kind: 'routine-added', routine: ROUTINE },
+  { kind: 'routine-removed', routine: ROUTINE },
+  {
+    kind: 'routine-changed',
+    routine: ROUTINE_REF,
+    changes: [
+      { field: 'body', before: '$$ SELECT 1 $$', after: '$$ SELECT 2 $$' },
+      { field: 'owner', before: 'postgres', after: 'app' },
+      {
+        field: 'privileges',
+        before: [{ ...GRANT, action: 'grant' }],
+        after: [{ ...GRANT, action: 'revoke' }],
+      },
+    ],
+    before: ROUTINE,
+    after: ROUTINE,
+  },
+  { kind: 'trigger-added', trigger: TRIGGER },
+  { kind: 'trigger-removed', trigger: TRIGGER },
+  {
+    kind: 'trigger-changed',
+    trigger: { table: TABLE_ID, name: 'tg' },
+    changes: [{ field: 'timing', before: 'after', after: 'before' }],
+    before: TRIGGER,
+    after: { ...TRIGGER, timing: 'before' },
+  },
+  { kind: 'rule-added', rule: RULE },
+  { kind: 'rule-removed', rule: RULE },
+  {
+    kind: 'rule-changed',
+    rule: { table: TABLE_ID, name: 'r' },
+    changes: [{ field: 'where', before: 'true', after: 'false' }],
+    before: RULE,
+    after: { ...RULE, where: 'false' },
+  },
   ...COMMENT_TARGETS.map((target): Change => ({
     kind: 'comment-changed',
     target,
@@ -401,6 +475,12 @@ const STEPS: readonly Step[] = [
     fields: [{ field: 'schema', before: 'public', after: 'extensions' }],
   },
   { kind: 'drop-extension', extension: EXTENSION_ID },
+  { kind: 'create-routine', routine: ROUTINE, replace: true },
+  { kind: 'drop-routine', routine: ROUTINE_REF },
+  { kind: 'create-trigger', trigger: TRIGGER },
+  { kind: 'drop-trigger', trigger: { table: TABLE_ID, name: 'tg' } },
+  { kind: 'create-rule', rule: RULE, replace: true },
+  { kind: 'drop-rule', rule: { table: TABLE_ID, name: 'r' } },
   { kind: 'create-view', view: VIEW },
   { kind: 'drop-view', view: VIEW_ID, materialized: true },
   { kind: 'replace-view', view: VIEW },
@@ -411,6 +491,7 @@ const STEPS: readonly Step[] = [
   },
   { kind: 'grant', object: { kind: 'table', table: TABLE_ID }, grant: GRANT },
   { kind: 'revoke', object: { kind: 'sequence', sequence: SEQUENCE_ID }, grant: GRANT },
+  { kind: 'grant', object: { kind: 'routine', routine: ROUTINE_REF }, grant: GRANT },
   { kind: 'alter-default-privileges', privilege: DEFAULT_PRIVILEGE },
   ...COMMENT_TARGETS.map((target): Step => ({ kind: 'comment', target, text: 'a comment' })),
 ];
@@ -607,6 +688,15 @@ const CHANGE_KEYS: Record<Change['kind'], readonly string[]> = {
   'extension-added': ['kind', 'extension'],
   'extension-removed': ['kind', 'extension'],
   'extension-changed': ['kind', 'extension', 'changes'],
+  'routine-added': ['kind', 'routine'],
+  'routine-removed': ['kind', 'routine'],
+  'routine-changed': ['kind', 'routine', 'changes', 'before', 'after'],
+  'trigger-added': ['kind', 'trigger'],
+  'trigger-removed': ['kind', 'trigger'],
+  'trigger-changed': ['kind', 'trigger', 'changes', 'before', 'after'],
+  'rule-added': ['kind', 'rule'],
+  'rule-removed': ['kind', 'rule'],
+  'rule-changed': ['kind', 'rule', 'changes', 'before', 'after'],
   'default-privileges-changed': ['kind', 'before', 'after'],
   'comment-changed': ['kind', 'target', 'before?', 'after?'],
 };
@@ -689,6 +779,12 @@ const STEP_KEYS: Record<Step['kind'], readonly string[]> = {
   'create-extension': ['kind', 'extension'],
   'alter-extension': ['kind', 'extension', 'fields'],
   'drop-extension': ['kind', 'extension'],
+  'create-routine': ['kind', 'routine', 'replace?'],
+  'drop-routine': ['kind', 'routine'],
+  'create-trigger': ['kind', 'trigger'],
+  'drop-trigger': ['kind', 'trigger'],
+  'create-rule': ['kind', 'rule', 'replace?'],
+  'drop-rule': ['kind', 'rule'],
   'create-view': ['kind', 'view'],
   'drop-view': ['kind', 'view', 'materialized'],
   'replace-view': ['kind', 'view'],
@@ -799,6 +895,9 @@ const COMMENT_TARGET_KEYS: Record<CommentTarget['kind'], readonly string[]> = {
   'check-constraint': ['kind', 'table', 'checkConstraint'],
   'exclusion-constraint': ['kind', 'table', 'exclusionConstraint'],
   'foreign-key': ['kind', 'table', 'foreignKey'],
+  routine: ['kind', 'routine'],
+  trigger: ['kind', 'trigger'],
+  rule: ['kind', 'rule'],
 };
 
 const HAZARD_ENTITY_KEYS: Record<HazardEntity['kind'], readonly string[]> = {
@@ -808,7 +907,7 @@ const HAZARD_ENTITY_KEYS: Record<HazardEntity['kind'], readonly string[]> = {
   table: ['kind', 'table'],
   'name-collision': ['kind', 'scope', 'schema', 'table?', 'names'],
   'unsupported-declaration': ['kind', 'schema', 'table?', 'declaration', 'targetVersion', 'floor'],
-  'refused-form': ['kind', 'table', 'form', 'detail', 'position'],
+  'refused-form': ['kind', 'table?', 'routine?', 'trigger?', 'rule?', 'form', 'detail', 'position'],
   'partition-detach': ['kind', 'table', 'mode'],
 };
 
@@ -820,6 +919,7 @@ const INDEX_OWNER_KEYS: Record<IndexOwner['kind'], readonly string[]> = {
 const PRIVILEGE_OBJECT_KEYS: Record<string, readonly string[]> = {
   table: ['kind', 'table'],
   sequence: ['kind', 'sequence'],
+  routine: ['kind', 'routine'],
 };
 
 const DIAGNOSTIC_KEYS: Record<Diagnostic['kind'], readonly string[]> = {
@@ -881,6 +981,9 @@ const ALLOWED_KEYS = new Set<string>([
   'sequences',
   'views',
   'extensions',
+  'routines',
+  'triggers',
+  'rules',
   'diagnostics',
   'result',
   'changes',
@@ -941,6 +1044,9 @@ const ALLOWED_KEYS = new Set<string>([
   'notNullComment',
   'default',
   'identity',
+  'routine',
+  'trigger',
+  'rule',
   'collation',
   'storage',
   'compression',
@@ -1025,6 +1131,32 @@ const ALLOWED_KEYS = new Set<string>([
   'floor',
   'value',
   'text',
+  // Programmable objects
+  'args',
+  'parameters',
+  'body',
+  'bodyKind',
+  'language',
+  'volatility',
+  'strict',
+  'security',
+  'parallel',
+  'cost',
+  'rows',
+  'support',
+  'window',
+  'leakproof',
+  'returnType',
+  'timing',
+  'events',
+  'level',
+  'function',
+  'when',
+  'constraint',
+  'event',
+  'also',
+  'action',
+  'replace',
 ]);
 
 function assertNoInternalKeys(value: unknown, path = '$', unknown: string[] = []): string[] {
@@ -1069,11 +1201,27 @@ test('the compare document has the documented envelope and carries only changes'
     baseline: {
       source: 'dump',
       path: 'baseline.sql',
-      model: { tables: 0, sequences: 0, views: 0, extensions: 0 },
+      model: {
+        tables: 0,
+        sequences: 0,
+        views: 0,
+        extensions: 0,
+        routines: 0,
+        triggers: 0,
+        rules: 0,
+      },
     },
     target: {
       source: 'workspace',
-      model: { tables: 0, sequences: 0, views: 0, extensions: 0 },
+      model: {
+        tables: 0,
+        sequences: 0,
+        views: 0,
+        extensions: 0,
+        routines: 0,
+        triggers: 0,
+        rules: 0,
+      },
     },
   });
   assert.deepEqual(document.diagnostics.baseline.map(kindOf), ['skip', 'flag', 'error']);
@@ -1094,10 +1242,16 @@ test('the plan document carries targetVersion, steps, groups and hazards and no 
   assert.ok(!JSON.stringify(document).includes('CREATE TABLE'), 'no rendered SQL leaked');
 });
 
-test('opt-in counts append defaultPrivileges after the four v1 counts, integer and 0 when absent', () => {
+test('family counts follow the model order and the opt-in default-privilege count stays after extensions', () => {
   const side: JsonSideInput = {
     ...DUMP_BASELINE,
-    model: { ...EMPTY_MODEL, defaultPrivileges: [DEFAULT_PRIVILEGE, DEFAULT_PRIVILEGE] },
+    model: {
+      ...EMPTY_MODEL,
+      defaultPrivileges: [DEFAULT_PRIVILEGE, DEFAULT_PRIVILEGE],
+      routines: [ROUTINE, ROUTINE],
+      triggers: [TRIGGER],
+      rules: [RULE],
+    },
   };
   const plain = buildJsonDocument(compareInput([], side, WORKSPACE_TARGET));
   const counted = buildJsonDocument(compareInput([], side, WORKSPACE_TARGET), true);
@@ -1107,6 +1261,9 @@ test('opt-in counts append defaultPrivileges after the four v1 counts, integer a
     'sequences',
     'views',
     'extensions',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.equal(
     'defaultPrivileges' in plain.sides.baseline.model,
@@ -1119,6 +1276,9 @@ test('opt-in counts append defaultPrivileges after the four v1 counts, integer a
     'views',
     'extensions',
     'defaultPrivileges',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.deepEqual(Object.keys(counted.sides.target.model), [
     'tables',
@@ -1126,9 +1286,18 @@ test('opt-in counts append defaultPrivileges after the four v1 counts, integer a
     'views',
     'extensions',
     'defaultPrivileges',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.equal(counted.sides.baseline.model.defaultPrivileges, 2);
   assert.equal(counted.sides.target.model.defaultPrivileges, 0, 'an absent collection counts as 0');
+  assert.equal(plain.sides.baseline.model.routines, 2);
+  assert.equal(plain.sides.baseline.model.triggers, 1);
+  assert.equal(plain.sides.baseline.model.rules, 1);
+  assert.equal(plain.sides.target.model.routines, 0, 'an absent collection counts as 0');
+  assert.equal(plain.sides.target.model.triggers, 0);
+  assert.equal(plain.sides.target.model.rules, 0);
   assert.ok(Number.isInteger(counted.sides.baseline.model.defaultPrivileges));
   assert.ok(Number.isInteger(counted.sides.target.model.defaultPrivileges));
   assert.ok(!JSON.stringify(counted).includes('"defaultPrivileges": null'));
@@ -1146,6 +1315,9 @@ test('the count flag reaches both sides of a plan document', () => {
     'views',
     'extensions',
     'defaultPrivileges',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.equal('defaultPrivileges' in buildJsonDocument(planInput()).sides.target.model, false);
 });
@@ -1576,6 +1748,9 @@ test('the documented field order is stable at every level', () => {
     'sequences',
     'views',
     'extensions',
+    'routines',
+    'triggers',
+    'rules',
   ]);
   assert.deepEqual(Object.keys(compare.diagnostics), ['baseline', 'target']);
   assert.deepEqual(Object.keys(compare.diagnostics.baseline[0]!), [
@@ -1870,4 +2045,58 @@ test('partition findings, steps, and refusal hazards map with exact DTO keys', (
     hazards.map((hazard) => ({ ...hazard })),
   );
   assert.deepEqual(assertNoInternalKeys(planned), []);
+});
+
+test('refusal step identities and hazard keys map per target family', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 4, line: 2, column: 5 },
+  };
+  const steps: Step[] = [
+    { kind: 'refuse-unsupported-form', identity: TABLE_ID, ...marker },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'public', name: 'calculate' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'trigger', trigger: { table: TABLE_ID, name: 'audit' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'rule', rule: { table: TABLE_ID, name: 'rewrite' } },
+      ...marker,
+    },
+  ];
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: TABLE_ID, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', routine: { schema: 'public', name: 'calculate' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: { kind: 'refused-form', trigger: { table: TABLE_ID, name: 'audit' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 3,
+      entity: { kind: 'refused-form', rule: { table: TABLE_ID, name: 'rewrite' }, ...marker },
+    },
+  ];
+  const document = buildJsonDocument(
+    planInput(steps, hazards, [{ start: 0, end: steps.length, transactional: true }]),
+  ) as Extract<JsonDocument, { command: 'plan' }>;
+  assert.deepEqual(document.result.steps, steps);
+  assert.deepEqual(document.result.hazards, hazards);
+  assert.deepEqual(assertNoInternalKeys(document), []);
 });

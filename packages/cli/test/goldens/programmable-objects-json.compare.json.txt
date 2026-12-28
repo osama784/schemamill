@@ -1,0 +1,266 @@
+{
+  "schemaVersion": 1,
+  "command": "compare",
+  "schemamill": {
+    "version": "<VERSION>"
+  },
+  "workspace": null,
+  "sides": {
+    "baseline": {
+      "source": "dump",
+      "path": "<DUMP_PATH>",
+      "model": {
+        "tables": 1,
+        "sequences": 0,
+        "views": 0,
+        "extensions": 0,
+        "routines": 2,
+        "triggers": 1,
+        "rules": 1
+      }
+    },
+    "target": {
+      "source": "dump",
+      "path": "<DUMP_PATH>",
+      "model": {
+        "tables": 1,
+        "sequences": 0,
+        "views": 0,
+        "extensions": 0,
+        "routines": 3,
+        "triggers": 1,
+        "rules": 2
+      }
+    }
+  },
+  "diagnostics": {
+    "baseline": [],
+    "target": []
+  },
+  "result": {
+    "changes": [
+      {
+        "kind": "routine-changed",
+        "routine": {
+          "schema": "public",
+          "name": "calculate",
+          "args": [
+            "pg_catalog.int4"
+          ],
+          "kind": "function"
+        },
+        "changes": [
+          {
+            "field": "body",
+            "before": "$$ SELECT a + 1 $$",
+            "after": "$$ SELECT a + 2 $$"
+          },
+          {
+            "field": "volatility",
+            "before": "volatile",
+            "after": "immutable"
+          },
+          {
+            "field": "privileges",
+            "after": [
+              {
+                "grantee": "PUBLIC",
+                "privileges": [
+                  "execute"
+                ],
+                "action": "revoke"
+              }
+            ]
+          }
+        ],
+        "before": {
+          "schema": "public",
+          "name": "calculate",
+          "args": [
+            "pg_catalog.int4"
+          ],
+          "kind": "function",
+          "parameters": [
+            {
+              "mode": "in",
+              "name": "a",
+              "type": "integer"
+            }
+          ],
+          "body": "$$ SELECT a + 1 $$",
+          "bodyKind": "as",
+          "language": "sql",
+          "volatility": "volatile",
+          "strict": false,
+          "security": "invoker",
+          "parallel": "unsafe",
+          "returnType": "integer"
+        },
+        "after": {
+          "schema": "public",
+          "name": "calculate",
+          "args": [
+            "pg_catalog.int4"
+          ],
+          "kind": "function",
+          "parameters": [
+            {
+              "mode": "in",
+              "name": "a",
+              "type": "integer"
+            }
+          ],
+          "body": "$$ SELECT a + 2 $$",
+          "bodyKind": "as",
+          "language": "sql",
+          "volatility": "immutable",
+          "strict": false,
+          "security": "invoker",
+          "parallel": "unsafe",
+          "returnType": "integer",
+          "privileges": [
+            {
+              "grantee": "PUBLIC",
+              "privileges": [
+                "execute"
+              ],
+              "action": "revoke"
+            }
+          ],
+          "comment": "calculator",
+          "replace": true
+        }
+      },
+      {
+        "kind": "routine-added",
+        "routine": {
+          "schema": "public",
+          "name": "touch",
+          "args": [
+            "pg_catalog.int8"
+          ],
+          "kind": "procedure",
+          "parameters": [
+            {
+              "mode": "inout",
+              "name": "row_id",
+              "type": "bigint"
+            }
+          ],
+          "body": "$$ BEGIN row_id := row_id + 1; END $$",
+          "bodyKind": "as",
+          "language": "plpgsql",
+          "volatility": "volatile",
+          "strict": false,
+          "security": "invoker",
+          "parallel": "unsafe"
+        }
+      },
+      {
+        "kind": "trigger-changed",
+        "trigger": {
+          "table": {
+            "schema": "public",
+            "name": "audit"
+          },
+          "name": "audit_insert"
+        },
+        "changes": [
+          {
+            "field": "when",
+            "after": "NEW.note IS NOT NULL"
+          }
+        ],
+        "before": {
+          "table": {
+            "schema": "public",
+            "name": "audit"
+          },
+          "name": "audit_insert",
+          "timing": "after",
+          "events": [
+            "insert"
+          ],
+          "level": "row",
+          "function": {
+            "schema": "public",
+            "name": "audit_row"
+          }
+        },
+        "after": {
+          "table": {
+            "schema": "public",
+            "name": "audit"
+          },
+          "name": "audit_insert",
+          "timing": "after",
+          "events": [
+            "insert"
+          ],
+          "level": "row",
+          "function": {
+            "schema": "public",
+            "name": "audit_row"
+          },
+          "when": "NEW.note IS NOT NULL",
+          "comment": "audit trigger"
+        }
+      },
+      {
+        "kind": "rule-added",
+        "rule": {
+          "table": {
+            "schema": "public",
+            "name": "audit"
+          },
+          "name": "audit_no_update",
+          "event": "update",
+          "comment": "no update"
+        }
+      },
+      {
+        "kind": "comment-changed",
+        "target": {
+          "kind": "rule",
+          "rule": {
+            "table": {
+              "schema": "public",
+              "name": "audit"
+            },
+            "name": "audit_no_update"
+          }
+        },
+        "after": "no update"
+      },
+      {
+        "kind": "comment-changed",
+        "target": {
+          "kind": "trigger",
+          "trigger": {
+            "table": {
+              "schema": "public",
+              "name": "audit"
+            },
+            "name": "audit_insert"
+          }
+        },
+        "after": "audit trigger"
+      },
+      {
+        "kind": "comment-changed",
+        "target": {
+          "kind": "routine",
+          "routine": {
+            "schema": "public",
+            "name": "calculate",
+            "args": [
+              "pg_catalog.int4"
+            ],
+            "kind": "function"
+          }
+        },
+        "after": "calculator"
+      }
+    ]
+  }
+}

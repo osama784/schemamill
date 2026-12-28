@@ -15,6 +15,7 @@ import type {
   Step,
   Table,
   TableIdentity,
+  UnsupportedFormTarget,
 } from '@schemamill/core';
 
 import {
@@ -1909,6 +1910,49 @@ test('a refused form reports a render-refusal hazard on its refusal step', () =>
       kind: 'render-refusal',
       step: 0,
       entity: { kind: 'refused-form', table: identity('t'), ...marker },
+    },
+  ]);
+});
+
+test('a refused form on a programmable object reports its own hazard identity key', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 4, line: 1, column: 5 },
+  };
+  const targets: UnsupportedFormTarget[] = [
+    { kind: 'routine', routine: { schema: 'public', name: 'calculate' } },
+    { kind: 'trigger', trigger: { table: identity('t'), name: 'audit' } },
+    { kind: 'rule', rule: { table: identity('t'), name: 'rewrite' } },
+  ];
+  const steps: Step[] = targets.map((identity) => ({
+    kind: 'refuse-unsupported-form',
+    identity,
+    ...marker,
+  }));
+  const planned: Plan = {
+    steps,
+    groups: [{ start: 0, end: steps.length, transactional: true }],
+  };
+  assert.deepStrictEqual(analyzeHazards(model(), model(), planned), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: {
+        kind: 'refused-form',
+        routine: { schema: 'public', name: 'calculate' },
+        ...marker,
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', trigger: { table: identity('t'), name: 'audit' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: { kind: 'refused-form', rule: { table: identity('t'), name: 'rewrite' }, ...marker },
     },
   ]);
 });

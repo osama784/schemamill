@@ -20,7 +20,18 @@ import type {
   Model,
   PrimaryKey,
   Policy,
+  ProgrammableObjectIdentity,
   RowLevelSecurity,
+  Routine,
+  RoutineArgument,
+  RoutineBodyKind,
+  RoutineLanguage,
+  RoutineParallel,
+  RoutinePrivilege,
+  RoutineReference,
+  RoutineSecurity,
+  RoutineVolatility,
+  Rule,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -28,6 +39,7 @@ import type {
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   View,
   ViewCheckOption,
@@ -38,11 +50,19 @@ import type { CommentTarget } from './plan.ts';
 import {
   canonicalDefaultPrivileges,
   canonicalGrants,
+  canonicalRoutinePrivileges,
+  compareRoutinePrivileges,
+  copyRoutinePrivilege,
   sameDefaultPrivileges,
   sameGrants,
 } from './privileges.ts';
 import { effectiveSequence, sequenceTypeChange } from './sequence.ts';
-import { canonicalPolicies, canonicalRowLevelSecurity } from './workspace.ts';
+import {
+  canonicalPolicies,
+  canonicalRowLevelSecurity,
+  compareProgrammableObjects,
+  compareRoutines,
+} from './workspace.ts';
 import { sameViewColumns, viewColumnIncompatibility } from './view-columns.ts';
 
 /**
@@ -264,6 +284,49 @@ export type Change =
       kind: 'extension-changed';
       extension: ExtensionIdentity;
       changes: readonly ExtensionFieldChange[];
+    }
+  /** The target has a routine the baseline does not. */
+  | { kind: 'routine-added'; routine: Routine }
+  /** The baseline has a routine the target does not. */
+  | { kind: 'routine-removed'; routine: Routine }
+  /**
+   * Both sides have the routine identity, and at least one structural field differs. `changes`
+   * reports only the differing fields; `before` and `after` carry both stored sides so the plan
+   * can decide between `CREATE OR REPLACE` and a refusal without a baseline lookup.
+   */
+  | {
+      kind: 'routine-changed';
+      routine: RoutineReference;
+      changes: readonly RoutineFieldChange[];
+      before: Routine;
+      after: Routine;
+    }
+  /** The target has a trigger the baseline does not. */
+  | { kind: 'trigger-added'; trigger: Trigger }
+  /** The baseline has a trigger the target does not. */
+  | { kind: 'trigger-removed'; trigger: Trigger }
+  /**
+   * Both sides have the trigger identity, and at least one field differs. A trigger never
+   * replaces in place, so the plan always decomposes the pair into a drop and a create.
+   */
+  | {
+      kind: 'trigger-changed';
+      trigger: ProgrammableObjectIdentity;
+      changes: readonly TriggerFieldChange[];
+      before: Trigger;
+      after: Trigger;
+    }
+  /** The target has a rule the baseline does not. */
+  | { kind: 'rule-added'; rule: Rule }
+  /** The baseline has a rule the target does not. */
+  | { kind: 'rule-removed'; rule: Rule }
+  /** Both sides have the rule identity, and at least one field differs; `before`/`after` travel. */
+  | {
+      kind: 'rule-changed';
+      rule: ProgrammableObjectIdentity;
+      changes: readonly RuleFieldChange[];
+      before: Rule;
+      after: Rule;
     }
   /**
    * Cluster-wide default privileges differ. Both sides' canonically ordered scopes travel as
@@ -517,6 +580,61 @@ export type ViewFieldChange =
 export type ExtensionFieldChange = { field: 'schema'; before: string; after: string };
 
 /**
+ * One differing field of a changed routine; only fields that differ are reported, in the fixed
+ * order `kind`, `parameters`, `body`, `bodyKind`, `language`, `volatility`, `strict`, `security`,
+ * `parallel`, `cost`, `rows`, `support`, `set`, `window`, `leakproof`, `returnType`, `owner`,
+ * `privileges`. `replace` is a declaration flag, never structure, and `unsupportedForms` is a
+ * refusal, not a change: both are excluded. A `language`/`cost`/`rows`/`support`/`set`/`window`/
+ * `leakproof`/`returnType`/`owner` change omits the side that states none.
+ */
+export type RoutineFieldChange =
+  | { field: 'kind'; before: Routine['kind']; after: Routine['kind'] }
+  | { field: 'parameters'; before?: readonly RoutineArgument[]; after?: readonly RoutineArgument[] }
+  | { field: 'body'; before: string; after: string }
+  | { field: 'bodyKind'; before: RoutineBodyKind; after: RoutineBodyKind }
+  | { field: 'language'; before?: RoutineLanguage; after?: RoutineLanguage }
+  | { field: 'volatility'; before: RoutineVolatility; after: RoutineVolatility }
+  | { field: 'strict'; before: boolean; after: boolean }
+  | { field: 'security'; before: RoutineSecurity; after: RoutineSecurity }
+  | { field: 'parallel'; before: RoutineParallel; after: RoutineParallel }
+  | { field: 'cost'; before?: number; after?: number }
+  | { field: 'rows'; before?: number; after?: number }
+  | { field: 'support'; before?: string; after?: string }
+  | {
+      field: 'set';
+      before?: Readonly<Record<string, string>>;
+      after?: Readonly<Record<string, string>>;
+    }
+  | { field: 'window'; before?: boolean; after?: boolean }
+  | { field: 'leakproof'; before?: boolean; after?: boolean }
+  | { field: 'returnType'; before?: string; after?: string }
+  | { field: 'owner'; before?: string; after?: string }
+  | {
+      field: 'privileges';
+      before?: readonly RoutinePrivilege[];
+      after?: readonly RoutinePrivilege[];
+    };
+
+/**
+ * One differing field of a changed trigger, in the fixed order `timing`, `events`, `level`,
+ * `function`, `columns`, `when`, `constraint`; a side that states none is omitted.
+ */
+export type TriggerFieldChange =
+  | { field: 'timing'; before: Trigger['timing']; after: Trigger['timing'] }
+  | { field: 'events'; before: Trigger['events']; after: Trigger['events'] }
+  | { field: 'level'; before?: Trigger['level']; after?: Trigger['level'] }
+  | { field: 'function'; before: TableIdentity; after: TableIdentity }
+  | { field: 'columns'; before?: readonly string[]; after?: readonly string[] }
+  | { field: 'when'; before?: string; after?: string }
+  | { field: 'constraint'; before?: boolean; after?: boolean };
+
+/** One differing field of a changed rule, in the fixed order `event`, `also`, `where`. */
+export type RuleFieldChange =
+  | { field: 'event'; before: Rule['event']; after: Rule['event'] }
+  | { field: 'also'; before?: boolean; after?: boolean }
+  | { field: 'where'; before?: string; after?: string };
+
+/**
  * The changes from `baseline` to `target`, in the module's deterministic order. Returned
  * payloads are independent copies: mutating them never affects the caller's models, and
  * neither input is mutated.
@@ -573,6 +691,9 @@ export function diff(baseline: Model, target: Model): readonly Change[] {
     ...diffViews(baseline, target),
     ...diffViewIndexesFor(baseline, target),
     ...diffExtensions(baseline, target),
+    ...diffRoutines(baseline, target),
+    ...diffTriggers(baseline, target),
+    ...diffRules(baseline, target),
     ...diffDefaultPrivileges(baseline, target),
     ...diffComments(baseline, target),
   ];
@@ -772,6 +893,386 @@ function diffExtensionFields(baseline: Extension, target: Extension): ExtensionF
 }
 
 /**
+ * The routine group of the diff, in identity order (schema, name, argument types). A routine
+ * compares on every structural field; `replace` is a declaration flag and `unsupportedForms` a
+ * refusal, so neither is a change. Owner and privileges compare as canonical arrays, the
+ * privilege list with the routine comparator that tie-breaks on the action.
+ */
+function diffRoutines(baseline: Model, target: Model): readonly Change[] {
+  const baselineRoutines = [...(baseline.routines ?? [])].sort(compareRoutines);
+  const targetRoutines = [...(target.routines ?? [])].sort(compareRoutines);
+
+  const changes: Change[] = [];
+  let baselineIndex = 0;
+  let targetIndex = 0;
+
+  while (baselineIndex < baselineRoutines.length && targetIndex < targetRoutines.length) {
+    const baselineRoutine = baselineRoutines[baselineIndex]!;
+    const targetRoutine = targetRoutines[targetIndex]!;
+    const comparison = compareRoutines(baselineRoutine, targetRoutine);
+    if (comparison < 0) {
+      changes.push({ kind: 'routine-removed', routine: copyRoutine(baselineRoutine) });
+      baselineIndex += 1;
+    } else if (comparison > 0) {
+      changes.push({ kind: 'routine-added', routine: copyRoutine(targetRoutine) });
+      targetIndex += 1;
+    } else {
+      const fields = diffRoutineFields(baselineRoutine, targetRoutine);
+      if (fields.length > 0) {
+        changes.push({
+          kind: 'routine-changed',
+          routine: routineReference(targetRoutine),
+          changes: fields,
+          before: copyRoutine(baselineRoutine),
+          after: copyRoutine(targetRoutine),
+        });
+      }
+      baselineIndex += 1;
+      targetIndex += 1;
+    }
+  }
+
+  for (; baselineIndex < baselineRoutines.length; baselineIndex += 1) {
+    changes.push({
+      kind: 'routine-removed',
+      routine: copyRoutine(baselineRoutines[baselineIndex]!),
+    });
+  }
+  for (; targetIndex < targetRoutines.length; targetIndex += 1) {
+    changes.push({ kind: 'routine-added', routine: copyRoutine(targetRoutines[targetIndex]!) });
+  }
+
+  return changes;
+}
+
+function diffRoutineFields(baseline: Routine, target: Routine): RoutineFieldChange[] {
+  const fields: RoutineFieldChange[] = [];
+  if (baseline.kind !== target.kind) {
+    fields.push({ field: 'kind', before: baseline.kind, after: target.kind });
+  }
+  if (!sameRoutineArguments(baseline.parameters, target.parameters)) {
+    fields.push({
+      field: 'parameters',
+      ...(baseline.parameters === undefined
+        ? {}
+        : { before: baseline.parameters.map(copyRoutineArgument) }),
+      ...(target.parameters === undefined
+        ? {}
+        : { after: target.parameters.map(copyRoutineArgument) }),
+    });
+  }
+  if (baseline.body !== target.body) {
+    fields.push({ field: 'body', before: baseline.body, after: target.body });
+  }
+  if (baseline.bodyKind !== target.bodyKind) {
+    fields.push({ field: 'bodyKind', before: baseline.bodyKind, after: target.bodyKind });
+  }
+  if (baseline.language !== target.language) {
+    fields.push({
+      field: 'language',
+      ...(baseline.language === undefined ? {} : { before: baseline.language }),
+      ...(target.language === undefined ? {} : { after: target.language }),
+    });
+  }
+  if (baseline.volatility !== target.volatility) {
+    fields.push({ field: 'volatility', before: baseline.volatility, after: target.volatility });
+  }
+  if (baseline.strict !== target.strict) {
+    fields.push({ field: 'strict', before: baseline.strict, after: target.strict });
+  }
+  if (baseline.security !== target.security) {
+    fields.push({ field: 'security', before: baseline.security, after: target.security });
+  }
+  if (baseline.parallel !== target.parallel) {
+    fields.push({ field: 'parallel', before: baseline.parallel, after: target.parallel });
+  }
+  if (baseline.cost !== target.cost) {
+    fields.push({
+      field: 'cost',
+      ...(baseline.cost === undefined ? {} : { before: baseline.cost }),
+      ...(target.cost === undefined ? {} : { after: target.cost }),
+    });
+  }
+  if (baseline.rows !== target.rows) {
+    fields.push({
+      field: 'rows',
+      ...(baseline.rows === undefined ? {} : { before: baseline.rows }),
+      ...(target.rows === undefined ? {} : { after: target.rows }),
+    });
+  }
+  if (baseline.support !== target.support) {
+    fields.push({
+      field: 'support',
+      ...(baseline.support === undefined ? {} : { before: baseline.support }),
+      ...(target.support === undefined ? {} : { after: target.support }),
+    });
+  }
+  if (!sameStringMap(baseline.set, target.set)) {
+    fields.push({
+      field: 'set',
+      ...(baseline.set === undefined ? {} : { before: { ...baseline.set } }),
+      ...(target.set === undefined ? {} : { after: { ...target.set } }),
+    });
+  }
+  if (baseline.window !== target.window) {
+    fields.push({
+      field: 'window',
+      ...(baseline.window === undefined ? {} : { before: baseline.window }),
+      ...(target.window === undefined ? {} : { after: target.window }),
+    });
+  }
+  if (baseline.leakproof !== target.leakproof) {
+    fields.push({
+      field: 'leakproof',
+      ...(baseline.leakproof === undefined ? {} : { before: baseline.leakproof }),
+      ...(target.leakproof === undefined ? {} : { after: target.leakproof }),
+    });
+  }
+  if (baseline.returnType !== target.returnType) {
+    fields.push({
+      field: 'returnType',
+      ...(baseline.returnType === undefined ? {} : { before: baseline.returnType }),
+      ...(target.returnType === undefined ? {} : { after: target.returnType }),
+    });
+  }
+  if (baseline.owner !== target.owner) {
+    fields.push({
+      field: 'owner',
+      ...(baseline.owner === undefined ? {} : { before: baseline.owner }),
+      ...(target.owner === undefined ? {} : { after: target.owner }),
+    });
+  }
+  if (!sameRoutinePrivileges(baseline.privileges, target.privileges)) {
+    fields.push({
+      field: 'privileges',
+      ...(baseline.privileges === undefined
+        ? {}
+        : { before: canonicalRoutinePrivileges(baseline.privileges) }),
+      ...(target.privileges === undefined
+        ? {}
+        : { after: canonicalRoutinePrivileges(target.privileges) }),
+    });
+  }
+  return fields;
+}
+
+/** Whether two optional routine-argument lists are equal, element-wise over every field. */
+function sameRoutineArguments(
+  left: readonly RoutineArgument[] | undefined,
+  right: readonly RoutineArgument[] | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  if (left.length !== right.length) return false;
+  return left.every((argument, index) => {
+    const other = right[index]!;
+    return (
+      argument.mode === other.mode &&
+      argument.name === other.name &&
+      argument.type === other.type &&
+      argument.default === other.default
+    );
+  });
+}
+
+/** Whether two optional routine-privilege lists are equal as canonical arrays. */
+function sameRoutinePrivileges(
+  left: readonly RoutinePrivilege[] | undefined,
+  right: readonly RoutinePrivilege[] | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  const first = canonicalRoutinePrivileges(left);
+  const second = canonicalRoutinePrivileges(right);
+  return (
+    first.length === second.length &&
+    first.every((privilege, index) => compareRoutinePrivileges(privilege, second[index]!) === 0)
+  );
+}
+
+/** Whether two optional string maps carry the same entries, whatever their key insertion order. */
+function sameStringMap(
+  left: Readonly<Record<string, string>> | undefined,
+  right: Readonly<Record<string, string>> | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  const leftKeys = Object.keys(left).sort(compareStrings);
+  const rightKeys = Object.keys(right).sort(compareStrings);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key, index) => key === rightKeys[index] && left[key] === right[key]);
+}
+
+/**
+ * The trigger group of the diff, in identity order (target table, then name). A trigger
+ * compares on every structural field but its comment, which the comment pass owns.
+ */
+function diffTriggers(baseline: Model, target: Model): readonly Change[] {
+  const baselineTriggers = [...(baseline.triggers ?? [])].sort(compareProgrammableObjects);
+  const targetTriggers = [...(target.triggers ?? [])].sort(compareProgrammableObjects);
+
+  const changes: Change[] = [];
+  let baselineIndex = 0;
+  let targetIndex = 0;
+
+  while (baselineIndex < baselineTriggers.length && targetIndex < targetTriggers.length) {
+    const baselineTrigger = baselineTriggers[baselineIndex]!;
+    const targetTrigger = targetTriggers[targetIndex]!;
+    const comparison = compareProgrammableObjects(baselineTrigger, targetTrigger);
+    if (comparison < 0) {
+      changes.push({ kind: 'trigger-removed', trigger: copyTrigger(baselineTrigger) });
+      baselineIndex += 1;
+    } else if (comparison > 0) {
+      changes.push({ kind: 'trigger-added', trigger: copyTrigger(targetTrigger) });
+      targetIndex += 1;
+    } else {
+      const fields = diffTriggerFields(baselineTrigger, targetTrigger);
+      if (fields.length > 0) {
+        changes.push({
+          kind: 'trigger-changed',
+          trigger: copyProgrammableIdentity(targetTrigger),
+          changes: fields,
+          before: copyTrigger(baselineTrigger),
+          after: copyTrigger(targetTrigger),
+        });
+      }
+      baselineIndex += 1;
+      targetIndex += 1;
+    }
+  }
+
+  for (; baselineIndex < baselineTriggers.length; baselineIndex += 1) {
+    changes.push({
+      kind: 'trigger-removed',
+      trigger: copyTrigger(baselineTriggers[baselineIndex]!),
+    });
+  }
+  for (; targetIndex < targetTriggers.length; targetIndex += 1) {
+    changes.push({ kind: 'trigger-added', trigger: copyTrigger(targetTriggers[targetIndex]!) });
+  }
+
+  return changes;
+}
+
+function diffTriggerFields(baseline: Trigger, target: Trigger): TriggerFieldChange[] {
+  const fields: TriggerFieldChange[] = [];
+  if (baseline.timing !== target.timing) {
+    fields.push({ field: 'timing', before: baseline.timing, after: target.timing });
+  }
+  if (!sameStrings(baseline.events, target.events)) {
+    fields.push({ field: 'events', before: [...baseline.events], after: [...target.events] });
+  }
+  if (baseline.level !== target.level) {
+    fields.push({
+      field: 'level',
+      ...(baseline.level === undefined ? {} : { before: baseline.level }),
+      ...(target.level === undefined ? {} : { after: target.level }),
+    });
+  }
+  if (
+    baseline.function.schema !== target.function.schema ||
+    baseline.function.name !== target.function.name
+  ) {
+    fields.push({
+      field: 'function',
+      before: { ...baseline.function },
+      after: { ...target.function },
+    });
+  }
+  if (!sameOptionalStrings(baseline.columns, target.columns)) {
+    fields.push({
+      field: 'columns',
+      ...(baseline.columns === undefined ? {} : { before: [...baseline.columns] }),
+      ...(target.columns === undefined ? {} : { after: [...target.columns] }),
+    });
+  }
+  if (baseline.when !== target.when) {
+    fields.push({
+      field: 'when',
+      ...(baseline.when === undefined ? {} : { before: baseline.when }),
+      ...(target.when === undefined ? {} : { after: target.when }),
+    });
+  }
+  if (baseline.constraint !== target.constraint) {
+    fields.push({
+      field: 'constraint',
+      ...(baseline.constraint === undefined ? {} : { before: baseline.constraint }),
+      ...(target.constraint === undefined ? {} : { after: target.constraint }),
+    });
+  }
+  return fields;
+}
+
+/**
+ * The rule group of the diff, in identity order (target table, then name). A rule compares on
+ * its event, `ALSO` flag, and `WHERE` text; its comment travels through the comment pass.
+ */
+function diffRules(baseline: Model, target: Model): readonly Change[] {
+  const baselineRules = [...(baseline.rules ?? [])].sort(compareProgrammableObjects);
+  const targetRules = [...(target.rules ?? [])].sort(compareProgrammableObjects);
+
+  const changes: Change[] = [];
+  let baselineIndex = 0;
+  let targetIndex = 0;
+
+  while (baselineIndex < baselineRules.length && targetIndex < targetRules.length) {
+    const baselineRule = baselineRules[baselineIndex]!;
+    const targetRule = targetRules[targetIndex]!;
+    const comparison = compareProgrammableObjects(baselineRule, targetRule);
+    if (comparison < 0) {
+      changes.push({ kind: 'rule-removed', rule: copyRule(baselineRule) });
+      baselineIndex += 1;
+    } else if (comparison > 0) {
+      changes.push({ kind: 'rule-added', rule: copyRule(targetRule) });
+      targetIndex += 1;
+    } else {
+      const fields = diffRuleFields(baselineRule, targetRule);
+      if (fields.length > 0) {
+        changes.push({
+          kind: 'rule-changed',
+          rule: copyProgrammableIdentity(targetRule),
+          changes: fields,
+          before: copyRule(baselineRule),
+          after: copyRule(targetRule),
+        });
+      }
+      baselineIndex += 1;
+      targetIndex += 1;
+    }
+  }
+
+  for (; baselineIndex < baselineRules.length; baselineIndex += 1) {
+    changes.push({ kind: 'rule-removed', rule: copyRule(baselineRules[baselineIndex]!) });
+  }
+  for (; targetIndex < targetRules.length; targetIndex += 1) {
+    changes.push({ kind: 'rule-added', rule: copyRule(targetRules[targetIndex]!) });
+  }
+
+  return changes;
+}
+
+function diffRuleFields(baseline: Rule, target: Rule): RuleFieldChange[] {
+  const fields: RuleFieldChange[] = [];
+  if (baseline.event !== target.event) {
+    fields.push({ field: 'event', before: baseline.event, after: target.event });
+  }
+  const beforeAlso = baseline.also === true ? true : undefined;
+  const afterAlso = target.also === true ? true : undefined;
+  if (beforeAlso !== afterAlso) {
+    fields.push({
+      field: 'also',
+      ...(beforeAlso === undefined ? {} : { before: beforeAlso }),
+      ...(afterAlso === undefined ? {} : { after: afterAlso }),
+    });
+  }
+  if (baseline.where !== target.where) {
+    fields.push({
+      field: 'where',
+      ...(baseline.where === undefined ? {} : { before: baseline.where }),
+      ...(target.where === undefined ? {} : { after: target.where }),
+    });
+  }
+  return fields;
+}
+
+/**
  * Cluster-wide default privileges compare as one canonical array. Absence on both sides is no
  * change; any difference emits one entry carrying both sides' canonically ordered scopes, so a
  * removed scope can be revoked instead of silently left behind in the database.
@@ -940,6 +1441,39 @@ function diffComments(baseline: Model, target: Model): readonly CommentChange[] 
     );
   }
 
+  const baselineRoutines = new Map(
+    (baseline.routines ?? []).map((routine) => [routineIdentityKey(routine), routine]),
+  );
+  for (const routine of target.routines ?? []) {
+    emit(
+      { kind: 'routine', routine: routineReference(routine) },
+      baselineRoutines.get(routineIdentityKey(routine))?.comment,
+      routine.comment,
+    );
+  }
+
+  const baselineTriggers = new Map(
+    (baseline.triggers ?? []).map((trigger) => [programmableIdentityKey(trigger), trigger]),
+  );
+  for (const trigger of target.triggers ?? []) {
+    emit(
+      { kind: 'trigger', trigger: copyProgrammableIdentity(trigger) },
+      baselineTriggers.get(programmableIdentityKey(trigger))?.comment,
+      trigger.comment,
+    );
+  }
+
+  const baselineRules = new Map(
+    (baseline.rules ?? []).map((rule) => [programmableIdentityKey(rule), rule]),
+  );
+  for (const rule of target.rules ?? []) {
+    emit(
+      { kind: 'rule', rule: copyProgrammableIdentity(rule) },
+      baselineRules.get(programmableIdentityKey(rule))?.comment,
+      rule.comment,
+    );
+  }
+
   changes.sort((left, right) =>
     compareStrings(commentTargetKey(left.target), commentTargetKey(right.target)),
   );
@@ -994,6 +1528,12 @@ function copyTarget(target: CommentTarget): CommentTarget {
       };
     case 'extension':
       return { kind: 'extension', extension: { name: target.extension.name } };
+    case 'routine':
+      return { kind: 'routine', routine: { ...target.routine, args: [...target.routine.args] } };
+    case 'trigger':
+      return { kind: 'trigger', trigger: copyProgrammableIdentity(target.trigger) };
+    case 'rule':
+      return { kind: 'rule', rule: copyProgrammableIdentity(target.rule) };
     case 'index': {
       const index: Mutable<Index> = copyIndex(target.index);
       delete index.comment;
@@ -1073,6 +1613,27 @@ function commentTargetKey(target: CommentTarget): string {
       return JSON.stringify([target.view.schema, target.view.name, 'view', '']);
     case 'extension':
       return JSON.stringify(['', target.extension.name, 'extension', '']);
+    case 'routine':
+      return JSON.stringify([
+        target.routine.schema,
+        target.routine.name,
+        'routine',
+        target.routine.args,
+      ]);
+    case 'trigger':
+      return JSON.stringify([
+        target.trigger.table.schema,
+        target.trigger.table.name,
+        'trigger',
+        target.trigger.name,
+      ]);
+    case 'rule':
+      return JSON.stringify([
+        target.rule.table.schema,
+        target.rule.table.name,
+        'rule',
+        target.rule.name,
+      ]);
     case 'index':
       return JSON.stringify([
         target.table.schema,
@@ -1323,6 +1884,108 @@ function copyView(view: View): View {
 /** A copy of `extension`, independent of the caller's model. */
 function copyExtension(extension: Extension): Extension {
   return { ...extension };
+}
+
+/** A copy of one routine argument, independent of the caller's model. */
+function copyRoutineArgument(argument: RoutineArgument): RoutineArgument {
+  return {
+    mode: argument.mode,
+    ...(argument.name === undefined ? {} : { name: argument.name }),
+    type: argument.type,
+    ...(argument.default === undefined ? {} : { default: argument.default }),
+  };
+}
+
+/**
+ * A copy of `routine`, independent of the caller's model: argument descriptors, `SET` map,
+ * canonical routine privileges, and refused-form markers are all fresh. `replace` is copied
+ * as stored; it is a declaration flag, not structure.
+ */
+function copyRoutine(routine: Routine): Routine {
+  return {
+    ...routine,
+    args: [...routine.args],
+    ...(routine.parameters === undefined
+      ? {}
+      : { parameters: routine.parameters.map(copyRoutineArgument) }),
+    ...(routine.set === undefined ? {} : { set: { ...routine.set } }),
+    ...(routine.privileges === undefined
+      ? {}
+      : { privileges: canonicalRoutinePrivileges(routine.privileges).map(copyRoutinePrivilege) }),
+    ...(routine.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: routine.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/** The reference a step or comment needs to name `routine` without its structure. */
+function routineReference(routine: Routine): RoutineReference {
+  return {
+    schema: routine.schema,
+    name: routine.name,
+    args: [...routine.args],
+    kind: routine.kind,
+  };
+}
+
+/** The identity key of a routine: schema, name, and canonical argument types. */
+function routineIdentityKey(routine: RoutineReference): string {
+  return JSON.stringify([routine.schema, routine.name, routine.args]);
+}
+
+/** The identity key of a table-targeted trigger or rule: target table, then name. */
+function programmableIdentityKey(identity: ProgrammableObjectIdentity): string {
+  return JSON.stringify([identity.table.schema, identity.table.name, identity.name]);
+}
+
+/** A copy of a table-targeted trigger or rule identity, independent of the caller's model. */
+function copyProgrammableIdentity(
+  identity: ProgrammableObjectIdentity,
+): ProgrammableObjectIdentity {
+  return {
+    table: { schema: identity.table.schema, name: identity.table.name },
+    name: identity.name,
+  };
+}
+
+/** A copy of `trigger`, independent of the caller's model. */
+function copyTrigger(trigger: Trigger): Trigger {
+  return {
+    ...trigger,
+    table: { schema: trigger.table.schema, name: trigger.table.name },
+    events: [...trigger.events],
+    function: { schema: trigger.function.schema, name: trigger.function.name },
+    ...(trigger.columns === undefined ? {} : { columns: [...trigger.columns] }),
+    ...(trigger.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: trigger.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/** A copy of `rule`, independent of the caller's model. */
+function copyRule(rule: Rule): Rule {
+  return {
+    ...rule,
+    table: { schema: rule.table.schema, name: rule.table.name },
+    ...(rule.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: rule.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
 }
 
 /**
@@ -2542,6 +3205,15 @@ function sameOptionalStringArrays(
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+/** Whether two optional string lists are both absent, or both present and element-wise equal. */
+function sameOptionalStrings(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return sameStrings(left, right);
 }
 
 function compareTables(left: TableIdentity, right: TableIdentity): number {

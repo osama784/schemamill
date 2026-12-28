@@ -16,17 +16,22 @@ import type {
   IdentityInput,
   Index,
   Model,
+  ObjectPrivilegeTarget,
   Plan,
   Policy,
   PrimaryKey,
   RowLevelSecurity,
+  Routine,
+  Rule,
   Sequence,
   SequenceOwner,
   Step,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
 } from '@schemamill/core';
 
@@ -5771,6 +5776,71 @@ test('a refused source form refuses rendering with the pinned message', () => {
   );
 });
 
+test('a refused form on a routine, trigger, or rule refuses with its own identity renderer', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const cases = [
+    [
+      { kind: 'routine', routine: { schema: 'public', name: 'calculate' } },
+      'unsupported member on public.calculate cannot be planned or rendered',
+    ],
+    [
+      { kind: 'trigger', trigger: { table: identity('t'), name: 'audit' } },
+      'unsupported member on public.t.audit cannot be planned or rendered',
+    ],
+    [
+      { kind: 'rule', rule: { table: identity('t'), name: 'rewrite' } },
+      'unsupported member on public.t.rewrite cannot be planned or rendered',
+    ],
+    [
+      { kind: 'routine', routine: { schema: 'public', name: 'odd name' } },
+      'unsupported member on public."odd name" cannot be planned or rendered',
+    ],
+  ] as const satisfies readonly (readonly [UnsupportedFormTarget, string])[];
+  for (const [target, message] of cases) {
+    assert.throws(
+      () =>
+        renderSql({
+          steps: [{ kind: 'refuse-unsupported-form', identity: target, ...marker }],
+          groups: [{ start: 0, end: 1, transactional: true }],
+        }),
+      (error: unknown) => error instanceof RenderRefusalError && error.message === message,
+      message,
+    );
+  }
+});
+
+test('a refused form carried by a programmable object in the target model refuses rendering', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const routine: Routine = {
+    schema: 'public',
+    name: 'calculate',
+    args: ['pg_catalog.int4'],
+    kind: 'function',
+    body: 'SELECT 1',
+    bodyKind: 'as',
+    volatility: 'volatile',
+    strict: false,
+    security: 'invoker',
+    parallel: 'unsafe',
+    unsupportedForms: [marker],
+  };
+  const target: Model = { ...model(), routines: [routine] };
+  assert.throws(
+    () => renderSql(plan(model(), target), { targetModel: target }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message === 'unsupported member on public.calculate cannot be planned or rendered',
+  );
+});
+
 /**
  * #327 — a comment target names an object that already exists. A plan create that claims the same
  * scope/schema/name key for a *different* object (another relation, or another constraint shape)
@@ -6116,4 +6186,268 @@ test('a standalone index comment target collides with a backing index create on 
       `refusing to render: index creates on public.t would share the name "${stored}": ${description} and a comment on index "${stored}"`,
     );
   }
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+  schema = 'public',
+): Routine => ({
+  schema,
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A table-targeted `AFTER INSERT` trigger on `tableName`, calling routine `f` by default. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Trigger, 'table' | 'name'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: identity('f'),
+  ...fields,
+});
+
+/** A `DO NOTHING` rule on `tableName`, `ON SELECT` unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'select',
+  ...fields,
+});
+
+test('create-routine renders the modeled options in grammar order', () => {
+  const full = routine('f', {
+    args: ['pg_catalog.text'],
+    parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }],
+    returnType: 'integer',
+    language: 'sql',
+    volatility: 'immutable',
+    strict: true,
+    security: 'definer',
+    parallel: 'safe',
+    cost: 10,
+    rows: 5,
+    support: 'public.support',
+    set: { search_path: 'public' },
+    body: '$$ SELECT 1 $$',
+  });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: full })),
+    "BEGIN;\nSET check_function_bodies = false;\nCREATE FUNCTION public.f(a text DEFAULT 'x') RETURNS integer LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER PARALLEL SAFE COST 10 ROWS 5 SUPPORT public.support SET search_path TO public AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n",
+  );
+
+  const procedure = routine('p', { kind: 'procedure', language: 'sql' });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: procedure, replace: true })),
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE OR REPLACE PROCEDURE public.p() LANGUAGE sql AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
+  );
+
+  const tableFunction = routine('tf', {
+    args: ['pg_catalog.text'],
+    parameters: [
+      { mode: 'in', name: 'a', type: 'text' },
+      { mode: 'table', name: 'x', type: 'integer' },
+    ],
+    returnType: 'TABLE (x integer)',
+    language: 'sql',
+  });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: tableFunction })),
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE FUNCTION public.tf(a text) RETURNS TABLE (x integer) LANGUAGE sql AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
+  );
+
+  const setof = routine('s', { returnType: 'SETOF integer', language: 'sql' });
+  assert.equal(
+    renderSql(planOf({ kind: 'create-routine', routine: setof })),
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE FUNCTION public.s() RETURNS SETOF integer LANGUAGE sql AS $$ SELECT 1 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
+  );
+});
+
+test('one SET/RESET pair wraps a run of routine creates only', () => {
+  const steps: readonly Step[] = [
+    { kind: 'create-routine', routine: routine('a', { language: 'sql' }) },
+    { kind: 'create-routine', routine: routine('b', { language: 'sql' }) },
+    { kind: 'create-table', table: table('t') },
+    { kind: 'create-routine', routine: routine('c', { language: 'sql' }) },
+  ];
+  const plan: Plan = { steps, groups: [{ start: 0, end: 4, transactional: true }] };
+  assert.equal(
+    renderSql(plan),
+    [
+      'BEGIN;',
+      'SET check_function_bodies = false;',
+      'CREATE FUNCTION public.a() LANGUAGE sql AS $$ SELECT 1 $$;',
+      'CREATE FUNCTION public.b() LANGUAGE sql AS $$ SELECT 1 $$;',
+      'RESET check_function_bodies;',
+      'CREATE TABLE public.t ();',
+      'SET check_function_bodies = false;',
+      'CREATE FUNCTION public.c() LANGUAGE sql AS $$ SELECT 1 $$;',
+      'RESET check_function_bodies;',
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('drop-routine renders the kind and canonical signature', () => {
+  assert.equal(
+    renderSql(
+      planOf({
+        kind: 'drop-routine',
+        routine: {
+          schema: 'public',
+          name: 'f',
+          args: ['pg_catalog.int4', 'text'],
+          kind: 'function',
+        },
+      }),
+    ),
+    'BEGIN;\nDROP FUNCTION public.f(pg_catalog.int4, text);\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(
+      planOf({
+        kind: 'drop-routine',
+        routine: { schema: 'public', name: 'p', args: [], kind: 'procedure' },
+      }),
+    ),
+    'BEGIN;\nDROP PROCEDURE public.p();\nCOMMIT;\n',
+  );
+});
+
+test('a create-rule for a rule with no action that is not INSTEAD is refused', () => {
+  assert.throws(
+    () => renderSql(planOf({ kind: 'create-rule', rule: rule('t', 'r', { also: true }) })),
+    (error: unknown) => {
+      assert.ok(error instanceof RenderRefusalError);
+      assert.equal(
+        error.message,
+        'refusing to render: rule public.t.r is not INSTEAD and has no action; PostgreSQL discards it',
+      );
+      return true;
+    },
+  );
+});
+
+test('trigger steps render their events, columns, WHEN, and function', () => {
+  const triggerStep: Step = {
+    kind: 'create-trigger',
+    trigger: trigger('t', 'tg', {
+      timing: 'before',
+      events: ['insert', 'update'],
+      columns: ['a', 'b'],
+      level: 'row',
+      when: 'NEW.a > 0',
+      function: identity('f'),
+    }),
+  };
+  assert.equal(
+    renderSql(planOf(triggerStep)),
+    'BEGIN;\nCREATE TRIGGER tg BEFORE INSERT OR UPDATE OF a, b ON public.t FOR EACH ROW WHEN (NEW.a > 0) EXECUTE FUNCTION public.f();\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(planOf({ kind: 'drop-trigger', trigger: { table: identity('t'), name: 'tg' } })),
+    'BEGIN;\nDROP TRIGGER tg ON public.t;\nCOMMIT;\n',
+  );
+});
+
+test('rule steps render DO INSTEAD NOTHING', () => {
+  assert.equal(
+    renderSql(
+      planOf({
+        kind: 'create-rule',
+        rule: rule('t', 'r', { event: 'insert', where: 'true' }),
+        replace: true,
+      }),
+    ),
+    'BEGIN;\nCREATE OR REPLACE RULE r AS ON INSERT TO public.t WHERE true DO INSTEAD NOTHING;\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(planOf({ kind: 'drop-rule', rule: { table: identity('t'), name: 'r' } })),
+    'BEGIN;\nDROP RULE r ON public.t;\nCOMMIT;\n',
+  );
+});
+
+test('routine, trigger, and rule comments render their COMMENT ON object forms', () => {
+  const targets: readonly [CommentTarget, string][] = [
+    [
+      {
+        kind: 'routine',
+        routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+      },
+      "COMMENT ON FUNCTION public.f(integer) IS 'note';",
+    ],
+    [
+      { kind: 'routine', routine: { schema: 'public', name: 'p', args: [], kind: 'procedure' } },
+      'COMMENT ON PROCEDURE public.p() IS NULL;',
+    ],
+    [
+      { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+      "COMMENT ON TRIGGER tg ON public.t IS 'note';",
+    ],
+    [
+      { kind: 'rule', rule: { table: identity('t'), name: 'r' } },
+      "COMMENT ON RULE r ON public.t IS 'note';",
+    ],
+  ];
+  for (const [target, expected] of targets) {
+    const text = target.kind === 'routine' && target.routine.name === 'p' ? undefined : 'note';
+    assert.equal(
+      renderSql(planOf({ kind: 'comment', target, ...(text === undefined ? {} : { text }) })),
+      `BEGIN;\n${expected}\nCOMMIT;\n`,
+    );
+  }
+});
+
+test('routine privilege steps render FUNCTION/PROCEDURE grammar', () => {
+  const object: ObjectPrivilegeTarget = {
+    kind: 'routine',
+    routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+  };
+  assert.equal(
+    renderSql(
+      planOf({ kind: 'grant', object, grant: { grantee: 'reader', privileges: ['EXECUTE'] } }),
+    ),
+    'BEGIN;\nGRANT EXECUTE ON FUNCTION public.f(integer) TO reader;\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(
+      planOf({ kind: 'revoke', object, grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] } }),
+    ),
+    'BEGIN;\nREVOKE EXECUTE ON FUNCTION public.f(integer) FROM PUBLIC;\nCOMMIT;\n',
+  );
+  assert.equal(
+    renderSql(planOf({ kind: 'alter-owner', object, owner: 'app' })),
+    'BEGIN;\nALTER FUNCTION public.f(integer) OWNER TO app;\nCOMMIT;\n',
+  );
+});
+
+test('a routine body change plans and renders CREATE OR REPLACE', () => {
+  const baseline: Model = { ...model(), routines: [routine('f', { language: 'sql' })] };
+  const target: Model = {
+    ...model(),
+    routines: [routine('f', { language: 'sql', body: '$$ SELECT 2 $$' })],
+  };
+  assert.equal(
+    renderSql(plan(baseline, target)),
+    'BEGIN;\nSET check_function_bodies = false;\nCREATE OR REPLACE FUNCTION public.f() LANGUAGE sql AS $$ SELECT 2 $$;\nRESET check_function_bodies;\nCOMMIT;\n',
+  );
 });

@@ -5,7 +5,11 @@ import type { Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import type { Identity, IdentityGeneration } from './identity.ts';
-import { canonicalDefaultPrivileges, canonicalGrants } from './privileges.ts';
+import {
+  canonicalDefaultPrivileges,
+  canonicalGrants,
+  canonicalRoutinePrivileges,
+} from './privileges.ts';
 import type {
   BoundValue,
   CheckConstraint,
@@ -27,14 +31,25 @@ import type {
   Policy,
   PolicyCommand,
   PrimaryKey,
+  ProgrammableObjectIdentity,
+  ProgrammableUnsupportedForm,
   ReferentialAction,
+  Routine,
+  RoutineArgument,
+  RoutineBodyKind,
+  RoutineParallel,
+  RoutinePrivilege,
+  RoutineSecurity,
+  RoutineVolatility,
   RowLevelSecurity,
+  Rule,
   Sequence,
   SequenceDataType,
   SequenceOwner,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UnsupportedForm,
   UniqueConstraint,
   View,
@@ -312,6 +327,21 @@ export function serializeModel(model: Model): string {
             serializeDefaultPrivilege,
           ),
         }),
+    ...(model.routines === undefined
+      ? {}
+      : {
+          routines: [...model.routines].sort(compareRoutines).map(serializeRoutine),
+        }),
+    ...(model.triggers === undefined
+      ? {}
+      : {
+          triggers: [...model.triggers].sort(compareProgrammableObjects).map(serializeTrigger),
+        }),
+    ...(model.rules === undefined
+      ? {}
+      : {
+          rules: [...model.rules].sort(compareProgrammableObjects).map(serializeRule),
+        }),
   };
   return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -586,6 +616,28 @@ function compareExtensions(left: Extension, right: Extension): number {
 
 function compareStrings(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** Routines in canonical identity order: schema, name, then the input argument types. */
+export function compareRoutines(left: Routine, right: Routine): number {
+  return compareNames(left, right) || compareStringArrayValues(left.args, right.args);
+}
+
+/** Triggers and rules in canonical identity order: target table, then their own name. */
+export function compareProgrammableObjects(
+  left: ProgrammableObjectIdentity,
+  right: ProgrammableObjectIdentity,
+): number {
+  return compareNames(left.table, right.table) || compareStrings(left.name, right.name);
+}
+
+/** Element-wise string-array comparison, used where arrays are already present. */
+function compareStringArrayValues(left: readonly string[], right: readonly string[]): number {
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+    const order = compareStrings(left[index]!, right[index]!);
+    if (order !== 0) return order;
+  }
+  return left.length - right.length;
 }
 
 /**
@@ -942,6 +994,120 @@ function serializeExtension(extension: Extension): object {
   };
 }
 
+/** A routine privilege: the grant fields in declaration order, then its action. */
+function serializeRoutinePrivilege(privilege: RoutinePrivilege): object {
+  return {
+    grantee: privilege.grantee,
+    privileges: privilege.privileges === 'ALL' ? 'ALL' : [...privilege.privileges],
+    ...(privilege.columns === undefined ? {} : { columns: [...privilege.columns] }),
+    ...(privilege.grantOption === undefined ? {} : { grantOption: privilege.grantOption }),
+    action: privilege.action,
+  };
+}
+
+/** One `SET` option map with its keys in declaration order and no aliasing of the input. */
+function serializeSetOptions(set: Readonly<Record<string, string>>): Record<string, string> {
+  return { ...set };
+}
+
+/** Source DDL forms refused by name; the programmable families share this carrier's shape. */
+function serializeProgrammableUnsupportedForm(form: ProgrammableUnsupportedForm): object {
+  return {
+    form: form.form,
+    detail: form.detail,
+    position: {
+      offset: form.position.offset,
+      line: form.position.line,
+      column: form.position.column,
+    },
+  };
+}
+
+/** A routine parameter descriptor in declaration order. */
+function serializeRoutineArgument(argument: RoutineArgument): object {
+  return {
+    mode: argument.mode,
+    ...(argument.name === undefined ? {} : { name: argument.name }),
+    type: argument.type,
+    ...(argument.default === undefined ? {} : { default: argument.default }),
+  };
+}
+
+function serializeRoutine(routine: Routine): object {
+  return {
+    schema: routine.schema,
+    name: routine.name,
+    args: [...routine.args],
+    kind: routine.kind,
+    ...(routine.parameters === undefined
+      ? {}
+      : { parameters: routine.parameters.map(serializeRoutineArgument) }),
+    body: routine.body,
+    bodyKind: routine.bodyKind,
+    ...(routine.language === undefined ? {} : { language: routine.language }),
+    volatility: routine.volatility,
+    strict: routine.strict,
+    security: routine.security,
+    parallel: routine.parallel,
+    ...(routine.cost === undefined ? {} : { cost: routine.cost }),
+    ...(routine.rows === undefined ? {} : { rows: routine.rows }),
+    ...(routine.support === undefined ? {} : { support: routine.support }),
+    ...(routine.set === undefined ? {} : { set: serializeSetOptions(routine.set) }),
+    ...(routine.window === undefined ? {} : { window: routine.window }),
+    ...(routine.leakproof === undefined ? {} : { leakproof: routine.leakproof }),
+    ...(routine.returnType === undefined ? {} : { returnType: routine.returnType }),
+    ...(routine.owner === undefined ? {} : { owner: routine.owner }),
+    ...(routine.privileges === undefined
+      ? {}
+      : {
+          privileges: canonicalRoutinePrivileges(routine.privileges).map(serializeRoutinePrivilege),
+        }),
+    ...(routine.comment === undefined ? {} : { comment: routine.comment }),
+    ...(routine.replace === true ? { replace: true } : {}),
+    ...(routine.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: routine.unsupportedForms.map(serializeProgrammableUnsupportedForm),
+        }),
+  };
+}
+
+function serializeTrigger(trigger: Trigger): object {
+  return {
+    table: serializeName(trigger.table),
+    name: trigger.name,
+    timing: trigger.timing,
+    events: [...trigger.events],
+    ...(trigger.level === undefined ? {} : { level: trigger.level }),
+    function: serializeName(trigger.function),
+    ...(trigger.columns === undefined ? {} : { columns: [...trigger.columns] }),
+    ...(trigger.when === undefined ? {} : { when: trigger.when }),
+    ...(trigger.constraint === undefined ? {} : { constraint: trigger.constraint }),
+    ...(trigger.comment === undefined ? {} : { comment: trigger.comment }),
+    ...(trigger.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: trigger.unsupportedForms.map(serializeProgrammableUnsupportedForm),
+        }),
+  };
+}
+
+function serializeRule(rule: Rule): object {
+  return {
+    table: serializeName(rule.table),
+    name: rule.name,
+    event: rule.event,
+    ...(rule.also === true ? { also: true } : {}),
+    ...(rule.where === undefined ? {} : { where: rule.where }),
+    ...(rule.comment === undefined ? {} : { comment: rule.comment }),
+    ...(rule.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: rule.unsupportedForms.map(serializeProgrammableUnsupportedForm),
+        }),
+  };
+}
+
 /**
  * The reader's shape check result: the rebuilt value, or the first failing path-named
  * message.
@@ -961,7 +1127,16 @@ function invalid(message: string): ParseFailure {
   return { ok: false, message };
 }
 
-const MODEL_KEYS = ['tables', 'sequences', 'views', 'extensions', 'defaultPrivileges'] as const;
+const MODEL_KEYS = [
+  'tables',
+  'sequences',
+  'views',
+  'extensions',
+  'defaultPrivileges',
+  'routines',
+  'triggers',
+  'rules',
+] as const;
 const TABLE_KEYS = [
   'schema',
   'name',
@@ -987,6 +1162,62 @@ const TABLE_KEYS = [
 const POLICY_KEYS = ['name', 'command', 'permissive', 'roles', 'using', 'withCheck'] as const;
 const ROW_LEVEL_SECURITY_KEYS = ['enabled', 'forced'] as const;
 const GRANT_KEYS = ['grantee', 'privileges', 'columns', 'grantOption'] as const;
+const ROUTINE_PRIVILEGE_KEYS = [
+  'grantee',
+  'privileges',
+  'columns',
+  'grantOption',
+  'action',
+] as const;
+const ROUTINE_KEYS = [
+  'schema',
+  'name',
+  'args',
+  'kind',
+  'parameters',
+  'body',
+  'bodyKind',
+  'language',
+  'volatility',
+  'strict',
+  'security',
+  'parallel',
+  'cost',
+  'rows',
+  'support',
+  'set',
+  'window',
+  'leakproof',
+  'returnType',
+  'owner',
+  'privileges',
+  'comment',
+  'replace',
+  'unsupportedForms',
+] as const;
+const ROUTINE_ARGUMENT_KEYS = ['mode', 'name', 'type', 'default'] as const;
+const TRIGGER_KEYS = [
+  'table',
+  'name',
+  'timing',
+  'events',
+  'level',
+  'function',
+  'columns',
+  'when',
+  'constraint',
+  'comment',
+  'unsupportedForms',
+] as const;
+const RULE_KEYS = [
+  'table',
+  'name',
+  'event',
+  'also',
+  'where',
+  'comment',
+  'unsupportedForms',
+] as const;
 const DEFAULT_PRIVILEGE_KEYS = ['roles', 'schemas', 'objectType', 'kind', 'grants'] as const;
 const COLUMN_KEYS = [
   'name',
@@ -1141,6 +1372,29 @@ const DEFAULT_PRIVILEGE_OBJECT_TYPES: readonly DefaultPrivilege['objectType'][] 
   'sequence',
 ];
 const DEFAULT_PRIVILEGE_KINDS: readonly DefaultPrivilege['kind'][] = ['grant', 'revoke'];
+const ROUTINE_KINDS: readonly Routine['kind'][] = ['function', 'procedure'];
+const ROUTINE_BODY_KINDS: readonly RoutineBodyKind[] = ['as'];
+const ROUTINE_VOLATILITIES: readonly RoutineVolatility[] = ['volatile', 'stable', 'immutable'];
+const ROUTINE_SECURITIES: readonly RoutineSecurity[] = ['invoker', 'definer'];
+const ROUTINE_PARALLELS: readonly RoutineParallel[] = ['unsafe', 'restricted', 'safe'];
+const ROUTINE_ARGUMENT_MODES: readonly RoutineArgument['mode'][] = [
+  'in',
+  'inout',
+  'out',
+  'variadic',
+  'table',
+];
+const ROUTINE_PRIVILEGE_ACTIONS: readonly RoutinePrivilege['action'][] = ['grant', 'revoke'];
+const TRIGGER_TIMINGS: readonly Trigger['timing'][] = ['before', 'after', 'instead of'];
+/** The trigger events, in `pg_get_triggerdef`'s order, which is how the model stores them. */
+const TRIGGER_EVENTS: readonly Trigger['events'][number][] = [
+  'insert',
+  'delete',
+  'update',
+  'truncate',
+];
+const TRIGGER_LEVELS: readonly NonNullable<Trigger['level']>[] = ['row', 'statement'];
+const RULE_EVENTS: readonly Rule['event'][] = ['select', 'insert', 'update', 'delete'];
 
 /** Canonical integer string form: optional minus, no leading zeros, `-0` excluded. */
 const CANONICAL_INTEGER = /^(0|-?[1-9][0-9]*)$/;
@@ -1179,6 +1433,18 @@ function parseModel(value: unknown): Parsed<Model> {
       (value, at) => parseArrayOf(value, at, parseDefaultPrivilege),
     );
     if (!defaultPrivileges.ok) return defaultPrivileges;
+    const routines = parseOptional(object.routines, fieldPath('', 'routines'), (value, at) =>
+      parseArrayOf(value, at, parseRoutine),
+    );
+    if (!routines.ok) return routines;
+    const triggers = parseOptional(object.triggers, fieldPath('', 'triggers'), (value, at) =>
+      parseArrayOf(value, at, parseTrigger),
+    );
+    if (!triggers.ok) return triggers;
+    const rules = parseOptional(object.rules, fieldPath('', 'rules'), (value, at) =>
+      parseArrayOf(value, at, parseRule),
+    );
+    if (!rules.ok) return rules;
     return parsed({
       tables: tables.value,
       sequences: sequences.value,
@@ -1187,6 +1453,9 @@ function parseModel(value: unknown): Parsed<Model> {
       ...(defaultPrivileges.value === undefined
         ? {}
         : { defaultPrivileges: canonicalDefaultPrivileges(defaultPrivileges.value) }),
+      ...(routines.value === undefined ? {} : { routines: routines.value }),
+      ...(triggers.value === undefined ? {} : { triggers: triggers.value }),
+      ...(rules.value === undefined ? {} : { rules: rules.value }),
     });
   });
 }
@@ -2329,6 +2598,343 @@ function parseExtension(value: unknown, path: string): Parsed<Extension> {
       schema: schema.value,
       name: name.value,
       ...(comment.value === undefined ? {} : { comment: comment.value }),
+    });
+  });
+}
+
+/** One routine privilege: the grant fields plus the required grant/revoke action. */
+function parseRoutinePrivilege(value: unknown, path: string): Parsed<RoutinePrivilege> {
+  return parseObject(value, path, ROUTINE_PRIVILEGE_KEYS, (object) => {
+    const grantee = parseNonEmptyString(object.grantee, fieldPath(path, 'grantee'));
+    if (!grantee.ok) return grantee;
+    const privileges =
+      object.privileges === 'ALL'
+        ? parsed<RoutinePrivilege['privileges']>('ALL')
+        : parseNonEmptyStringArray(object.privileges, fieldPath(path, 'privileges'));
+    if (!privileges.ok) return privileges;
+    const columns = parseOptional(object.columns, fieldPath(path, 'columns'), (value, at) =>
+      parseNonEmptyStringArray(value, at),
+    );
+    if (!columns.ok) return columns;
+    const grantOption = parseOptional(
+      object.grantOption,
+      fieldPath(path, 'grantOption'),
+      parseBoolean,
+    );
+    if (!grantOption.ok) return grantOption;
+    const action = parseEnum(
+      object.action,
+      fieldPath(path, 'action'),
+      ROUTINE_PRIVILEGE_ACTIONS,
+      'routine privilege action',
+    );
+    if (!action.ok) return action;
+    return parsed({
+      grantee: grantee.value,
+      privileges: privileges.value,
+      ...(columns.value === undefined ? {} : { columns: columns.value }),
+      ...(grantOption.value === undefined ? {} : { grantOption: grantOption.value }),
+      action: action.value,
+    });
+  });
+}
+
+/** One parameter descriptor: a required mode and type, with optional name and default. */
+function parseRoutineArgument(value: unknown, path: string): Parsed<RoutineArgument> {
+  return parseObject(value, path, ROUTINE_ARGUMENT_KEYS, (object) => {
+    const mode = parseEnum(
+      object.mode,
+      fieldPath(path, 'mode'),
+      ROUTINE_ARGUMENT_MODES,
+      'routine argument mode',
+    );
+    if (!mode.ok) return mode;
+    const name = parseOptional(object.name, fieldPath(path, 'name'), parseNonEmptyString);
+    if (!name.ok) return name;
+    const type = parseNonEmptyString(object.type, fieldPath(path, 'type'));
+    if (!type.ok) return type;
+    const fallback = parseOptional(object.default, fieldPath(path, 'default'), parseNonEmptyString);
+    if (!fallback.ok) return fallback;
+    return parsed({
+      mode: mode.value,
+      ...(name.value === undefined ? {} : { name: name.value }),
+      type: type.value,
+      ...(fallback.value === undefined ? {} : { default: fallback.value }),
+    });
+  });
+}
+
+/** A `SET` option map: opaque key → textual value pairs, each value a non-empty string. */
+function parseSetOptions(value: unknown, path: string): Parsed<Record<string, string>> {
+  if (!isRecord(value)) return invalid(`${path} is not an object`);
+  const result: Record<string, string> = {};
+  for (const key of Object.keys(value)) {
+    const parsedValue = parseNonEmptyString(value[key], fieldPath(path, key));
+    if (!parsedValue.ok) return parsedValue;
+    result[key] = parsedValue.value;
+  }
+  return parsed(result);
+}
+
+/** A source position and diagnostic for a named form the importer refused. */
+function parseProgrammableUnsupportedForm(
+  value: unknown,
+  path: string,
+): Parsed<ProgrammableUnsupportedForm> {
+  return parseObject(value, path, UNSUPPORTED_FORM_KEYS, (object) => {
+    const form = parseNonEmptyString(object.form, fieldPath(path, 'form'));
+    if (!form.ok) return form;
+    const detail = parseNonEmptyString(object.detail, fieldPath(path, 'detail'));
+    if (!detail.ok) return detail;
+    const position = parseSourcePosition(object.position, fieldPath(path, 'position'));
+    if (!position.ok) return position;
+    return parsed({ form: form.value, detail: detail.value, position: position.value });
+  });
+}
+
+function parseProgrammableUnsupportedForms(
+  value: unknown,
+  path: string,
+): Parsed<ProgrammableUnsupportedForm[]> {
+  return parseArrayOf(value, path, parseProgrammableUnsupportedForm);
+}
+
+/** A numeric option (`cost`/`rows`): a non-negative safe integer. */
+function parseCostOrRows(value: unknown, path: string): Parsed<number> {
+  return parseNonNegativeInteger(value, path);
+}
+
+function parseRoutine(value: unknown, path: string): Parsed<Routine> {
+  return parseObject(value, path, ROUTINE_KEYS, (object) => {
+    const schema = parseNonEmptyString(object.schema, fieldPath(path, 'schema'));
+    if (!schema.ok) return schema;
+    const name = parseNonEmptyString(object.name, fieldPath(path, 'name'));
+    if (!name.ok) return name;
+    // `args` may be empty for a zero-argument routine, so allow an empty list.
+    const argsList = parseStringArray(object.args, fieldPath(path, 'args'), parseNonEmptyString);
+    if (!argsList.ok) return argsList;
+    const kind = parseEnum(object.kind, fieldPath(path, 'kind'), ROUTINE_KINDS, 'routine kind');
+    if (!kind.ok) return kind;
+    const parameters = parseOptional(
+      object.parameters,
+      fieldPath(path, 'parameters'),
+      (value, at) => parseArrayOf(value, at, parseRoutineArgument),
+    );
+    if (!parameters.ok) return parameters;
+    if (parameters.value !== undefined) {
+      // `args` is the identity the DROP/COMMENT/GRANT statements spell, while `parameters`
+      // is what CREATE renders: one routine cannot have a different number of input
+      // parameters on each side, or a drop would address another overload (or none).
+      const inputCount = parameters.value.filter(
+        (parameter) => parameter.mode !== 'out' && parameter.mode !== 'table',
+      ).length;
+      if (argsList.value.length !== inputCount) {
+        return invalid(
+          `${fieldPath(path, 'args')} names ${argsList.value.length} input types but its parameters have ${inputCount}`,
+        );
+      }
+    } else if (argsList.value.length > 0) {
+      // Without `parameters`, CREATE would render no arguments at all while the identity
+      // names some: the same drop-addresses-nothing mismatch the count check guards.
+      return invalid(
+        `${fieldPath(path, 'args')} names ${argsList.value.length} input types but its parameters are absent`,
+      );
+    }
+    const body = parseString(object.body, fieldPath(path, 'body'));
+    if (!body.ok) return body;
+    const bodyKind = parseEnum(
+      object.bodyKind,
+      fieldPath(path, 'bodyKind'),
+      ROUTINE_BODY_KINDS,
+      'routine body kind',
+    );
+    if (!bodyKind.ok) return bodyKind;
+    const language = parseOptional(
+      object.language,
+      fieldPath(path, 'language'),
+      parseNonEmptyString,
+    );
+    if (!language.ok) return language;
+    const volatility = parseEnum(
+      object.volatility,
+      fieldPath(path, 'volatility'),
+      ROUTINE_VOLATILITIES,
+      'routine volatility',
+    );
+    if (!volatility.ok) return volatility;
+    const strict = parseBoolean(object.strict, fieldPath(path, 'strict'));
+    if (!strict.ok) return strict;
+    const security = parseEnum(
+      object.security,
+      fieldPath(path, 'security'),
+      ROUTINE_SECURITIES,
+      'routine security',
+    );
+    if (!security.ok) return security;
+    const parallel = parseEnum(
+      object.parallel,
+      fieldPath(path, 'parallel'),
+      ROUTINE_PARALLELS,
+      'routine parallel',
+    );
+    if (!parallel.ok) return parallel;
+    const cost = parseOptional(object.cost, fieldPath(path, 'cost'), parseCostOrRows);
+    if (!cost.ok) return cost;
+    const rows = parseOptional(object.rows, fieldPath(path, 'rows'), parseCostOrRows);
+    if (!rows.ok) return rows;
+    const support = parseOptional(object.support, fieldPath(path, 'support'), parseNonEmptyString);
+    if (!support.ok) return support;
+    const set = parseOptional(object.set, fieldPath(path, 'set'), parseSetOptions);
+    if (!set.ok) return set;
+    const window = parseOptional(object.window, fieldPath(path, 'window'), parseBoolean);
+    if (!window.ok) return window;
+    const leakproof = parseOptional(object.leakproof, fieldPath(path, 'leakproof'), parseBoolean);
+    if (!leakproof.ok) return leakproof;
+    const returnType = parseOptional(
+      object.returnType,
+      fieldPath(path, 'returnType'),
+      parseNonEmptyString,
+    );
+    if (!returnType.ok) return returnType;
+    const owner = parseOptional(object.owner, fieldPath(path, 'owner'), parseNonEmptyString);
+    if (!owner.ok) return owner;
+    const privileges = parseOptional(
+      object.privileges,
+      fieldPath(path, 'privileges'),
+      (value, at) => parseArrayOf(value, at, parseRoutinePrivilege),
+    );
+    if (!privileges.ok) return privileges;
+    const comment = parseOptional(object.comment, fieldPath(path, 'comment'), parseComment);
+    if (!comment.ok) return comment;
+    const replace = parseOptional(object.replace, fieldPath(path, 'replace'), parseBoolean);
+    if (!replace.ok) return replace;
+    const unsupportedForms = parseOptional(
+      object.unsupportedForms,
+      fieldPath(path, 'unsupportedForms'),
+      parseProgrammableUnsupportedForms,
+    );
+    if (!unsupportedForms.ok) return unsupportedForms;
+    return parsed({
+      schema: schema.value,
+      name: name.value,
+      args: argsList.value,
+      kind: kind.value,
+      ...(parameters.value === undefined ? {} : { parameters: parameters.value }),
+      body: body.value,
+      bodyKind: bodyKind.value,
+      ...(language.value === undefined ? {} : { language: language.value }),
+      volatility: volatility.value,
+      strict: strict.value,
+      security: security.value,
+      parallel: parallel.value,
+      ...(cost.value === undefined ? {} : { cost: cost.value }),
+      ...(rows.value === undefined ? {} : { rows: rows.value }),
+      ...(support.value === undefined ? {} : { support: support.value }),
+      ...(set.value === undefined ? {} : { set: set.value }),
+      ...(window.value === undefined ? {} : { window: window.value }),
+      ...(leakproof.value === undefined ? {} : { leakproof: leakproof.value }),
+      ...(returnType.value === undefined ? {} : { returnType: returnType.value }),
+      ...(owner.value === undefined ? {} : { owner: owner.value }),
+      ...(privileges.value === undefined
+        ? {}
+        : { privileges: canonicalRoutinePrivileges(privileges.value) }),
+      ...(comment.value === undefined ? {} : { comment: comment.value }),
+      ...(replace.value === true ? { replace: true } : {}),
+      ...(unsupportedForms.value === undefined ? {} : { unsupportedForms: unsupportedForms.value }),
+    });
+  });
+}
+
+function parseTrigger(value: unknown, path: string): Parsed<Trigger> {
+  return parseObject(value, path, TRIGGER_KEYS, (object) => {
+    const table = parseName(object.table, fieldPath(path, 'table'));
+    if (!table.ok) return table;
+    const name = parseNonEmptyString(object.name, fieldPath(path, 'name'));
+    if (!name.ok) return name;
+    const timing = parseEnum(
+      object.timing,
+      fieldPath(path, 'timing'),
+      TRIGGER_TIMINGS,
+      'trigger timing',
+    );
+    if (!timing.ok) return timing;
+    const events = parseArrayOf(object.events, fieldPath(path, 'events'), (value, at) =>
+      parseEnum(value, at, TRIGGER_EVENTS, 'trigger event'),
+    );
+    if (!events.ok) return events;
+    // Stored in pg_get_triggerdef's order whatever the author wrote, so a hand-authored
+    // workspace in declaration order diffs equal to an import.
+    const canonicalEvents = TRIGGER_EVENTS.filter((event) => events.value.includes(event));
+    const level = parseOptional(object.level, fieldPath(path, 'level'), (value, at) =>
+      parseEnum(value, at, TRIGGER_LEVELS, 'trigger level'),
+    );
+    if (!level.ok) return level;
+    const routine = parseName(object.function, fieldPath(path, 'function'));
+    if (!routine.ok) return routine;
+    const columns = parseOptional(object.columns, fieldPath(path, 'columns'), (value, at) =>
+      parseNonEmptyStringArray(value, at),
+    );
+    if (!columns.ok) return columns;
+    const when = parseOptional(object.when, fieldPath(path, 'when'), parseNonEmptyString);
+    if (!when.ok) return when;
+    const constraint = parseOptional(
+      object.constraint,
+      fieldPath(path, 'constraint'),
+      parseBoolean,
+    );
+    if (!constraint.ok) return constraint;
+    const comment = parseOptional(object.comment, fieldPath(path, 'comment'), parseComment);
+    if (!comment.ok) return comment;
+    const unsupportedForms = parseOptional(
+      object.unsupportedForms,
+      fieldPath(path, 'unsupportedForms'),
+      parseProgrammableUnsupportedForms,
+    );
+    if (!unsupportedForms.ok) return unsupportedForms;
+    return parsed({
+      table: table.value,
+      name: name.value,
+      timing: timing.value,
+      events: canonicalEvents,
+      ...(level.value === undefined ? {} : { level: level.value }),
+      function: routine.value,
+      ...(columns.value === undefined ? {} : { columns: columns.value }),
+      ...(when.value === undefined ? {} : { when: when.value }),
+      ...(constraint.value === undefined ? {} : { constraint: constraint.value }),
+      ...(comment.value === undefined ? {} : { comment: comment.value }),
+      ...(unsupportedForms.value === undefined ? {} : { unsupportedForms: unsupportedForms.value }),
+    });
+  });
+}
+
+function parseRule(value: unknown, path: string): Parsed<Rule> {
+  return parseObject(value, path, RULE_KEYS, (object) => {
+    const table = parseName(object.table, fieldPath(path, 'table'));
+    if (!table.ok) return table;
+    const name = parseNonEmptyString(object.name, fieldPath(path, 'name'));
+    if (!name.ok) return name;
+    const event = parseEnum(object.event, fieldPath(path, 'event'), RULE_EVENTS, 'rule event');
+    if (!event.ok) return event;
+    const also = parseOptional(object.also, fieldPath(path, 'also'), parseBoolean);
+    if (!also.ok) return also;
+    const where = parseOptional(object.where, fieldPath(path, 'where'), parseNonEmptyString);
+    if (!where.ok) return where;
+    const comment = parseOptional(object.comment, fieldPath(path, 'comment'), parseComment);
+    if (!comment.ok) return comment;
+    const unsupportedForms = parseOptional(
+      object.unsupportedForms,
+      fieldPath(path, 'unsupportedForms'),
+      parseProgrammableUnsupportedForms,
+    );
+    if (!unsupportedForms.ok) return unsupportedForms;
+    return parsed({
+      table: table.value,
+      name: name.value,
+      event: event.value,
+      ...(also.value === true ? { also: true } : {}),
+      ...(where.value === undefined ? {} : { where: where.value }),
+      ...(comment.value === undefined ? {} : { comment: comment.value }),
+      ...(unsupportedForms.value === undefined ? {} : { unsupportedForms: unsupportedForms.value }),
     });
   });
 }

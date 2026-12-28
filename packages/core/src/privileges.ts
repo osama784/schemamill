@@ -1,4 +1,4 @@
-import type { DefaultPrivilege, Grant } from './model.ts';
+import type { DefaultPrivilege, Grant, RoutinePrivilege } from './model.ts';
 
 /**
  * Canonical ordering and equality for privilege payloads.
@@ -89,6 +89,39 @@ function copyGrant(grant: Grant): Grant {
 /** An independent, canonically ordered copy of a grant list. */
 export function canonicalGrants(grants: readonly Grant[]): readonly Grant[] {
   return grants.map(copyGrant).sort(compareGrants);
+}
+
+/**
+ * The shared routine-privilege comparator: the grant fields in `compareGrants` order, then the
+ * action. A `revoke` marker (routines default to `PUBLIC EXECUTE`) sorts before an explicit
+ * `grant`, so the same grantee and privilege list keep a stable order across the two actions.
+ */
+export function compareRoutinePrivileges(left: RoutinePrivilege, right: RoutinePrivilege): number {
+  return compareGrants(left, right) || kindRank(left.action) - kindRank(right.action);
+}
+
+/** An independent copy of a routine privilege: no array in the result aliases the input. */
+export function copyRoutinePrivilege(privilege: RoutinePrivilege): RoutinePrivilege {
+  return {
+    grantee: privilege.grantee,
+    privileges: privilege.privileges === 'ALL' ? 'ALL' : [...privilege.privileges],
+    ...(privilege.columns === undefined ? {} : { columns: [...privilege.columns] }),
+    ...(privilege.grantOption === undefined ? {} : { grantOption: privilege.grantOption }),
+    action: privilege.action,
+  };
+}
+
+/**
+ * An independent, canonically ordered copy of a routine-privilege list. `EXECUTE` is a
+ * routine's only privilege, so every spelling (`ALL`, `EXECUTE` in any case) normalizes to the
+ * one canonical `['execute']` list: a hand-written dump and a catalog read never disagree.
+ */
+export function canonicalRoutinePrivileges(
+  privileges: readonly RoutinePrivilege[],
+): readonly RoutinePrivilege[] {
+  return privileges
+    .map((privilege) => ({ ...copyRoutinePrivilege(privilege), privileges: ['execute'] }))
+    .sort(compareRoutinePrivileges);
 }
 
 /** An independent copy of a default privilege, with its grants canonically ordered. */

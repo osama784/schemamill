@@ -100,19 +100,41 @@
  *   other option are flagged and dropped. Extension members (`ALTER EXTENSION … ADD`/`DROP`),
  *   `ALTER EXTENSION … UPDATE`/`SET SCHEMA`, `DROP EXTENSION`, and built-in extensions (never
  *   dumped) are outside the imported subset and stay skipped and named.
+ * - `CREATE [OR REPLACE] FUNCTION`/`PROCEDURE` becomes a `Routine` (one family, `kind`
+ *   discriminated): parameters keep their mode, written name, written type and DEFAULT text,
+ *   while identity takes the parser's canonical input-argument types (OUT/TABLE excluded, type
+ *   modifiers discarded). The body is the opaque `AS` operand text, and the enumerated options
+ *   are normalized (`volatile`, not strict, invoker, parallel unsafe, default cost/rows folded
+ *   away). Any other option (including `TRANSFORM`) and the SQL-standard body are refused by
+ *   name onto the routine; so is an OR REPLACE that renames an assigned input argument or
+ *   changes multiple OUT names.
+ * - `CREATE TRIGGER` becomes a `Trigger` for table-targeted BEFORE/AFTER forms: timing, events
+ *   in `pg_get_triggerdef`'s canonical order, row/statement level as stated, the called routine
+ *   identity, UPDATE OF columns, the WHEN condition, and a CONSTRAINT marker. INSTEAD OF
+ *   timing, transition tables, trigger arguments, a constraint trigger's FROM relation, and
+ *   deferrability are refused by name; a target that is not a modeled table is refused once
+ *   every table and view is known.
+ * - `CREATE RULE` becomes a `Rule` only for `DO INSTEAD NOTHING`. An action-free rule that is
+ *   not INSTEAD is skipped by name (PostgreSQL discards it). A rule with actions is
+ *   kept with a named refusal, never partially modeled; a non-table target is refused the same
+ *   way as a trigger's.
+ * - `DROP FUNCTION/PROCEDURE/ROUTINE/TRIGGER/RULE` removes the named draft, and
+ *   `ALTER FUNCTION/PROCEDURE/ROUTINE … OWNER TO` sets a routine's owner. `GRANT`/`REVOKE` on a
+ *   routine record `RoutinePrivilege`s with an explicit grant/revoke action; a plain revoke of
+ *   `PUBLIC`'s implicit EXECUTE keeps a revoke marker.
  * - `COMMENT ON` stores the comment on every modeled family: a table, column, sequence, plain
- *   or materialized view, index, primary key, unique/check/foreign-key constraint, or
- *   extension. The target is resolved by its stored server name — the drafts still carry it,
- *   because canonicalization runs after all statements — or, for a node the source declared
- *   unnamed, by the conventional name PostgreSQL would have synthesized, so a comment stays on
- *   the node after the name strip.
+ *   or materialized view, index, primary key, unique/check/foreign-key constraint, extension,
+ *   routine (by canonical signature), trigger, or rule. The target is resolved by its stored
+ *   server name — the drafts still carry it, because canonicalization runs after all statements
+ *   — or, for a node the source declared unnamed, by the conventional name PostgreSQL would
+ *   have synthesized, so a comment stays on the node after the name strip.
  *   `IS NULL` and `IS ''` clear the comment, a repeated comment replaces the earlier one, and a
  *   repeated `CREATE` clears it with the entity. A comment the import cannot place is flagged,
  *   never silent: an unknown or under-qualified object, a table/view kind mismatch, a view
  *   output column, or text carrying NUL. A comment on a PG18 named not-null constraint is
  *   flagged with its own wording (the model has no not-null entity); comments on unmodeled
  *   families stay skipped and named.
- * - Everything outside the imported subset (schemas, functions, grants, settings, …) is skipped
+ * - Everything outside the imported subset (schemas, settings, unmodeled grants, …) is skipped
  *   and named.
  *
  * Boundary for `CREATE TABLE` extras: what the model cannot represent becomes a flag on the
@@ -143,8 +165,9 @@
  * `model.ts`: tables by schema then name, columns in source order, foreign keys by
  * referencing columns, then referenced table, then constraint name (unnamed first), unique
  * constraints by ordered columns then name (unnamed first), check constraints by expression
- * then name (unnamed first), indexes by name (unnamed first), views by schema then name, and
- * extensions by name.
+ * then name (unnamed first), indexes by name (unnamed first), views by schema then name,
+ * extensions by name, routines by schema, name, then input argument types, and triggers and
+ * rules by target table then name.
  *
  * This module is internal to the package; `index.ts` re-exports `importDump` and
  * `ddlImporter` as the seam binding.
@@ -176,9 +199,14 @@ import type {
   Policy,
   PolicyCommand,
   PrimaryKey,
+  ProgrammableUnsupportedForm,
   ReadResult,
   ReferentialAction,
+  Routine,
+  RoutineArgument,
+  RoutinePrivilege,
   RowLevelSecurity,
+  Rule,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -189,6 +217,7 @@ import type {
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UnsupportedForm,
   UniqueConstraint,
   View,
@@ -201,6 +230,7 @@ import {
   canonicalGrants,
   canonicalIntType,
   canonicalPolicies,
+  canonicalRoutinePrivileges,
   canonicalRowLevelSecurity,
   compareGrants,
   defaultSequenceMax,
@@ -209,6 +239,7 @@ import {
   effectiveSequence,
   indexElementsKey,
   mergeDefaultPrivilege,
+  routineParameterReplaceBlocker,
   sameIndexElements,
   sequenceTypeBounds,
   sequenceTypeChange,
@@ -216,6 +247,7 @@ import {
 import type {
   AccessPriv,
   AlterDefaultPrivilegesStmt,
+  AlterOwnerStmt,
   AlterPolicyStmt,
   AlterSeqStmt,
   AlterTableCmd,
@@ -225,17 +257,23 @@ import type {
   CommentStmt,
   Constraint,
   CreateExtensionStmt,
+  CreateFunctionStmt,
   CreatePolicyStmt,
   CreateSeqStmt,
   CreateStmt,
   CreateTableAsStmt,
+  CreateTrigStmt,
   DefElem,
+  DropStmt,
+  FunctionParameter,
   GrantStmt,
   IndexElem,
   IndexStmt,
   Node,
+  ObjectWithArgs,
   RangeVar,
   RoleSpec,
+  RuleStmt,
   SelectStmt,
   TypeName,
   VariableSetStmt,
@@ -322,6 +360,27 @@ type ViewDependencyIdentity = Pick<ViewDependency, 'schema' | 'name'>;
 /** An extension being assembled; a repeated definition replaces it wholesale. */
 type ExtensionDraft = Mutable<Extension>;
 
+/** A routine being assembled; a repeated definition of one identity replaces it wholesale. */
+type RoutineDraft = Mutable<Routine>;
+
+/** A trigger being assembled; a repeated definition of one identity replaces it wholesale. */
+type TriggerDraft = Mutable<Trigger>;
+
+/** A rule being assembled; a repeated definition of one identity replaces it wholesale. */
+type RuleDraft = Mutable<Rule>;
+
+/**
+ * Drafts for the programmable-object families plus the source position of each definition.
+ * `positions` is keyed like the draft maps and lets a refusal decided after every statement is
+ * read (a trigger or rule whose target is not a modeled table) report the original location.
+ */
+interface ProgrammableDrafts {
+  readonly routines: Map<string, RoutineDraft>;
+  readonly triggers: Map<string, TriggerDraft>;
+  readonly rules: Map<string, RuleDraft>;
+  readonly positions: Map<string, SourcePosition>;
+}
+
 interface PositionedDiagnostic {
   readonly offset: number;
   readonly diagnostic: Diagnostic;
@@ -380,6 +439,12 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
   const sequences = new Map<string, SequenceDraft>();
   const views = new Map<string, ViewDraft>();
   const extensions = new Map<string, ExtensionDraft>();
+  const programmable: ProgrammableDrafts = {
+    routines: new Map(),
+    triggers: new Map(),
+    rules: new Map(),
+    positions: new Map(),
+  };
   // Sequence-keyed side state for the owner post-pass: where the latest `OWNED BY` was set, the
   // statement-level findings that wait for the pass, an unqualified owner that cannot be bound
   // until the final tables are known, and every table created with a partition spec. None of it
@@ -407,6 +472,7 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
       unresolvedOwners,
       partitionedTables,
       privilegeState,
+      programmable,
     );
   }
 
@@ -422,8 +488,13 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
   );
   reconcileVirtualGeneratedKeys(tables, diagnostics);
   reconcileGeneratedColumnChains(tables, diagnostics);
+  finalizeProgrammableDrafts(programmable, tables, views, diagnostics);
 
   diagnostics.sort((left, right) => left.offset - right.offset);
+
+  const routines = [...programmable.routines.values()].sort(compareRoutines);
+  const triggers = [...programmable.triggers.values()].sort(compareProgrammableObjects);
+  const rules = [...programmable.rules.values()].sort(compareProgrammableObjects);
 
   return {
     model: {
@@ -434,6 +505,9 @@ export async function importDump(ddl: string): Promise<ReadResult<Model, Diagnos
       ...(privilegeState.defaultPrivileges.length === 0
         ? {}
         : { defaultPrivileges: canonicalDefaultPrivileges(privilegeState.defaultPrivileges) }),
+      ...(routines.length === 0 ? {} : { routines }),
+      ...(triggers.length === 0 ? {} : { triggers }),
+      ...(rules.length === 0 ? {} : { rules }),
     },
     diagnostics: diagnostics.map((entry) => entry.diagnostic),
   };
@@ -822,11 +896,16 @@ function translateGrantStatement(
   sequences: Map<string, SequenceDraft>,
   diagnostics: PositionedDiagnostic[],
   privilegeState: PrivilegeState,
+  programmable: ProgrammableDrafts,
 ): void {
   const isGrant = grant.is_grant === true;
   const description = isGrant ? 'GRANT statement' : 'REVOKE statement';
   const object = isGrant ? 'GRANT' : 'REVOKE';
   const modeled = grant.targtype === 'ACL_TARGET_OBJECT';
+  if (modeled && isRoutineObjectType(grant.objtype)) {
+    translateRoutineGrant(statement, grant, programmable, diagnostics, privilegeState);
+    return;
+  }
   const sequence = grant.objtype === 'OBJECT_SEQUENCE';
   if (!modeled || (!sequence && grant.objtype !== 'OBJECT_TABLE')) {
     diagnostics.push(skipStatement(statement, description, object));
@@ -940,6 +1019,7 @@ function translateStatement(
   unresolvedOwners: Map<string, UnresolvedOwner>,
   partitionedTables: Set<string>,
   privilegeState: PrivilegeState,
+  programmable: ProgrammableDrafts,
 ): void {
   const node = statement.result.stmts?.[0]?.stmt;
   if (node === undefined) {
@@ -1025,11 +1105,24 @@ function translateStatement(
       sequences,
       diagnostics,
       privilegeState,
+      programmable,
     );
     return;
   }
   if ('CreatePolicyStmt' in node) {
     translateCreatePolicy(statement, node.CreatePolicyStmt, tables, diagnostics);
+    return;
+  }
+  if ('CreateFunctionStmt' in node) {
+    translateCreateRoutine(statement, node.CreateFunctionStmt, programmable, diagnostics);
+    return;
+  }
+  if ('CreateTrigStmt' in node) {
+    translateCreateTrigger(statement, node.CreateTrigStmt, programmable, diagnostics);
+    return;
+  }
+  if ('RuleStmt' in node) {
+    translateCreateRule(statement, node.RuleStmt, programmable, diagnostics);
     return;
   }
   if ('AlterPolicyStmt' in node) {
@@ -1052,7 +1145,16 @@ function translateStatement(
       views,
       extensions,
       diagnostics,
+      programmable,
     );
+    return;
+  }
+  if ('DropStmt' in node && isProgrammableDropType(node.DropStmt.removeType)) {
+    translateDropProgrammable(statement, node.DropStmt, programmable, diagnostics);
+    return;
+  }
+  if ('AlterOwnerStmt' in node && isRoutineObjectType(node.AlterOwnerStmt.objectType)) {
+    translateRoutineOwner(statement, node.AlterOwnerStmt, programmable, diagnostics);
     return;
   }
 
@@ -2418,6 +2520,11 @@ const MODELED_COMMENT_OBJECTS: ReadonlySet<string> = new Set([
   'OBJECT_INDEX',
   'OBJECT_TABCONSTRAINT',
   'OBJECT_EXTENSION',
+  'OBJECT_FUNCTION',
+  'OBJECT_PROCEDURE',
+  'OBJECT_ROUTINE',
+  'OBJECT_TRIGGER',
+  'OBJECT_RULE',
 ]);
 
 /**
@@ -2437,6 +2544,7 @@ function translateCommentStatement(
   views: Map<string, ViewDraft>,
   extensions: Map<string, ExtensionDraft>,
   diagnostics: PositionedDiagnostic[],
+  programmable: ProgrammableDrafts,
 ): void {
   const parts = commentObjectParts(comment.object);
   const object = parts.length > 0 ? parts.join('.') : (commentObject(comment.object) ?? 'object');
@@ -2589,6 +2697,51 @@ function translateCommentStatement(
       // name is database-unique: resolve it directly.
       const name = commentObject(comment.object);
       const draft = name === undefined ? undefined : extensions.get(name);
+      if (draft === undefined) {
+        flag();
+        return;
+      }
+      storeComment(
+        statement,
+        object,
+        comment.comment,
+        (text) => {
+          if (text === undefined) delete draft.comment;
+          else draft.comment = text;
+        },
+        diagnostics,
+      );
+      return;
+    }
+    case 'OBJECT_FUNCTION':
+    case 'OBJECT_PROCEDURE':
+    case 'OBJECT_ROUTINE': {
+      const routine = resolveRoutineComment(comment, programmable);
+      if (routine === undefined) {
+        flag();
+        return;
+      }
+      storeComment(
+        statement,
+        object,
+        comment.comment,
+        (text) => {
+          if (text === undefined) delete routine.comment;
+          else routine.comment = text;
+        },
+        diagnostics,
+      );
+      return;
+    }
+    case 'OBJECT_TRIGGER':
+    case 'OBJECT_RULE': {
+      const target = programmableObjectTarget(parts);
+      const family = objtype === 'OBJECT_TRIGGER' ? 'trigger' : 'rule';
+      const drafts = family === 'trigger' ? programmable.triggers : programmable.rules;
+      const draft =
+        target === undefined
+          ? undefined
+          : drafts.get(programmableDraftKey(family, target.table, target.name));
       if (draft === undefined) {
         flag();
         return;
@@ -6236,6 +6389,1414 @@ export function referentialAction(code: string | undefined): ReferentialAction |
     case undefined:
     default:
       return undefined;
+  }
+}
+
+// ---- Programmable objects: functions, procedures, triggers, and rules ----
+
+/** The `\u0000`-joined key of a routine: schema, name, then each canonical input type. */
+function routineKey(schema: string, name: string, args: readonly string[]): string {
+  return [schema, name, ...args].join('\u0000');
+}
+
+/** The `\u0000`-joined key of a trigger or rule draft (and its recorded statement position). */
+function programmableDraftKey(
+  family: 'trigger' | 'rule',
+  table: TableIdentity,
+  name: string,
+): string {
+  return `${family}\u0000${table.schema}\u0000${table.name}\u0000${name}`;
+}
+
+/** A routine named by an `ObjectWithArgs`: schema, name, and canonical input types when given. */
+interface RoutineReference {
+  readonly schema: string;
+  readonly name: string;
+  /** Canonical input-argument types, or absent when the source left the list unspecified. */
+  readonly args?: readonly string[];
+}
+
+/**
+ * The canonical input-argument type string of one `TypeName`: its parser names joined by `.`,
+ * with type modifiers discarded (PostgreSQL discards them for routine arguments), `%TYPE` kept,
+ * and a single `[]` for any array bounds (PostgreSQL stores one array dimension regardless).
+ * A dump runs with an empty search_path, so a bare single name is a pg_catalog builtin: the
+ * parser leaves `text` unqualified while `integer` already expands to `pg_catalog.int4`.
+ */
+function canonicalArgumentType(type: TypeName): string {
+  const names = stringList(type.names);
+  if (names.length === 0) return '';
+  const qualified = names.length === 1 ? `pg_catalog.${names[0]}` : names.join('.');
+  const percent = type.pct_type === true ? '%TYPE' : '';
+  const array = (type.arrayBounds ?? []).length > 0 ? '[]' : '';
+  return `${qualified}${percent}${array}`;
+}
+
+/** The canonical input-argument types of an `ObjectWithArgs`' written argument list. */
+function canonicalObjectArgs(object: ObjectWithArgs): readonly string[] {
+  return (object.objargs ?? []).flatMap((node) =>
+    'TypeName' in node ? [canonicalArgumentType(node.TypeName)] : [],
+  );
+}
+
+/** The routine an `ObjectWithArgs` names, keeping an unspecified argument list unspecified. */
+function routineReference(object: ObjectWithArgs): RoutineReference {
+  const names = stringList(object.objname);
+  const schema = names.length >= 2 ? names[names.length - 2]! : 'public';
+  const name = names.at(-1) ?? '';
+  if (object.args_unspecified === true) return { schema, name };
+  return { schema, name, args: canonicalObjectArgs(object) };
+}
+
+/** The routines a reference names: the exact identity, or every overload of an unstated list. */
+function matchingRoutines(
+  routines: ReadonlyMap<string, RoutineDraft>,
+  reference: RoutineReference,
+): RoutineDraft[] {
+  if (reference.args !== undefined) {
+    const found = routines.get(routineKey(reference.schema, reference.name, reference.args));
+    return found === undefined ? [] : [found];
+  }
+  return [...routines.values()].filter(
+    (routine) => routine.schema === reference.schema && routine.name === reference.name,
+  );
+}
+
+/** A reference's canonical spelling: `schema.name(arg, …)`, arguments only when stated. */
+function routineReferenceSignature(reference: RoutineReference): string {
+  const base = `${reference.schema}.${reference.name}`;
+  return reference.args === undefined ? base : `${base}(${reference.args.join(', ')})`;
+}
+
+/** A routine's canonical signature spelling, shared by DROP, COMMENT, and refusal diagnostics. */
+function routineSignature(routine: Routine): string {
+  return `${routine.schema}.${routine.name}(${routine.args.join(', ')})`;
+}
+
+/** Whether an object type names routines (`FUNCTION`, `PROCEDURE`, or the `ROUTINE` synonym). */
+function isRoutineObjectType(type: string | undefined): boolean {
+  return type === 'OBJECT_FUNCTION' || type === 'OBJECT_PROCEDURE' || type === 'OBJECT_ROUTINE';
+}
+
+/** The SQL word an object type names, for readable skip descriptions. */
+function routineObjectWord(type: string | undefined): string {
+  switch (type) {
+    case 'OBJECT_PROCEDURE':
+      return 'PROCEDURE';
+    case 'OBJECT_ROUTINE':
+      return 'ROUTINE';
+    case undefined:
+    default:
+      return 'FUNCTION';
+  }
+}
+
+/**
+ * Records one refused source form on a routine, trigger, or rule draft and flags it with the
+ * same detail. The draft keeps the refusal so a plan cannot render a partial object silently.
+ */
+function refuseProgrammableForm(
+  draft: { unsupportedForms?: readonly ProgrammableUnsupportedForm[] },
+  identity: string,
+  form: string,
+  detail: string,
+  position: SourcePosition,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  draft.unsupportedForms = [...(draft.unsupportedForms ?? []), { form, detail, position }];
+  diagnostics.push({
+    offset: position.offset,
+    diagnostic: {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: identity,
+      message: detail,
+      position,
+    },
+  });
+}
+
+/** The model parameter mode a parser `FunctionParameterMode` states. */
+function routineParameterMode(mode: string | undefined): RoutineArgument['mode'] {
+  switch (mode) {
+    case 'FUNC_PARAM_OUT':
+      return 'out';
+    case 'FUNC_PARAM_INOUT':
+      return 'inout';
+    case 'FUNC_PARAM_VARIADIC':
+      return 'variadic';
+    case 'FUNC_PARAM_TABLE':
+      return 'table';
+    case 'FUNC_PARAM_IN':
+    case 'FUNC_PARAM_DEFAULT':
+    case undefined:
+    default:
+      return 'in';
+  }
+}
+
+/** A `DefElem`'s string argument. */
+function defString(option: DefElem): string | undefined {
+  const arg = option.arg;
+  return arg !== undefined && 'String' in arg ? arg.String.sval : undefined;
+}
+
+/** A `DefElem`'s boolean argument. */
+function defBoolean(option: DefElem): boolean | undefined {
+  const arg = option.arg;
+  return arg !== undefined && 'Boolean' in arg ? arg.Boolean.boolval === true : undefined;
+}
+
+/** A `DefElem`'s numeric argument. */
+function defNumber(option: DefElem): number | undefined {
+  const arg = option.arg;
+  if (arg === undefined) return undefined;
+  if ('Integer' in arg) return Number(arg.Integer.ival ?? 0);
+  if ('Float' in arg && arg.Float.fval !== undefined && arg.Float.fval !== '') {
+    return Number(arg.Float.fval);
+  }
+  return undefined;
+}
+
+/** The limit of one parameter's written type: the next parameter, the return type, or options. */
+function routineParameterLimit(
+  sql: string,
+  create: CreateFunctionStmt,
+  options: readonly DefElem[],
+  index: number,
+  from: number,
+  end: number,
+): number {
+  const candidates: number[] = [];
+  const next = create.parameters?.[index + 1];
+  if (next !== undefined && 'FunctionParameter' in next) {
+    const location = next.FunctionParameter.location;
+    if (location !== undefined && location >= 0) candidates.push(byteOffsetToUtf16(sql, location));
+  }
+  // `RETURNS TABLE (…)` puts the return type before the parameters, so only a later location
+  // can bound this parameter.
+  if (create.returnType?.location !== undefined && create.returnType.location >= 0) {
+    candidates.push(byteOffsetToUtf16(sql, create.returnType.location));
+  }
+  for (const option of options) {
+    if (option.location !== undefined && option.location >= 0) {
+      candidates.push(byteOffsetToUtf16(sql, option.location));
+    }
+  }
+  const later = candidates.filter((candidate) => candidate > from);
+  return later.length === 0 ? end : Math.min(...later);
+}
+
+/** The written type text in `[from, limit)`, cut at the argument's DEFAULT/`=` or terminator. */
+function sliceWrittenType(sql: string, from: number, limit: number): string {
+  let index = from;
+  let depth = 0;
+  while (index < limit) {
+    const character = sql[index]!;
+    if (character === "'" || character === '"') {
+      index = quotedSpanEnd(sql, index);
+      continue;
+    }
+    if (character === '$') {
+      const end = dollarQuotedEnd(sql, index);
+      if (end !== null) {
+        index = end;
+        continue;
+      }
+    }
+    if (character === '-' && sql[index + 1] === '-') {
+      index = lineCommentEnd(sql, index);
+      continue;
+    }
+    if (character === '/' && sql[index + 1] === '*') {
+      index = blockCommentEnd(sql, index);
+      continue;
+    }
+    if (character === '(' || character === '[') {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (character === ')' || character === ']') {
+      if (depth === 0) break;
+      depth -= 1;
+      index += 1;
+      continue;
+    }
+    if (depth === 0 && (character === ',' || character === '=')) break;
+    if (depth === 0 && isKeywordAt(sql, index, 'DEFAULT')) break;
+    index += 1;
+  }
+  return normalizeSourceText(sql.slice(from, index));
+}
+
+/**
+ * One parameter's DEFAULT expression as written: the text after its top-level `DEFAULT`/`=`
+ * up to the argument-list terminator, whitespace-normalized. The AST's expression locations
+ * can point inside an expression (an `A_Expr` points at its operator), so the written clause
+ * is the only faithful source.
+ */
+function parameterDefaultText(
+  statement: ParsedStatement,
+  parameter: FunctionParameter,
+  limit: number,
+): string | undefined {
+  const sql = statement.sql;
+  const location = parameter.location;
+  if (location === undefined || location < 0) {
+    return parameter.defexpr === undefined ? undefined : constantText(parameter.defexpr);
+  }
+  let index = byteOffsetToUtf16(sql, location);
+  let depth = 0;
+  while (index < limit) {
+    const character = sql[index]!;
+    if (character === "'" || character === '"') {
+      index = quotedSpanEnd(sql, index);
+      continue;
+    }
+    if (character === '$') {
+      const end = dollarQuotedEnd(sql, index);
+      if (end !== null) {
+        index = end;
+        continue;
+      }
+    }
+    if (character === '-' && sql[index + 1] === '-') {
+      index = lineCommentEnd(sql, index);
+      continue;
+    }
+    if (character === '/' && sql[index + 1] === '*') {
+      index = blockCommentEnd(sql, index);
+      continue;
+    }
+    if (character === '(' || character === '[') {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (character === ')' || character === ']') {
+      if (depth === 0) break;
+      depth -= 1;
+      index += 1;
+      continue;
+    }
+    if (depth === 0 && character === '=') {
+      index += 1;
+      break;
+    }
+    if (depth === 0 && isKeywordAt(sql, index, 'DEFAULT')) {
+      index += 'DEFAULT'.length;
+      break;
+    }
+    index += 1;
+  }
+  const from = skipTrivia(sql, index);
+  const to = terminatorIndex(sql, from);
+  const text = normalizeSourceText(sql.slice(from, to));
+  return text === '' ? undefined : text;
+}
+
+/**
+ * The `RETURNS` type as written, from its location to the first option (or sql_body), with
+ * `SETOF ` restored from the AST: the type's location points at the type name, not the keyword.
+ * A `RETURNS TABLE (…)` is `setof` too, but its written text already starts at `TABLE (`.
+ */
+function readRoutineReturnType(
+  sql: string,
+  create: CreateFunctionStmt,
+  options: readonly DefElem[],
+  end: number,
+  hasTableParameters: boolean,
+): string | undefined {
+  const type = create.returnType;
+  if (type === undefined) return undefined;
+  let text: string;
+  if (type.location === undefined || type.location < 0) {
+    text = typeNameText(type);
+  } else {
+    const from = byteOffsetToUtf16(sql, type.location);
+    let limit = end;
+    for (const option of options) {
+      if (option.location === undefined || option.location < 0) continue;
+      limit = Math.min(limit, byteOffsetToUtf16(sql, option.location));
+    }
+    if (create.sql_body !== undefined) {
+      for (const keyword of ['RETURN', 'BEGIN']) {
+        const found = findTopLevelKeyword(sql, from, limit, keyword);
+        if (found !== null) limit = found;
+      }
+    }
+    text = normalizeSourceText(sql.slice(from, limit));
+    if (text === '') text = typeNameText(type);
+  }
+  if (
+    type.setof === true &&
+    !hasTableParameters &&
+    !text.startsWith('SETOF ') &&
+    !text.startsWith('TABLE (')
+  ) {
+    return `SETOF ${text}`;
+  }
+  return text;
+}
+
+/**
+ * The `AS` payload as written: source text after `AS` up to the next option or the statement
+ * end, whitespace-normalized but with every quoted or dollar-quoted span kept verbatim, so the
+ * body is the complete operand (`$$…$$` or `'body'` or `'obj', 'sym'`) and render can emit it
+ * as-is. Falls back to the AST's string list when the source location is missing.
+ */
+function readAsBody(
+  statement: ParsedStatement,
+  asOption: DefElem,
+  options: readonly DefElem[],
+  end: number,
+): string | undefined {
+  const sql = statement.sql;
+  const location = asOption.location;
+  if (location === undefined || location < 0) {
+    return asOption.arg !== undefined && 'List' in asOption.arg
+      ? stringList(asOption.arg.List.items).join(', ')
+      : undefined;
+  }
+  const from = skipTrivia(sql, byteOffsetToUtf16(sql, location) + 'AS'.length);
+  let limit = end;
+  for (const option of options) {
+    if (option === asOption || option.location === undefined || option.location < 0) continue;
+    const at = byteOffsetToUtf16(sql, option.location);
+    if (at >= from) limit = Math.min(limit, at);
+  }
+  return normalizeSourceText(sql.slice(from, limit));
+}
+
+/** The bare text of one `SET` argument, matching what `proconfig` stores. */
+function settingArgText(node: Node): string | undefined {
+  if ('A_Const' in node) {
+    const constant = node.A_Const;
+    if (constant.sval !== undefined) return constant.sval.sval ?? '';
+    if (constant.ival !== undefined) return BigInt(constant.ival.ival ?? 0).toString();
+    if (constant.fval !== undefined) return constant.fval.fval;
+    if (constant.boolval !== undefined) return constant.boolval.boolval === true ? 'true' : 'false';
+    if (constant.isnull === true) return 'NULL';
+    return undefined;
+  }
+  if ('String' in node) return node.String.sval;
+  if ('Integer' in node) return BigInt(node.Integer.ival ?? 0).toString();
+  if ('Float' in node) return node.Float.fval;
+  return undefined;
+}
+
+/** One `SET` option's parameter name and value text; `undefined` when it cannot be read. */
+function readSetOption(
+  option: DefElem,
+): { readonly name: string; readonly value: string } | undefined {
+  const arg = option.arg;
+  if (arg === undefined || !('VariableSetStmt' in arg)) return undefined;
+  const set = arg.VariableSetStmt;
+  const name = set.name;
+  if (name === undefined || name === '') return undefined;
+  if (set.kind === 'VAR_SET_DEFAULT') return { name, value: 'DEFAULT' };
+  if (set.kind !== 'VAR_SET_VALUE') return undefined;
+  const parts: string[] = [];
+  for (const item of set.args ?? []) {
+    const text = settingArgText(item);
+    if (text === undefined) return undefined;
+    parts.push(text);
+  }
+  return { name, value: parts.join(', ') };
+}
+
+/** Folds normalized option defaults away and canonicalizes the SET map's keys. */
+function normalizeRoutineDefaults(routine: RoutineDraft): void {
+  const defaultCost = routine.language === 'c' || routine.language === 'internal' ? 1 : 100;
+  if (routine.cost === defaultCost) delete routine.cost;
+  if (routine.rows === 1000) delete routine.rows;
+  if (routine.set !== undefined) {
+    routine.set = Object.fromEntries(
+      Object.entries(routine.set).sort(([left], [right]) => compareStrings(left, right)),
+    );
+  }
+}
+
+/**
+ * The OR REPLACE restrictions the importer can see: input renames and multiple OUT names,
+ * decided by core's one shared parameter-replaceability rule so the plan refuses identically.
+ */
+function routineReplaceRefusal(
+  existing: Routine,
+  incoming: Routine,
+): { readonly form: string; readonly detail: string } | undefined {
+  const identity = routineSignature(incoming);
+  const kind = incoming.kind === 'procedure' ? 'PROCEDURE' : 'FUNCTION';
+  const inputs = (routine: Routine): RoutineArgument[] =>
+    (routine.parameters ?? []).filter(
+      (parameter) =>
+        parameter.mode === 'in' || parameter.mode === 'inout' || parameter.mode === 'variadic',
+    );
+  const blocker = routineParameterReplaceBlocker(
+    existing.parameters ?? [],
+    incoming.parameters ?? [],
+  );
+  if (blocker === 'input-rename') {
+    const oldInputs = inputs(existing);
+    const newInputs = inputs(incoming);
+    for (let index = 0; index < Math.min(oldInputs.length, newInputs.length); index += 1) {
+      const oldName = oldInputs[index]?.name;
+      const newName = newInputs[index]?.name;
+      if (oldName !== undefined && oldName !== newName) {
+        return {
+          form: 'argument-rename',
+          detail: `CREATE OR REPLACE ${kind} ${identity} cannot rename input argument "${oldName}" to "${newName ?? '(unnamed)'}"; the routine is marked unsupported`,
+        };
+      }
+    }
+  }
+  if (blocker === 'out-name') {
+    return {
+      form: 'out-name-change',
+      detail: `CREATE OR REPLACE ${kind} ${identity} cannot change OUT parameter names; the routine is marked unsupported`,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * `CREATE [OR REPLACE] FUNCTION/PROCEDURE` → a `Routine`. Parameters keep the written type and
+ * DEFAULT text; identity takes the parser's canonical input types. The option surface is
+ * enumerated and normalized; every other `DefElem`, and the SQL-standard body, is refused by
+ * name onto the routine instead of being dropped.
+ */
+function translateCreateRoutine(
+  statement: ParsedStatement,
+  create: CreateFunctionStmt,
+  programmable: ProgrammableDrafts,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const sql = statement.sql;
+  const end = statementTextEnd(sql, 0);
+  const names = stringList(create.funcname);
+  const schema = names.length >= 2 ? names[names.length - 2]! : 'public';
+  const name = names.at(-1) ?? '';
+  const kind: Routine['kind'] = create.is_procedure === true ? 'procedure' : 'function';
+  const optionNodes = (create.options ?? []).flatMap((node) =>
+    'DefElem' in node ? [node.DefElem] : [],
+  );
+
+  const parameters: RoutineArgument[] = [];
+  const args: string[] = [];
+  const unreadableDefaults: string[] = [];
+  for (const [index, node] of (create.parameters ?? []).entries()) {
+    if (!('FunctionParameter' in node)) continue;
+    const parameter = node.FunctionParameter;
+    const mode = routineParameterMode(parameter.mode);
+    const type = parameter.argType;
+    const typeFrom =
+      type?.location !== undefined && type.location >= 0
+        ? byteOffsetToUtf16(sql, type.location)
+        : undefined;
+    const limit =
+      typeFrom === undefined
+        ? end
+        : routineParameterLimit(sql, create, optionNodes, index, typeFrom, end);
+    const typeText =
+      type === undefined
+        ? ''
+        : typeFrom !== undefined
+          ? sliceWrittenType(sql, typeFrom, limit)
+          : typeNameText(type);
+    if (type !== undefined && mode !== 'out' && mode !== 'table') {
+      args.push(canonicalArgumentType(type));
+    }
+    const argument: Mutable<RoutineArgument> = { mode, type: typeText };
+    if (parameter.name !== undefined && parameter.name !== '') argument.name = parameter.name;
+    if (parameter.defexpr !== undefined) {
+      const text = parameterDefaultText(statement, parameter, limit);
+      if (text !== undefined) argument.default = text;
+      else unreadableDefaults.push(parameter.name ?? '(unnamed)');
+    }
+    parameters.push(argument);
+  }
+
+  const routine: RoutineDraft = {
+    schema,
+    name,
+    args,
+    kind,
+    ...(parameters.length === 0 ? {} : { parameters }),
+    body: '',
+    bodyKind: 'as',
+    volatility: 'volatile',
+    strict: false,
+    security: 'invoker',
+    parallel: 'unsafe',
+  };
+  if (create.replace === true) routine.replace = true;
+  const returnType = readRoutineReturnType(
+    sql,
+    create,
+    optionNodes,
+    end,
+    parameters.some((parameter) => parameter.mode === 'table'),
+  );
+  if (returnType !== undefined) routine.returnType = returnType;
+
+  const refusals: Array<{ form: string; detail: string; location?: number }> = [];
+  for (const parameterName of unreadableDefaults) {
+    refusals.push({
+      form: 'default',
+      detail: `default on parameter ${parameterName} of ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+    });
+  }
+  let asOption: DefElem | undefined;
+  let cost: number | undefined;
+  let rows: number | undefined;
+  for (const option of optionNodes) {
+    const optionName = option.defname ?? '';
+    switch (optionName) {
+      case 'as':
+        asOption = option;
+        break;
+      case 'language': {
+        const value = defString(option);
+        if (value === undefined) {
+          refusals.push({
+            form: 'option',
+            detail: `option language on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+            location: option.location,
+          });
+        } else {
+          routine.language = value;
+        }
+        break;
+      }
+      case 'volatility': {
+        const value = defString(option);
+        if (value === 'immutable' || value === 'stable' || value === 'volatile') {
+          routine.volatility = value;
+        } else {
+          refusals.push({
+            form: 'option',
+            detail: `option volatility on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+            location: option.location,
+          });
+        }
+        break;
+      }
+      case 'strict':
+        routine.strict = defBoolean(option) === true;
+        break;
+      case 'security':
+        routine.security = defBoolean(option) === true ? 'definer' : 'invoker';
+        break;
+      case 'parallel': {
+        const value = defString(option);
+        if (value === 'safe' || value === 'restricted' || value === 'unsafe') {
+          routine.parallel = value;
+        } else {
+          refusals.push({
+            form: 'option',
+            detail: `option parallel on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+            location: option.location,
+          });
+        }
+        break;
+      }
+      case 'cost':
+        cost = defNumber(option);
+        break;
+      case 'rows':
+        rows = defNumber(option);
+        break;
+      case 'support': {
+        const arg = option.arg;
+        if (arg !== undefined && 'List' in arg) {
+          routine.support = stringList(arg.List.items).join('.');
+        } else {
+          refusals.push({
+            form: 'option',
+            detail: `option support on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+            location: option.location,
+          });
+        }
+        break;
+      }
+      case 'set': {
+        const entry = readSetOption(option);
+        if (entry === undefined) {
+          refusals.push({
+            form: 'set',
+            detail: `SET on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+            location: option.location,
+          });
+        } else {
+          routine.set = { ...(routine.set ?? {}), [entry.name]: entry.value };
+        }
+        break;
+      }
+      case 'window':
+        if (defBoolean(option) === true) routine.window = true;
+        break;
+      case 'leakproof':
+        if (defBoolean(option) === true) routine.leakproof = true;
+        break;
+      default:
+        refusals.push({
+          form: 'option',
+          detail: `option ${optionName} on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+          location: option.location,
+        });
+    }
+  }
+  if (cost !== undefined) routine.cost = cost;
+  if (rows !== undefined) routine.rows = rows;
+  normalizeRoutineDefaults(routine);
+
+  // A WINDOW function is prokind 'w', which the catalog read excludes by name; the dump path
+  // excludes it too so the two read paths can never disagree.
+  if (routine.window === true) {
+    const signature = routineSignature(routine);
+    diagnostics.push(skipStatement(statement, `window function ${signature}`, signature));
+    return;
+  }
+
+  if (asOption !== undefined)
+    routine.body = readAsBody(statement, asOption, optionNodes, end) ?? '';
+  if (create.sql_body !== undefined) {
+    refusals.push({
+      form: 'sql_body',
+      detail: `SQL-standard body on ${routineSignature(routine)} is not represented yet; the routine is marked unsupported`,
+    });
+  }
+
+  const key = routineKey(routine.schema, routine.name, routine.args);
+  const existing = programmable.routines.get(key);
+  if (routine.replace === true && existing !== undefined) {
+    const refusal = routineReplaceRefusal(existing, routine);
+    if (refusal !== undefined) refusals.push(refusal);
+    // CREATE OR REPLACE keeps the routine's owner, ACL, and comment; a later ALTER/GRANT/
+    // COMMENT may have set them on the draft this statement replaces, so carry them over.
+    if (existing.owner !== undefined) routine.owner = existing.owner;
+    if (existing.privileges !== undefined) routine.privileges = existing.privileges;
+    if (existing.comment !== undefined) routine.comment = existing.comment;
+  }
+  for (const refusal of refusals) {
+    refuseProgrammableForm(
+      routine,
+      routineSignature(routine),
+      refusal.form,
+      refusal.detail,
+      sourcePosition(statement, refusal.location),
+      diagnostics,
+    );
+  }
+  programmable.routines.set(key, routine);
+}
+
+/** One lexical token of a statement: a bare word (uppercased) or a whole quoted span. */
+interface SqlToken {
+  readonly word?: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** The tokens of `[from, to)`, skipping trivia and keeping quoted spans whole. */
+function sqlTokens(text: string, from: number, to: number): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let index = from;
+  while (index < to) {
+    index = skipTrivia(text, index);
+    if (index >= to) break;
+    const character = text[index]!;
+    if (character === "'" || character === '"') {
+      const end = quotedSpanEnd(text, index);
+      tokens.push({ start: index, end });
+      index = end;
+      continue;
+    }
+    if (character === '$') {
+      const end = dollarQuotedEnd(text, index);
+      if (end !== null) {
+        tokens.push({ start: index, end });
+        index = end;
+        continue;
+      }
+    }
+    if (/[A-Za-z_\u0080-\uffff]/.test(character)) {
+      let end = index + 1;
+      while (end < to && /[A-Za-z0-9_$\u0080-\uffff]/.test(text[end]!)) end += 1;
+      tokens.push({ word: text.slice(index, end).toUpperCase(), start: index, end });
+      index = end;
+      continue;
+    }
+    tokens.push({ start: index, end: index + 1 });
+    index += 1;
+  }
+  return tokens;
+}
+
+/** The event words a trigger can name, mapped to the model's spelling. */
+const TRIGGER_EVENTS: Readonly<Record<string, Trigger['events'][number]>> = {
+  INSERT: 'insert',
+  UPDATE: 'update',
+  DELETE: 'delete',
+  TRUNCATE: 'truncate',
+};
+
+/**
+ * `pg_get_triggerdef`'s event order: INSERT, DELETE, UPDATE, TRUNCATE. Both import paths
+ * canonicalize to it, so a dump's declaration order never diffs against the catalog.
+ */
+const TRIGGER_EVENT_ORDER: readonly Trigger['events'][number][] = [
+  'insert',
+  'delete',
+  'update',
+  'truncate',
+];
+
+/** The events as a set, in `pg_get_triggerdef`'s canonical order. */
+function canonicalTriggerEvents(events: readonly Trigger['events'][number][]): Trigger['events'] {
+  return TRIGGER_EVENT_ORDER.filter((event) => events.includes(event));
+}
+
+/** The parser's trigger timing bitmask: BEFORE is 2, INSTEAD OF is 64, AFTER is 0. */
+function triggerTiming(timing: number | undefined): Trigger['timing'] {
+  const bits = timing ?? 0;
+  if ((bits & 64) !== 0) return 'instead of';
+  if ((bits & 2) !== 0) return 'before';
+  return 'after';
+}
+
+/** The event bitmask fallback: PostgreSQL's own bits, in `pg_get_triggerdef` order. */
+function triggerEventsFromBits(events: number | undefined): Trigger['events'] {
+  const bits = events ?? 0;
+  const list: Array<Trigger['events'][number]> = [];
+  if ((bits & 4) !== 0) list.push('insert');
+  if ((bits & 8) !== 0) list.push('delete');
+  if ((bits & 16) !== 0) list.push('update');
+  if ((bits & 32) !== 0) list.push('truncate');
+  return list;
+}
+
+/**
+ * The trigger's events, canonicalized to `pg_get_triggerdef`'s order. The AST collapses them
+ * into a bitmask, so the written order is recovered from the tokens between the timing word
+ * and `ON`; the bitmask order is the fallback when the tokens cannot be read.
+ */
+function triggerEvents(
+  tokens: readonly SqlToken[],
+  relationAt: number | undefined,
+  events: number | undefined,
+): Trigger['events'] {
+  let onIndex = -1;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (relationAt !== undefined && token.start >= relationAt) break;
+    if (token.word === 'ON') onIndex = index;
+  }
+  const triggerIndex = tokens.findIndex((token) => token.word === 'TRIGGER');
+  if (onIndex === -1 || triggerIndex === -1) return triggerEventsFromBits(events);
+  let timingIndex = -1;
+  for (let index = triggerIndex + 2; index < onIndex; index += 1) {
+    const word = tokens[index]!.word;
+    if (word === 'BEFORE' || word === 'AFTER' || word === 'INSTEAD') {
+      timingIndex = index;
+      break;
+    }
+  }
+  if (timingIndex === -1) return triggerEventsFromBits(events);
+
+  const collected: Array<Trigger['events'][number]> = [];
+  let inColumnList = false;
+  for (let index = timingIndex + 1; index < onIndex; index += 1) {
+    const word = tokens[index]!.word;
+    if (word === undefined) continue;
+    if (word === 'OF') {
+      inColumnList = true;
+      continue;
+    }
+    if (word === 'OR') {
+      inColumnList = false;
+      continue;
+    }
+    if (inColumnList) continue;
+    const event = TRIGGER_EVENTS[word];
+    if (event !== undefined) collected.push(event);
+  }
+  return collected.length === 0 ? triggerEventsFromBits(events) : canonicalTriggerEvents(collected);
+}
+
+/** `ROW` or `STATEMENT` as the source stated it; absent when it stated neither. */
+function triggerLevel(row: boolean | undefined, tokens: readonly SqlToken[]): Trigger['level'] {
+  if (row === true) return 'row';
+  for (let index = 0; index < tokens.length - 2; index += 1) {
+    if (tokens[index]!.word !== 'FOR' || tokens[index + 1]?.word !== 'EACH') continue;
+    const word = tokens[index + 2]!.word;
+    if (word === 'ROW') return 'row';
+    if (word === 'STATEMENT') return 'statement';
+  }
+  return undefined;
+}
+
+/** The WHEN condition between its required parentheses, whitespace-normalized. */
+function triggerWhenClause(
+  sql: string,
+  tokens: readonly SqlToken[],
+  relationAt: number | undefined,
+): string | undefined {
+  let when = -1;
+  let execute = -1;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (relationAt !== undefined && token.start < relationAt) continue;
+    if (when === -1 && token.word === 'WHEN') when = index;
+    if (when !== -1 && token.word === 'EXECUTE') {
+      execute = index;
+      break;
+    }
+  }
+  if (when === -1) return undefined;
+  const from = tokens[when]!.end;
+  const to = execute === -1 ? sql.length : tokens[execute]!.start;
+  return stripOuterParentheses(normalizeSourceText(sql.slice(from, to)));
+}
+
+/** `text` without one balanced outer parenthesis pair; unchanged otherwise. */
+function stripOuterParentheses(text: string): string {
+  if (!text.startsWith('(') || !text.endsWith(')')) return text;
+  let depth = 0;
+  let index = 0;
+  while (index < text.length) {
+    const character = text[index]!;
+    if (character === "'" || character === '"') {
+      index = quotedSpanEnd(text, index);
+      continue;
+    }
+    if (character === '$') {
+      const end = dollarQuotedEnd(text, index);
+      if (end !== null) {
+        index = end;
+        continue;
+      }
+    }
+    if (character === '(') depth += 1;
+    else if (character === ')') {
+      depth -= 1;
+      if (depth === 0 && index < text.length - 1) return text;
+    }
+    index += 1;
+  }
+  return text.slice(1, -1).trim();
+}
+
+/** The routine a trigger calls, as the model's schema-qualified identity. */
+function triggerFunction(funcname: readonly Node[] | undefined): TableIdentity {
+  const names = stringList(funcname);
+  const name = names.at(-1) ?? '';
+  const schema = names.length >= 2 ? names[names.length - 2]! : 'public';
+  return { schema, name };
+}
+
+/**
+ * `CREATE TRIGGER` → a `Trigger`. Table-targeted BEFORE/AFTER forms are modeled; INSTEAD OF,
+ * transition tables, trigger arguments, a constraint trigger's FROM relation, and
+ * deferrability are refused by name onto the trigger. A target that is not a modeled table is
+ * refused in the final pass, once every table and view is known.
+ */
+function translateCreateTrigger(
+  statement: ParsedStatement,
+  create: CreateTrigStmt,
+  programmable: ProgrammableDrafts,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const sql = statement.sql;
+  const end = statementTextEnd(sql, 0);
+  const table: TableIdentity = {
+    schema: create.relation?.schemaname ?? 'public',
+    name: create.relation?.relname ?? '',
+  };
+  const name = create.trigname ?? '';
+  const identity = `${table.schema}.${table.name}.${name}`;
+  const relationAt =
+    create.relation?.location !== undefined && create.relation.location >= 0
+      ? byteOffsetToUtf16(sql, create.relation.location)
+      : undefined;
+  const tokens = sqlTokens(sql, 0, end);
+
+  const draft: TriggerDraft = {
+    table,
+    name,
+    timing: triggerTiming(create.timing),
+    events: triggerEvents(tokens, relationAt, create.events),
+    function: triggerFunction(create.funcname),
+  };
+  const level = triggerLevel(create.row, tokens);
+  if (level !== undefined) draft.level = level;
+  if (create.columns !== undefined && create.columns.length > 0) {
+    draft.columns = stringList(create.columns);
+  }
+  const when = triggerWhenClause(sql, tokens, relationAt);
+  if (when !== undefined) draft.when = when;
+  if (create.isconstraint === true) draft.constraint = true;
+
+  const refusals: Array<{ form: string; detail: string; location?: number }> = [];
+  if (draft.timing === 'instead of') {
+    refusals.push({
+      form: 'instead-of',
+      detail: `INSTEAD OF trigger ${identity} is not represented yet; the trigger is marked unsupported`,
+    });
+  }
+  if ((create.transitionRels ?? []).length > 0) {
+    refusals.push({
+      form: 'transition-table',
+      detail: `transition tables on trigger ${identity} are not represented yet; the trigger is marked unsupported`,
+    });
+  }
+  if ((create.args ?? []).length > 0) {
+    refusals.push({
+      form: 'arguments',
+      detail: `trigger arguments on ${identity} are not represented yet; the trigger is marked unsupported`,
+    });
+  }
+  if (create.constrrel !== undefined) {
+    refusals.push({
+      form: 'constraint-from',
+      detail: `constraint trigger ${identity} has a FROM relation, which is not represented yet; the trigger is marked unsupported`,
+    });
+  }
+  if (create.deferrable === true || create.initdeferred === true) {
+    refusals.push({
+      form: 'deferrability',
+      detail: `deferrable constraint trigger ${identity} is not represented yet; the trigger is marked unsupported`,
+    });
+  }
+  for (const refusal of refusals) {
+    refuseProgrammableForm(
+      draft,
+      identity,
+      refusal.form,
+      refusal.detail,
+      sourcePosition(statement, refusal.location),
+      diagnostics,
+    );
+  }
+
+  const key = programmableDraftKey('trigger', table, name);
+  programmable.triggers.set(key, draft);
+  programmable.positions.set(key, statement.start);
+}
+
+/** The rule events the model can carry. */
+const RULE_EVENTS: Readonly<Record<string, Rule['event']>> = {
+  CMD_SELECT: 'select',
+  CMD_INSERT: 'insert',
+  CMD_UPDATE: 'update',
+  CMD_DELETE: 'delete',
+};
+
+/** The WHERE condition of a rule, between `WHERE` and `DO`, whitespace-normalized. */
+function ruleWhereClause(
+  sql: string,
+  tokens: readonly SqlToken[],
+  relationAt: number | undefined,
+): string | undefined {
+  let where = -1;
+  let doIndex = -1;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (relationAt !== undefined && token.start < relationAt) continue;
+    if (where === -1 && token.word === 'WHERE') where = index;
+    if (where !== -1 && token.word === 'DO') {
+      doIndex = index;
+      break;
+    }
+  }
+  if (where === -1 || doIndex === -1) return undefined;
+  return normalizeSourceText(sql.slice(tokens[where]!.end, tokens[doIndex]!.start));
+}
+
+/**
+ * `CREATE [OR REPLACE] RULE` → a `Rule` only for `DO INSTEAD NOTHING`; an action-free rule that
+ * is not INSTEAD is skipped by name because PostgreSQL discards it. A rule with any
+ * action is kept with a named refusal, never partially modeled; a non-table target is refused
+ * in the final pass.
+ */
+function translateCreateRule(
+  statement: ParsedStatement,
+  rule: RuleStmt,
+  programmable: ProgrammableDrafts,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const table: TableIdentity = {
+    schema: rule.relation?.schemaname ?? 'public',
+    name: rule.relation?.relname ?? '',
+  };
+  const name = rule.rulename ?? '';
+  const identity = `${table.schema}.${table.name}.${name}`;
+  const event = RULE_EVENTS[rule.event ?? ''];
+  if (event === undefined) {
+    const { description, object } = describeStatement({ RuleStmt: rule });
+    diagnostics.push(skipStatement(statement, `${description} (unsupported event)`, object));
+    return;
+  }
+
+  const sql = statement.sql;
+  const end = statementTextEnd(sql, 0);
+  const relationAt =
+    rule.relation?.location !== undefined && rule.relation.location >= 0
+      ? byteOffsetToUtf16(sql, rule.relation.location)
+      : undefined;
+  const tokens = sqlTokens(sql, 0, end);
+
+  // rewriteDefine.c: "discard rule if it's null action and not INSTEAD; it's a no-op".
+  // PostgreSQL keeps nothing, so a modeled phantom would plan a statement that never exists.
+  if ((rule.actions ?? []).length === 0 && rule.instead !== true) {
+    diagnostics.push(
+      skipStatement(
+        statement,
+        `CREATE RULE ${identity} with no action that is not INSTEAD (PostgreSQL discards it)`,
+        identity,
+      ),
+    );
+    return;
+  }
+
+  const draft: RuleDraft = { table, name, event };
+  const where = ruleWhereClause(sql, tokens, relationAt);
+  if (where !== undefined && where !== '') draft.where = where;
+
+  const refusals: Array<{ form: string; detail: string; location?: number }> = [];
+  if ((rule.actions ?? []).length > 0) {
+    refusals.push({
+      form: 'rule-action',
+      detail: `actions on rule ${identity} are not represented yet; the rule is marked unsupported`,
+    });
+  }
+  for (const refusal of refusals) {
+    refuseProgrammableForm(
+      draft,
+      identity,
+      refusal.form,
+      refusal.detail,
+      sourcePosition(statement, refusal.location),
+      diagnostics,
+    );
+  }
+
+  const key = programmableDraftKey('rule', table, name);
+  programmable.rules.set(key, draft);
+  programmable.positions.set(key, statement.start);
+}
+
+/** The object types whose `DROP` names a programmable object this importer models. */
+const PROGRAMMABLE_DROP_TYPES: ReadonlySet<string> = new Set([
+  'OBJECT_FUNCTION',
+  'OBJECT_PROCEDURE',
+  'OBJECT_ROUTINE',
+  'OBJECT_TRIGGER',
+  'OBJECT_RULE',
+]);
+
+/** Whether a `DropStmt.removeType` is one of the programmable families. */
+function isProgrammableDropType(type: string | undefined): boolean {
+  return type !== undefined && PROGRAMMABLE_DROP_TYPES.has(type);
+}
+
+/** The `[schema.]table.name` a trigger or rule `DROP`/`COMMENT` list carries. */
+function programmableObjectTarget(
+  parts: readonly string[],
+): { readonly table: TableIdentity; readonly name: string } | undefined {
+  if (parts.length === 3) {
+    return { table: { schema: parts[0]!, name: parts[1]! }, name: parts[2]! };
+  }
+  if (parts.length === 2) return { table: { schema: 'public', name: parts[0]! }, name: parts[1]! };
+  return undefined;
+}
+
+/**
+ * `DROP FUNCTION/PROCEDURE/ROUTINE/TRIGGER/RULE` removes the named draft, so a dump that drops
+ * and re-creates (or drops for good) ends in its real final state. A routine drop without an
+ * argument list removes its only overload; an ambiguous one is named and left alone. A drop of
+ * something never imported is the restore noise of a `--clean` dump and stays silent.
+ */
+function translateDropProgrammable(
+  statement: ParsedStatement,
+  drop: DropStmt,
+  programmable: ProgrammableDrafts,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  for (const node of drop.objects ?? []) {
+    if (drop.removeType === 'OBJECT_TRIGGER' || drop.removeType === 'OBJECT_RULE') {
+      const target = programmableObjectTarget(commentObjectParts(node));
+      if (target === undefined) continue;
+      const family = drop.removeType === 'OBJECT_TRIGGER' ? 'trigger' : 'rule';
+      if (family === 'trigger') {
+        programmable.triggers.delete(programmableDraftKey(family, target.table, target.name));
+      } else {
+        programmable.rules.delete(programmableDraftKey(family, target.table, target.name));
+      }
+      continue;
+    }
+    if (!('ObjectWithArgs' in node)) continue;
+    const reference = routineReference(node.ObjectWithArgs);
+    const matches = matchingRoutines(programmable.routines, reference);
+    if (matches.length === 1) {
+      const found = matches[0]!;
+      programmable.routines.delete(routineKey(found.schema, found.name, found.args));
+    } else if (matches.length > 1) {
+      const signature = routineReferenceSignature(reference);
+      diagnostics.push(
+        skipStatement(
+          statement,
+          `DROP ${routineObjectWord(drop.removeType)} ${signature} (ambiguous without an argument list)`,
+          signature,
+        ),
+      );
+    }
+  }
+}
+
+/** `ALTER FUNCTION/PROCEDURE/ROUTINE … OWNER TO` sets the routine's owner. */
+function translateRoutineOwner(
+  statement: ParsedStatement,
+  alter: AlterOwnerStmt,
+  programmable: ProgrammableDrafts,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const word = routineObjectWord(alter.objectType);
+  const reference =
+    alter.object !== undefined && 'ObjectWithArgs' in alter.object
+      ? routineReference(alter.object.ObjectWithArgs)
+      : undefined;
+  const signature = reference === undefined ? word : routineReferenceSignature(reference);
+  const matches = reference === undefined ? [] : matchingRoutines(programmable.routines, reference);
+  if (matches.length !== 1) {
+    diagnostics.push(
+      skipStatement(
+        statement,
+        `ALTER ${word} ${signature} OWNER TO (routine not imported)`,
+        signature,
+      ),
+    );
+    return;
+  }
+  const owner = roleSpecName(alter.newowner);
+  if (owner === undefined) {
+    diagnostics.push(
+      skipStatement(
+        statement,
+        `ALTER ${word} ${signature} OWNER TO (unsupported role spec)`,
+        signature,
+      ),
+    );
+    return;
+  }
+  matches[0]!.owner = owner;
+}
+
+/** A routine privilege without its `WITH GRANT OPTION`. */
+function withoutRoutineGrantOption(privilege: RoutinePrivilege): RoutinePrivilege {
+  return {
+    grantee: privilege.grantee,
+    privileges: privilege.privileges === 'ALL' ? 'ALL' : [...privilege.privileges],
+    ...(privilege.columns === undefined ? {} : { columns: [...privilege.columns] }),
+    action: privilege.action,
+  };
+}
+
+/**
+ * Applies routine GRANT/REVOKE like the table path, with the explicit action: a grant replaces
+ * a revoke marker for the same privilege shape; a plain revoke removes expressed grants and
+ * records a revoke marker for a grantee that holds EXECUTE implicitly (`PUBLIC`, the routine's
+ * owner, or the session role the default ACL would name), so applying the model can reproduce
+ * the revocation.
+ */
+function applyRoutinePrivileges(
+  existing: readonly RoutinePrivilege[] | undefined,
+  incoming: readonly Grant[],
+  isGrant: boolean,
+  revokeOptionOnly: boolean,
+  implicitGrantees: ReadonlySet<string>,
+): readonly RoutinePrivilege[] {
+  let result: RoutinePrivilege[] = [...canonicalRoutinePrivileges(existing ?? [])];
+  for (const grant of incoming) {
+    if (isGrant) {
+      result = result.filter(
+        (candidate) => candidate.action !== 'revoke' || !sameGrantPrivileges(candidate, grant),
+      );
+      const index = result.findIndex(
+        (candidate) => candidate.action === 'grant' && sameGrantPrivileges(candidate, grant),
+      );
+      if (index === -1) {
+        result.push({ ...grant, action: 'grant' });
+      } else if (grant.grantOption === true && result[index]!.grantOption !== true) {
+        result[index] = { ...result[index]!, grantOption: true };
+      }
+    } else if (revokeOptionOnly) {
+      result = result.map((candidate) => {
+        if (candidate.action !== 'grant' || candidate.grantOption !== true) return candidate;
+        const matches =
+          grant.privileges === 'ALL'
+            ? candidate.grantee === grant.grantee
+            : sameGrantPrivileges(candidate, grant);
+        return matches ? withoutRoutineGrantOption(candidate) : candidate;
+      });
+    } else {
+      result =
+        grant.privileges === 'ALL'
+          ? result.filter(
+              (candidate) => candidate.action !== 'grant' || candidate.grantee !== grant.grantee,
+            )
+          : result.filter(
+              (candidate) => candidate.action !== 'grant' || !sameGrantPrivileges(candidate, grant),
+            );
+      // PUBLIC, the owner, and the session role hold EXECUTE implicitly through the default
+      // ACL, so a plain revoke from one of them always records the marker (even when it also
+      // removed an explicit grant): the final state is "holds nothing", which only the marker
+      // can reproduce.
+      const revokesExecute =
+        grant.privileges === 'ALL' ||
+        grant.privileges.some((privilege) => privilege.toLowerCase() === 'execute');
+      const marked = result.some(
+        (candidate) => candidate.action === 'revoke' && sameGrantPrivileges(candidate, grant),
+      );
+      if (implicitGrantees.has(grant.grantee) && revokesExecute && !marked) {
+        result.push({ ...grant, action: 'revoke' });
+      }
+    }
+  }
+  return canonicalRoutinePrivileges(result);
+}
+
+/** GRANT/REVOKE on routines: each named routine takes the mapped privilege list. */
+function translateRoutineGrant(
+  statement: ParsedStatement,
+  grant: GrantStmt,
+  programmable: ProgrammableDrafts,
+  diagnostics: PositionedDiagnostic[],
+  privilegeState: PrivilegeState,
+): void {
+  const isGrant = grant.is_grant === true;
+  const description = isGrant ? 'GRANT statement' : 'REVOKE statement';
+  const object = isGrant ? 'GRANT' : 'REVOKE';
+  const routines: RoutineDraft[] = [];
+  for (const node of grant.objects ?? []) {
+    if (!('ObjectWithArgs' in node)) {
+      diagnostics.push(skipStatement(statement, description, object));
+      return;
+    }
+    const matches = matchingRoutines(programmable.routines, routineReference(node.ObjectWithArgs));
+    if (matches.length !== 1) {
+      diagnostics.push(skipStatement(statement, description, object));
+      return;
+    }
+    routines.push(matches[0]!);
+  }
+  const grants = grantsFromStatement(grant, grant.grant_option === true);
+  if (routines.length === 0 || grants.length === 0) {
+    diagnostics.push(skipStatement(statement, description, object));
+    return;
+  }
+  const grantor = grant.grantor === undefined ? undefined : roleSpecName(grant.grantor);
+  for (const routine of routines) {
+    const owner = routine.owner ?? privilegeState.sessionAuthorization;
+    if (grantor !== undefined && grantor !== owner) {
+      diagnostics.push(skipStatement(statement, `${description} (non-owner grantor)`, object));
+      return;
+    }
+    const implicitGrantees = new Set(['PUBLIC']);
+    if (routine.owner !== undefined) implicitGrantees.add(routine.owner);
+    if (privilegeState.sessionAuthorization !== undefined) {
+      implicitGrantees.add(privilegeState.sessionAuthorization);
+    }
+    routine.privileges = applyRoutinePrivileges(
+      routine.privileges,
+      grants,
+      isGrant,
+      !isGrant && grant.grant_option === true,
+      implicitGrantees,
+    );
+  }
+}
+
+/** The routine a `COMMENT ON FUNCTION/PROCEDURE/ROUTINE` names, when exactly one matches. */
+function resolveRoutineComment(
+  comment: CommentStmt,
+  programmable: ProgrammableDrafts,
+): RoutineDraft | undefined {
+  if (comment.object === undefined || !('ObjectWithArgs' in comment.object)) return undefined;
+  const reference = routineReference(comment.object.ObjectWithArgs);
+  const kind =
+    comment.objtype === 'OBJECT_FUNCTION'
+      ? 'function'
+      : comment.objtype === 'OBJECT_PROCEDURE'
+        ? 'procedure'
+        : undefined;
+  const matches = matchingRoutines(programmable.routines, reference).filter(
+    (routine) => kind === undefined || routine.kind === kind,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Routines in canonical identity order: schema, name, then the input argument types. */
+function compareRoutines(left: Routine, right: Routine): number {
+  return (
+    compareStrings(left.schema, right.schema) ||
+    compareStrings(left.name, right.name) ||
+    compareStringArrays(left.args, right.args)
+  );
+}
+
+/** Triggers and rules in canonical identity order: target table, then their own name. */
+function compareProgrammableObjects(left: Trigger | Rule, right: Trigger | Rule): number {
+  return (
+    compareStrings(left.table.schema, right.table.schema) ||
+    compareStrings(left.table.name, right.table.name) ||
+    compareStrings(left.name, right.name)
+  );
+}
+
+/** A source position for a draft with no recorded statement (never the case for a draft). */
+const FALLBACK_POSITION: SourcePosition = { offset: 0, line: 1, column: 1 };
+
+/**
+ * The final pass over programmable drafts: a trigger or rule whose target relation is not a
+ * modeled table is refused by name (a view target is the deferred variant), because the model's
+ * identity is table-targeted only. Runs after every statement so DDL order cannot misjudge a
+ * forward reference.
+ */
+function finalizeProgrammableDrafts(
+  drafts: ProgrammableDrafts,
+  tables: ReadonlyMap<string, TableDraft>,
+  views: ReadonlyMap<string, ViewDraft>,
+  diagnostics: PositionedDiagnostic[],
+): void {
+  const check = (
+    family: 'trigger' | 'rule',
+    draft: TriggerDraft | RuleDraft,
+    position: SourcePosition,
+  ): void => {
+    const table = draft.table;
+    if (tables.has(tableKey(table.schema, table.name))) return;
+    const identity = `${table.schema}.${table.name}.${draft.name}`;
+    const target = `${table.schema}.${table.name}`;
+    const detail = views.has(tableKey(table.schema, table.name))
+      ? `${family} ${identity} targets view ${target}, which is not a modeled table`
+      : `${family} ${identity} targets ${target}, which is not a modeled table`;
+    refuseProgrammableForm(draft, identity, 'view-target', detail, position, diagnostics);
+  };
+  for (const [key, trigger] of drafts.triggers) {
+    check('trigger', trigger, drafts.positions.get(key) ?? FALLBACK_POSITION);
+  }
+  for (const [key, rule] of drafts.rules) {
+    check('rule', rule, drafts.positions.get(key) ?? FALLBACK_POSITION);
+  }
+  for (const routine of drafts.routines.values()) {
+    if (routine.privileges === undefined) continue;
+    if (routine.privileges.length === 0) {
+      delete routine.privileges;
+    } else {
+      routine.privileges = canonicalRoutinePrivileges(routine.privileges);
+    }
   }
 }
 

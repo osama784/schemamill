@@ -27,7 +27,16 @@ import type {
   Policy,
   PolicyPhaseRefusal,
   PrimaryKey,
+  ProgrammableObjectIdentity,
   RowLevelSecurity,
+  Routine,
+  RoutineArgument,
+  RoutineFieldChange,
+  RoutineIdentity,
+  RoutinePrivilege,
+  RoutineReference,
+  Rule,
+  RuleFieldChange,
   Sequence,
   SequenceFieldChange,
   SequenceIdentity,
@@ -37,7 +46,10 @@ import type {
   TableChange,
   TableIdentity,
   TransactionGroup,
+  Trigger,
+  TriggerFieldChange,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
   ViewDependency,
   ViewFieldChange,
@@ -85,7 +97,7 @@ export type JsonDocumentInput =
       readonly sql?: string;
     };
 
-/** The four v1 family counts in `serializeModel` order, plus the opt-in default-privilege count. */
+/** The family counts in `serializeModel` order, plus the opt-in default-privilege count. */
 export interface JsonModelCounts {
   readonly tables: number;
   readonly sequences: number;
@@ -93,6 +105,9 @@ export interface JsonModelCounts {
   readonly extensions: number;
   /** Emitted after `extensions` only under `--json-counts`; 0 when the model declares none. */
   readonly defaultPrivileges?: number;
+  readonly routines: number;
+  readonly triggers: number;
+  readonly rules: number;
 }
 
 /** A side's provenance: `path` is present exactly for a dump, never for a workspace. */
@@ -235,6 +250,9 @@ function mapModelCounts(model: Model, includeCounts: boolean): JsonModelCounts {
     views: model.views.length,
     extensions: model.extensions.length,
     ...(includeCounts ? { defaultPrivileges: model.defaultPrivileges?.length ?? 0 } : {}),
+    routines: model.routines?.length ?? 0,
+    triggers: model.triggers?.length ?? 0,
+    rules: model.rules?.length ?? 0,
   };
 }
 
@@ -273,6 +291,32 @@ function mapPolicyPhaseRefusal(refusal: PolicyPhaseRefusal): JsonPolicyRefusalDt
 
 function mapTableIdentity(identity: TableIdentity): object {
   return { schema: identity.schema, name: identity.name };
+}
+
+function mapRoutineIdentity(identity: RoutineIdentity): object {
+  return { schema: identity.schema, name: identity.name };
+}
+
+function mapProgrammableObjectIdentity(identity: ProgrammableObjectIdentity): object {
+  return { table: mapTableIdentity(identity.table), name: identity.name };
+}
+
+/**
+ * A refusal target: the table variant keeps the bare `TableIdentity` spelling, and the
+ * programmable families carry their `kind` discriminant and nested identity.
+ */
+function mapUnsupportedFormTarget(target: UnsupportedFormTarget): object {
+  if (!('kind' in target)) return mapTableIdentity(target);
+  switch (target.kind) {
+    case 'routine':
+      return { kind: 'routine', routine: mapRoutineIdentity(target.routine) };
+    case 'trigger':
+      return { kind: 'trigger', trigger: mapProgrammableObjectIdentity(target.trigger) };
+    case 'rule':
+      return { kind: 'rule', rule: mapProgrammableObjectIdentity(target.rule) };
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
 }
 
 function mapSequenceIdentity(identity: SequenceIdentity): object {
@@ -470,6 +514,116 @@ function mapExtension(extension: Extension): object {
   };
 }
 
+/** A routine reference: identity, canonical argument types, and kind. */
+function mapRoutineReference(reference: RoutineReference): object {
+  return {
+    schema: reference.schema,
+    name: reference.name,
+    args: [...reference.args],
+    kind: reference.kind,
+  };
+}
+
+/** One routine privilege: the grant fields plus the explicit action. */
+function mapRoutinePrivilege(privilege: RoutinePrivilege): object {
+  return { ...mapGrant(privilege), action: privilege.action };
+}
+
+/** One routine argument: mode, optional name, opaque type, and optional default. */
+function mapRoutineArgument(argument: RoutineArgument): object {
+  return {
+    mode: argument.mode,
+    ...(argument.name === undefined ? {} : { name: argument.name }),
+    type: argument.type,
+    ...(argument.default === undefined ? {} : { default: argument.default }),
+  };
+}
+
+/** A routine, with `serializeModel`'s field names and optional-field omission. */
+function mapRoutine(routine: Routine): object {
+  return {
+    schema: routine.schema,
+    name: routine.name,
+    args: [...routine.args],
+    kind: routine.kind,
+    ...(routine.parameters === undefined
+      ? {}
+      : { parameters: routine.parameters.map(mapRoutineArgument) }),
+    body: routine.body,
+    bodyKind: routine.bodyKind,
+    ...(routine.language === undefined ? {} : { language: routine.language }),
+    volatility: routine.volatility,
+    strict: routine.strict,
+    security: routine.security,
+    parallel: routine.parallel,
+    ...(routine.cost === undefined ? {} : { cost: routine.cost }),
+    ...(routine.rows === undefined ? {} : { rows: routine.rows }),
+    ...(routine.support === undefined ? {} : { support: routine.support }),
+    ...(routine.set === undefined ? {} : { set: { ...routine.set } }),
+    ...(routine.window === undefined ? {} : { window: routine.window }),
+    ...(routine.leakproof === undefined ? {} : { leakproof: routine.leakproof }),
+    ...(routine.returnType === undefined ? {} : { returnType: routine.returnType }),
+    ...(routine.owner === undefined ? {} : { owner: routine.owner }),
+    ...(routine.privileges === undefined
+      ? {}
+      : { privileges: routine.privileges.map(mapRoutinePrivilege) }),
+    ...(routine.comment === undefined ? {} : { comment: routine.comment }),
+    ...(routine.replace === true ? { replace: true } : {}),
+    ...(routine.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: routine.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/** A trigger, with `serializeModel`'s field names and optional-field omission. */
+function mapTrigger(trigger: Trigger): object {
+  return {
+    table: mapTableIdentity(trigger.table),
+    name: trigger.name,
+    timing: trigger.timing,
+    events: [...trigger.events],
+    ...(trigger.level === undefined ? {} : { level: trigger.level }),
+    function: mapTableIdentity(trigger.function),
+    ...(trigger.columns === undefined ? {} : { columns: [...trigger.columns] }),
+    ...(trigger.when === undefined ? {} : { when: trigger.when }),
+    ...(trigger.constraint === undefined ? {} : { constraint: trigger.constraint }),
+    ...(trigger.comment === undefined ? {} : { comment: trigger.comment }),
+    ...(trigger.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: trigger.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
+/** A rule, with `serializeModel`'s field names and optional-field omission. */
+function mapRule(rule: Rule): object {
+  return {
+    table: mapTableIdentity(rule.table),
+    name: rule.name,
+    event: rule.event,
+    ...(rule.also === true ? { also: true } : {}),
+    ...(rule.where === undefined ? {} : { where: rule.where }),
+    ...(rule.comment === undefined ? {} : { comment: rule.comment }),
+    ...(rule.unsupportedForms === undefined
+      ? {}
+      : {
+          unsupportedForms: rule.unsupportedForms.map((form) => ({
+            ...form,
+            position: { ...form.position },
+          })),
+        }),
+  };
+}
+
 function mapTable(table: Table): object {
   return {
     schema: table.schema,
@@ -533,11 +687,18 @@ function mapDefaultPrivilege(privilege: DefaultPrivilege): object {
   };
 }
 
-/** The table or sequence a privilege step addresses. */
+/** The table, sequence, or routine a privilege step addresses. */
 function mapPrivilegeObject(object: ObjectPrivilegeTarget): object {
-  return object.kind === 'table'
-    ? { kind: 'table', table: mapTableIdentity(object.table) }
-    : { kind: 'sequence', sequence: mapSequenceIdentity(object.sequence) };
+  switch (object.kind) {
+    case 'table':
+      return { kind: 'table', table: mapTableIdentity(object.table) };
+    case 'sequence':
+      return { kind: 'sequence', sequence: mapSequenceIdentity(object.sequence) };
+    case 'routine':
+      return { kind: 'routine', routine: mapRoutineReference(object.routine) };
+    default:
+      return assertNever(object, 'ObjectPrivilegeTarget');
+  }
 }
 
 function mapIndexOwner(owner: IndexOwner): object {
@@ -626,6 +787,61 @@ function mapExtensionFieldChange(change: ExtensionFieldChange): object {
   return mapFieldPair(change.field, change.before, change.after);
 }
 
+function mapRoutineFieldChange(change: RoutineFieldChange): object {
+  if (change.field === 'parameters') {
+    return {
+      field: 'parameters',
+      ...(change.before === undefined ? {} : { before: change.before.map(mapRoutineArgument) }),
+      ...(change.after === undefined ? {} : { after: change.after.map(mapRoutineArgument) }),
+    };
+  }
+  if (change.field === 'privileges') {
+    return {
+      field: 'privileges',
+      ...(change.before === undefined ? {} : { before: change.before.map(mapRoutinePrivilege) }),
+      ...(change.after === undefined ? {} : { after: change.after.map(mapRoutinePrivilege) }),
+    };
+  }
+  if (change.field === 'set') {
+    return {
+      field: 'set',
+      ...(change.before === undefined ? {} : { before: { ...change.before } }),
+      ...(change.after === undefined ? {} : { after: { ...change.after } }),
+    };
+  }
+  return mapFieldPair(change.field, change.before, change.after);
+}
+
+function mapTriggerFieldChange(change: TriggerFieldChange): object {
+  switch (change.field) {
+    case 'events':
+      return { field: 'events', before: [...change.before], after: [...change.after] };
+    case 'function':
+      return {
+        field: 'function',
+        before: mapTableIdentity(change.before),
+        after: mapTableIdentity(change.after),
+      };
+    case 'columns':
+      return {
+        field: 'columns',
+        ...(change.before === undefined ? {} : { before: [...change.before] }),
+        ...(change.after === undefined ? {} : { after: [...change.after] }),
+      };
+    case 'timing':
+    case 'level':
+    case 'when':
+    case 'constraint':
+      return mapFieldPair(change.field, change.before, change.after);
+    default:
+      return assertNever(change, 'TriggerFieldChange');
+  }
+}
+
+function mapRuleFieldChange(change: RuleFieldChange): object {
+  return mapFieldPair(change.field, change.before, change.after);
+}
+
 // --- Comment targets and hazard entities ------------------------------------------------------
 
 function mapCommentTarget(target: CommentTarget): object {
@@ -650,6 +866,12 @@ function mapCommentTarget(target: CommentTarget): object {
       };
     case 'extension':
       return { kind: 'extension', extension: mapExtensionIdentity(target.extension) };
+    case 'routine':
+      return { kind: 'routine', routine: mapRoutineReference(target.routine) };
+    case 'trigger':
+      return { kind: 'trigger', trigger: mapProgrammableObjectIdentity(target.trigger) };
+    case 'rule':
+      return { kind: 'rule', rule: mapProgrammableObjectIdentity(target.rule) };
     case 'index':
       return {
         kind: 'index',
@@ -691,6 +913,17 @@ function mapCommentTarget(target: CommentTarget): object {
   }
 }
 
+/**
+ * A refused form's hazard identity key: the table variant keeps its original top-level `table`
+ * spelling, and the programmable families nest their identity under their own key.
+ */
+function mapRefusedFormIdentity(entity: Extract<HazardEntity, { kind: 'refused-form' }>): object {
+  if ('table' in entity) return { table: mapTableIdentity(entity.table) };
+  if ('routine' in entity) return { routine: mapRoutineIdentity(entity.routine) };
+  if ('trigger' in entity) return { trigger: mapProgrammableObjectIdentity(entity.trigger) };
+  return { rule: mapProgrammableObjectIdentity(entity.rule) };
+}
+
 function mapHazardEntity(entity: HazardEntity): object {
   switch (entity.kind) {
     case 'sequence':
@@ -729,7 +962,7 @@ function mapHazardEntity(entity: HazardEntity): object {
     case 'refused-form':
       return {
         kind: 'refused-form',
-        table: mapTableIdentity(entity.table),
+        ...mapRefusedFormIdentity(entity),
         form: entity.form,
         detail: entity.detail,
         position: { ...entity.position },
@@ -809,6 +1042,42 @@ function mapChange(change: Change): object {
         kind: 'extension-changed',
         extension: mapExtensionIdentity(change.extension),
         changes: change.changes.map(mapExtensionFieldChange),
+      };
+    case 'routine-added':
+      return { kind: 'routine-added', routine: mapRoutine(change.routine) };
+    case 'routine-removed':
+      return { kind: 'routine-removed', routine: mapRoutine(change.routine) };
+    case 'routine-changed':
+      return {
+        kind: 'routine-changed',
+        routine: mapRoutineReference(change.routine),
+        changes: change.changes.map(mapRoutineFieldChange),
+        before: mapRoutine(change.before),
+        after: mapRoutine(change.after),
+      };
+    case 'trigger-added':
+      return { kind: 'trigger-added', trigger: mapTrigger(change.trigger) };
+    case 'trigger-removed':
+      return { kind: 'trigger-removed', trigger: mapTrigger(change.trigger) };
+    case 'trigger-changed':
+      return {
+        kind: 'trigger-changed',
+        trigger: mapProgrammableObjectIdentity(change.trigger),
+        changes: change.changes.map(mapTriggerFieldChange),
+        before: mapTrigger(change.before),
+        after: mapTrigger(change.after),
+      };
+    case 'rule-added':
+      return { kind: 'rule-added', rule: mapRule(change.rule) };
+    case 'rule-removed':
+      return { kind: 'rule-removed', rule: mapRule(change.rule) };
+    case 'rule-changed':
+      return {
+        kind: 'rule-changed',
+        rule: mapProgrammableObjectIdentity(change.rule),
+        changes: change.changes.map(mapRuleFieldChange),
+        before: mapRule(change.before),
+        after: mapRule(change.after),
       };
     case 'default-privileges-changed':
       return {
@@ -1121,7 +1390,7 @@ function mapStep(step: Step): object {
     case 'refuse-unsupported-form':
       return {
         kind: 'refuse-unsupported-form',
-        identity: mapTableIdentity(step.identity),
+        identity: mapUnsupportedFormTarget(step.identity),
         form: step.form,
         detail: step.detail,
         position: { ...step.position },
@@ -1268,6 +1537,26 @@ function mapStep(step: Step): object {
       };
     case 'drop-extension':
       return { kind: 'drop-extension', extension: mapExtensionIdentity(step.extension) };
+    case 'create-routine':
+      return {
+        kind: 'create-routine',
+        routine: mapRoutine(step.routine),
+        ...(step.replace === true ? { replace: true } : {}),
+      };
+    case 'drop-routine':
+      return { kind: 'drop-routine', routine: mapRoutineReference(step.routine) };
+    case 'create-trigger':
+      return { kind: 'create-trigger', trigger: mapTrigger(step.trigger) };
+    case 'drop-trigger':
+      return { kind: 'drop-trigger', trigger: mapProgrammableObjectIdentity(step.trigger) };
+    case 'create-rule':
+      return {
+        kind: 'create-rule',
+        rule: mapRule(step.rule),
+        ...(step.replace === true ? { replace: true } : {}),
+      };
+    case 'drop-rule':
+      return { kind: 'drop-rule', rule: mapProgrammableObjectIdentity(step.rule) };
     case 'create-view':
       return { kind: 'create-view', view: mapView(step.view) };
     case 'drop-view':

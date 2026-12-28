@@ -4,7 +4,8 @@
  * The transport is the `psql` binary — the live harness's choice, so no client-library
  * dependency is added. One `-c` batch carries one `SELECT` returning one `json` document with
  * the `tables`, `columns`, `primaryKeys`, `indexes`, `constraints`, `notNullConstraints`,
- * `sequences`, `views`, and `extensions` sections plus a `detected_major` envelope key; `psql`
+ * `sequences`, `views`, `extensions`, `routines`, `triggers`, and `rules` sections plus a
+ * `detected_major` envelope key; `psql`
  * runs a single `-c` batch as one implicit transaction, so the sections share one snapshot. The child
  * environment's `PGOPTIONS` sets `search_path=''` — the congruence with `pg_dump`, which
  * reads the catalog under the same empty path, so `format_type`'s spelling matches the dumped
@@ -37,7 +38,11 @@
  * named while the identity still attaches, the constraint attributes the model does not carry
  * are flagged and named, an exclusion constraint is
  * skipped whole, and an index outside the importer's envelope or not valid and ready is
- * skipped and named while one on a non-default tablespace is kept and flagged. The one soft
+ * skipped and named while one on a non-default tablespace is kept and flagged. The programmable
+ * sections name and skip aggregates, window functions, SQL-standard bodies, and triggers or
+ * rules on partitioned, partition, or foreign targets; a trigger or rule on a view keeps the
+ * importer's refusal on its draft, and an action-bearing rule or one refused option is flagged
+ * with the importer's own wording. The one soft
  * envelope field is `detected_major`: a missing or non-integer value flags that version-sensitive
  * guidance cannot be determined, and a major below the supported floor reports an error, neither
  * failing the one-snapshot read. Every diagnostic keeps the import module's grammar: `object` is `<schema>.<table>` — for an index
@@ -71,13 +76,19 @@ import type {
   Index,
   Model,
   PrimaryKey,
+  ProgrammableUnsupportedForm,
   ReadResult,
+  Routine,
+  RoutinePrivilege,
+  Rule,
   Sequence,
   SequenceDataType,
   SequenceOwner,
+  SourcePosition,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   View,
   ViewCheckOption,
@@ -85,13 +96,19 @@ import type {
   ViewIdentity,
   ViewOutputColumn,
 } from '@schemamill/core';
-import { canonicalIntType, effectiveIdentity, effectiveSequence } from '@schemamill/core';
+import {
+  canonicalIntType,
+  canonicalRoutinePrivileges,
+  effectiveIdentity,
+  effectiveSequence,
+} from '@schemamill/core';
 import { parse, type IndexStmt } from 'libpg-query';
 
 import {
   checkConstraintStructureKey,
   classifyIndexEnvelope,
   type ExclusionDefinition,
+  importDump,
   parseExclusionDefinition,
   foreignKeyStructureKey,
   indexStructureKey,
@@ -178,6 +195,21 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * description. Extensions are not schema objects in the `pg_catalog`/`pg_%` sense, so the read
  * applies no namespace exclusion; the mapper returns the rows in name-only order.
  *
+ * The `routines`, `triggers`, and `rules` sections read the programmable families the model
+ * carries (ADR 0061). A routine row is a `pg_proc` entry in the same schema scope carrying its
+ * kind, the canonical DDL `pg_get_functiondef` deparses, its owner, its ACL exploded one
+ * privilege per row plus whether the ACL is the default (NULL), whether it has a SQL-standard
+ * body (read through the row's `jsonb` form, since `prosqlbody` exists only from PostgreSQL 14),
+ * and its comment. The read covers all four `pg_proc` kinds so aggregates and window functions
+ * can be named and skipped, never modeled: only functions and procedures enter the model.
+ * Trigger rows carry `pg_get_triggerdef`'s DDL and the target relation's kind; rule rows carry
+ * `pg_get_ruledef`'s. Both exclude internal triggers (`tgisinternal`), view `_RETURN` rules
+ * (the `views` section already models them), and extension members, which the dump importer
+ * never sees either. Decompiled DDL is canonical, not byte-identical to author input: the
+ * mapper runs each definition through the same dump importer, so the model keeps the
+ * importer's normalized meaning, and then attaches the owner, ACL, and comment the catalog
+ * read supplies.
+ *
  * One envelope key is not a section: `detected_major` is computed inside the same `SELECT` from
  * `current_setting('server_version_num')::int / 10000`, so detection needs no second `psql` batch
  * and no separate connection. It is guidance only — it never overrides the declared target.
@@ -185,7 +217,8 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * The comment columns are the PostgreSQL catalog's own: `obj_description` for a table,
  * sequence, view, or index (`pg_class`), for a primary key's or unique constraint's backing
  * index (`pg_class`, read through the constraint row), for a primary key or constraint
- * (`pg_constraint`), for an extension (`pg_extension`), and `col_description` for a column.
+ * (`pg_constraint`), for an extension (`pg_extension`), for a routine (`pg_proc`), a trigger
+ * (`pg_trigger`), or a rule (`pg_rewrite`), and `col_description` for a column.
  * Null means the object carries no comment; a server comment is never empty (PostgreSQL
  * deletes on empty). A primary key's description and its backing index's name and description
  * repeat on every key row, and the mapper requires the rows to agree.
@@ -603,6 +636,105 @@ SELECT json_build_object(
       ORDER BY extension.extname
     ) AS extension_row
   ), '[]'::json),
+  -- Functions and procedures are modeled; aggregates and window functions are read only to be
+  -- named and skipped. Extension members are excluded: the dump importer never sees them.
+  'routines', COALESCE((
+    SELECT json_agg(row_to_json(routine_row))
+    FROM (
+      SELECT
+        namespace.nspname AS schema,
+        proc.proname AS name,
+        proc.prokind AS prokind,
+        CASE WHEN proc.prokind IN ('f', 'p')
+          THEN pg_catalog.pg_get_functiondef(proc.oid)
+        END AS definition,
+        CASE WHEN proc.prokind IN ('f', 'p')
+          THEN pg_catalog.pg_get_userbyid(proc.proowner)
+        END AS owner,
+        CASE WHEN proc.prokind IN ('f', 'p') THEN proc.proacl IS NULL END AS "aclIsNull",
+        CASE WHEN proc.prokind IN ('f', 'p') THEN COALESCE((
+          SELECT json_agg(json_build_object(
+            'grantee', CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                            ELSE pg_catalog.pg_get_userbyid(acl.grantee) END,
+            'privilege', acl.privilege_type,
+            'grantOption', acl.is_grantable
+          ) ORDER BY acl.grantee, acl.privilege_type, acl.is_grantable)
+          FROM pg_catalog.aclexplode(proc.proacl) AS acl
+        ), '[]'::json) END AS privileges,
+        -- prosqlbody exists only from PostgreSQL 14: the jsonb form parses on 13 too.
+        CASE WHEN proc.prokind IN ('f', 'p')
+          THEN COALESCE(to_jsonb(proc) ->> 'prosqlbody', '') <> ''
+        END AS "hasSqlBody",
+        CASE WHEN proc.prokind IN ('f', 'p')
+          THEN pg_catalog.obj_description(proc.oid, 'pg_proc')
+        END AS comment
+      FROM pg_catalog.pg_proc AS proc
+      JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = proc.pronamespace
+      WHERE namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_proc'::regclass
+            AND dependency.objid = proc.oid
+            AND dependency.deptype = 'e'
+        )
+      ORDER BY namespace.nspname, proc.proname, proc.oid
+    ) AS routine_row
+  ), '[]'::json),
+  -- Internal triggers are the system's own; extension members are not the importer's either.
+  'triggers', COALESCE((
+    SELECT json_agg(row_to_json(trigger_row))
+    FROM (
+      SELECT
+        namespace.nspname AS schema,
+        relation.relname AS "tableName",
+        trigger.tgname AS name,
+        relation.relkind AS "targetKind",
+        relation.relispartition AS "targetIsPartition",
+        pg_catalog.pg_get_triggerdef(trigger.oid, false) AS definition,
+        pg_catalog.obj_description(trigger.oid, 'pg_trigger') AS comment
+      FROM pg_catalog.pg_trigger AS trigger
+      JOIN pg_catalog.pg_class AS relation ON relation.oid = trigger.tgrelid
+      JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+      WHERE NOT trigger.tgisinternal
+        AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_trigger'::regclass
+            AND dependency.objid = trigger.oid
+            AND dependency.deptype = 'e'
+        )
+      ORDER BY namespace.nspname, relation.relname, trigger.tgname
+    ) AS trigger_row
+  ), '[]'::json),
+  -- A view's _RETURN rule is the view definition the views section already models.
+  'rules', COALESCE((
+    SELECT json_agg(row_to_json(rule_row))
+    FROM (
+      SELECT
+        namespace.nspname AS schema,
+        relation.relname AS "tableName",
+        rewrite.rulename AS name,
+        relation.relkind AS "targetKind",
+        relation.relispartition AS "targetIsPartition",
+        pg_catalog.pg_get_ruledef(rewrite.oid, false) AS definition,
+        pg_catalog.obj_description(rewrite.oid, 'pg_rewrite') AS comment
+      FROM pg_catalog.pg_rewrite AS rewrite
+      JOIN pg_catalog.pg_class AS relation ON relation.oid = rewrite.ev_class
+      JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+      WHERE NOT (relation.relkind IN ('v', 'm') AND rewrite.rulename = '_RETURN')
+        AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_rewrite'::regclass
+            AND dependency.objid = rewrite.oid
+            AND dependency.deptype = 'e'
+        )
+      ORDER BY namespace.nspname, relation.relname, rewrite.rulename
+    ) AS rule_row
+  ), '[]'::json),
   -- The connected server's major, derived in this one snapshot; guidance only, never an override.
   'detected_major', current_setting('server_version_num')::int / 10000
 ) AS document
@@ -878,6 +1010,51 @@ interface ExtensionRow {
   readonly comment: string | null;
 }
 
+/**
+ * One `routines` row after validation: the routine's identity and `pg_proc` kind, and for a
+ * function or procedure the canonical DDL `pg_get_functiondef` deparsed, its owner, its ACL
+ * entries exploded one privilege per row, whether the ACL is the default (NULL), whether it
+ * carries a SQL-standard body, and its comment. Aggregates and window functions carry only
+ * the identity and kind: every modeled field is null for them.
+ */
+interface RoutineRow {
+  readonly schema: string;
+  readonly name: string;
+  readonly prokind: 'f' | 'p' | 'a' | 'w';
+  readonly definition: string | null;
+  readonly owner: string | null;
+  readonly aclIsNull: boolean | null;
+  readonly privileges: readonly RoutineAclEntry[] | null;
+  readonly hasSqlBody: boolean | null;
+  readonly comment: string | null;
+}
+
+/** One exploded `proacl` entry: the grantee's name, the privilege, and the grant option. */
+interface RoutineAclEntry {
+  readonly grantee: string;
+  readonly privilege: string;
+  readonly grantOption: boolean;
+}
+
+/** One `triggers` or `rules` row after validation: identity, target kind, DDL, and comment. */
+interface ProgrammableObjectRow {
+  readonly schema: string;
+  readonly tableName: string;
+  readonly name: string;
+  readonly targetKind: string;
+  readonly targetIsPartition: boolean;
+  readonly definition: string;
+  readonly comment: string | null;
+}
+
+/** The `routines`, `triggers`, and `rules` sections resolved into model arrays and findings. */
+interface ProgrammableMapping {
+  readonly routines: readonly Routine[];
+  readonly triggers: readonly Trigger[];
+  readonly rules: readonly Rule[];
+  readonly diagnostics: readonly Diagnostic[];
+}
+
 /** One identity sequence attached to its mapped table and column. */
 interface MappedIdentity {
   readonly row: SequenceRow;
@@ -928,6 +1105,9 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
     'sequences',
     'views',
     'extensions',
+    'routines',
+    'triggers',
+    'rules',
     'detected_major',
   ]);
   const tables = expectArray(document, 'tables', 'catalog payload').map((row, index) =>
@@ -958,6 +1138,15 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
   );
   const extensionRows = expectArray(document, 'extensions', 'catalog payload').map((row, index) =>
     parseExtensionRow(row, `catalog payload.extensions[${index}]`),
+  );
+  const routineRows = expectArray(document, 'routines', 'catalog payload').map((row, index) =>
+    parseRoutineRow(row, `catalog payload.routines[${index}]`),
+  );
+  const triggerRows = expectArray(document, 'triggers', 'catalog payload').map((row, index) =>
+    parseProgrammableObjectRow(row, `catalog payload.triggers[${index}]`),
+  );
+  const ruleRows = expectArray(document, 'rules', 'catalog payload').map((row, index) =>
+    parseProgrammableObjectRow(row, `catalog payload.rules[${index}]`),
   );
 
   const extensionNames = new Set<string>();
@@ -1372,6 +1561,8 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
 
   diagnostics.push(...sequenceMapping.diagnostics);
   diagnostics.push(...viewIndexFindings.map((finding) => finding.diagnostic));
+  const programmableMapping = await mapProgrammableObjects(routineRows, triggerRows, ruleRows);
+  diagnostics.push(...programmableMapping.diagnostics);
 
   return {
     ...(detected.detectedMajor === undefined ? {} : { detectedMajor: detected.detectedMajor }),
@@ -1380,6 +1571,13 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
       sequences: sequenceMapping.sequences,
       views: modelViews,
       extensions: modelExtensions,
+      ...(programmableMapping.routines.length === 0
+        ? {}
+        : { routines: programmableMapping.routines }),
+      ...(programmableMapping.triggers.length === 0
+        ? {}
+        : { triggers: programmableMapping.triggers }),
+      ...(programmableMapping.rules.length === 0 ? {} : { rules: programmableMapping.rules }),
     },
     diagnostics,
   };
@@ -1416,6 +1614,351 @@ function parseDetectedMajor(document: Record<string, unknown>): {
     };
   }
   return { detectedMajor: value, diagnostic: undefined };
+}
+
+/**
+ * The `routines`, `triggers`, and `rules` sections to the model's programmable arrays and the
+ * section's findings.
+ *
+ * Every server-decompiled definition runs through the dump importer, so catalog meaning is
+ * the importer's by construction: `pg_get_functiondef` is what `pg_dump` emits for a
+ * function or procedure, and `pg_get_triggerdef`/`pg_get_ruledef` for a trigger or rule. The
+ * importer's diagnostics keep their wording but lose their source position, which points into
+ * this synthetic text, not the catalog. `replace` is a declaration flag only and is
+ * normalized false. The owner, ACL, and comment the catalog carries are attached after the
+ * import: the default ACL (NULL `proacl`) states nothing, any other ACL keeps its
+ * non-default grants, and when `PUBLIC` no longer holds its implicit EXECUTE the explicit
+ * revoke marker is recorded so applying the model can reproduce the revocation.
+ *
+ * Aggregates and window functions are named and skipped, never partially modeled; a
+ * single-statement SQL-standard body keeps the dump importer's own named refusal on the draft,
+ * while a multi-statement `BEGIN ATOMIC` block is named and skipped because the dump splitter
+ * would cut it. A trigger or rule on a view keeps the importer's
+ * view-target refusal (the model's identity is table-targeted); one on a partitioned,
+ * partition, or foreign relation is named and skipped, since that relation is not modeled
+ * either.
+ */
+async function mapProgrammableObjects(
+  routineRows: readonly RoutineRow[],
+  triggerRows: readonly ProgrammableObjectRow[],
+  ruleRows: readonly ProgrammableObjectRow[],
+): Promise<ProgrammableMapping> {
+  const routines: Routine[] = [];
+  const triggers: Trigger[] = [];
+  const rules: Rule[] = [];
+  const diagnostics: Diagnostic[] = [];
+
+  for (const row of routineRows) {
+    const object = `${row.schema}.${row.name}`;
+    if (row.prokind === 'a' || row.prokind === 'w') {
+      const family = row.prokind === 'a' ? 'aggregate' : 'window function';
+      diagnostics.push({
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object,
+        message: `${family} ${object} is not represented; only functions and procedures are read`,
+      });
+      continue;
+    }
+    if (row.definition === null) {
+      throw new Error(`catalog payload: routine "${object}" carries no definition`);
+    }
+    // pg_get_functiondef deparses a multi-statement SQL-standard body as `BEGIN ATOMIC … END`
+    // with one `;` per statement, which the dump splitter cuts; importing it would surface a
+    // parse failure. The single-statement `RETURN …` form still reaches the importer's named
+    // `sql_body` refusal.
+    if (row.hasSqlBody === true && /\bBEGIN ATOMIC\b/.test(row.definition)) {
+      diagnostics.push({
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object,
+        message: `routine ${object} has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet`,
+      });
+      continue;
+    }
+    const imported = await importProgrammableDefinition(row.definition);
+    diagnostics.push(...imported.diagnostics);
+    const routine = imported.model.routines?.[0];
+    if (routine === undefined) continue;
+    routines.push(withRoutineMetadata(routine, row));
+  }
+
+  for (const row of triggerRows) {
+    const object = `${row.schema}.${row.tableName}.${row.name}`;
+    const stub = programmableTargetStub(row, 'trigger', object, diagnostics);
+    if (stub === undefined) continue;
+    const imported = await importProgrammableDefinition(
+      `${stub}${ensureStatementEnd(row.definition)}`,
+    );
+    diagnostics.push(...imported.diagnostics);
+    const trigger = imported.model.triggers?.[0];
+    if (trigger === undefined) continue;
+    triggers.push(
+      withCatalogFormPositions({
+        ...trigger,
+        ...(row.comment === null ? {} : { comment: row.comment }),
+      }),
+    );
+  }
+
+  for (const row of ruleRows) {
+    const object = `${row.schema}.${row.tableName}.${row.name}`;
+    const stub = programmableTargetStub(row, 'rule', object, diagnostics);
+    if (stub === undefined) continue;
+    const imported = await importProgrammableDefinition(
+      `${stub}${ensureStatementEnd(row.definition)}`,
+    );
+    diagnostics.push(...imported.diagnostics);
+    const rule = imported.model.rules?.[0];
+    if (rule === undefined) continue;
+    rules.push(
+      withCatalogFormPositions({
+        ...rule,
+        ...(row.comment === null ? {} : { comment: row.comment }),
+      }),
+    );
+  }
+
+  return {
+    routines: [...routines].sort(compareRoutineModels),
+    triggers: [...triggers].sort(compareProgrammableModels),
+    rules: [...rules].sort(compareProgrammableModels),
+    diagnostics,
+  };
+}
+
+/**
+ * The stub a trigger or rule definition needs so the importer's final pass accepts its target,
+ * or `undefined` when the row is skipped first. An ordinary table gets a `CREATE TABLE`, a view
+ * or materialized view a matching `CREATE VIEW`/`CREATE MATERIALIZED VIEW`, so the importer
+ * records its view-target refusal on the draft (the model's identity is table-targeted only);
+ * any other relation kind is named and skipped, because the model does not carry it either.
+ */
+function programmableTargetStub(
+  row: ProgrammableObjectRow,
+  family: 'trigger' | 'rule',
+  object: string,
+  diagnostics: Diagnostic[],
+): string | undefined {
+  const quoted = `${quoteIdentifierForCatalog(row.schema)}.${quoteIdentifierForCatalog(
+    row.tableName,
+  )}`;
+  if (row.targetKind === 'r' && !row.targetIsPartition) return `CREATE TABLE ${quoted} ();\n`;
+  if (row.targetKind === 'v') return `CREATE VIEW ${quoted} AS SELECT 1;\n`;
+  if (row.targetKind === 'm') return `CREATE MATERIALIZED VIEW ${quoted} AS SELECT 1;\n`;
+  const target = `${row.schema}.${row.tableName}`;
+  diagnostics.push({
+    kind: 'skip',
+    code: 'unsupported-statement',
+    object,
+    message: `${family} ${object} targets ${
+      row.targetIsPartition ? 'partition' : relationKindWord(row.targetKind)
+    } ${target}; it is not represented`,
+  });
+  return undefined;
+}
+
+/** A relation kind letter as the diagnostic names it. */
+function relationKindWord(kind: string): string {
+  switch (kind) {
+    case 'p':
+      return 'partitioned table';
+    case 'f':
+      return 'foreign table';
+    case 'v':
+      return 'view';
+    case 'm':
+      return 'materialized view';
+    case 'S':
+      return 'sequence';
+    case 'c':
+      return 'composite type';
+    case 'i':
+      return 'index';
+    default:
+      return 'relation';
+  }
+}
+
+/** The definition with a statement terminator: the server deparse omits the final semicolon. */
+function ensureStatementEnd(definition: string): string {
+  const trimmed = definition.trimEnd();
+  return trimmed.endsWith(';') ? trimmed : `${trimmed};`;
+}
+
+/** One programmable definition imported through the dump importer, diagnostics de-positioned. */
+interface ImportedDefinition {
+  readonly model: Model;
+  readonly diagnostics: readonly Diagnostic[];
+}
+
+/**
+ * Imports one server-decompiled definition through the dump importer. The importer never
+ * throws for a parse failure; it reports one, and a server deparse is expected to parse, so a
+ * failing definition leaves the model without the object and its error in the diagnostics.
+ */
+async function importProgrammableDefinition(ddl: string): Promise<ImportedDefinition> {
+  const imported = await importDump(ddl);
+  return {
+    model: imported.model,
+    diagnostics: imported.diagnostics.map(withoutSourcePosition),
+  };
+}
+
+/**
+ * A diagnostic with its source position dropped: the importer's positions index the synthetic
+ * definition text, not the catalog, and catalog diagnostics never carry one.
+ */
+function withoutSourcePosition(diagnostic: Diagnostic): Diagnostic {
+  switch (diagnostic.kind) {
+    case 'skip':
+      return {
+        kind: 'skip',
+        code: diagnostic.code,
+        object: diagnostic.object,
+        message: diagnostic.message,
+      };
+    case 'flag':
+      return {
+        kind: 'flag',
+        code: diagnostic.code,
+        object: diagnostic.object,
+        message: diagnostic.message,
+      };
+    case 'error':
+      return { kind: 'error', code: diagnostic.code, message: diagnostic.message };
+  }
+}
+
+/**
+ * One imported routine with the catalog's metadata attached: `replace` is normalized false
+ * (it is a declaration flag, never catalog state), the owner, ACL-derived privileges, and
+ * comment are set only when the catalog states them, and refusal markers carry the catalog's
+ * position-less placeholder instead of an offset into synthetic text.
+ */
+function withRoutineMetadata(routine: Routine, row: RoutineRow): Routine {
+  const privileges = routinePrivileges(row);
+  return withCatalogFormPositions({
+    ...withoutReplace(routine),
+    body: pgDumpBody(routine.body),
+    ...(row.owner === null ? {} : { owner: row.owner }),
+    ...(privileges === undefined ? {} : { privileges }),
+    ...(row.comment === null ? {} : { comment: row.comment }),
+  });
+}
+
+/** The routine without its declaration-only `replace` flag: the catalog never states it. */
+function withoutReplace(routine: Routine): Routine {
+  const copy = { ...routine } as { -readonly [K in keyof Routine]: Routine[K] };
+  delete copy.replace;
+  return copy;
+}
+
+/**
+ * The routine body re-tagged the way `pg_dump` writes it. `pg_get_functiondef` wraps the body
+ * in `$function$…$function$`, while `pg_dump` builds its own dollar quote: it starts from `$`
+ * and extends the opening delimiter (`$_`, `$_X`, `$_XX`, …) until the body does not contain
+ * it. The body text is opaque and identical either way; only the tag differs, and the model
+ * compares bodies as bytes, so the catalog read must spell the tag exactly as a dump import
+ * does or every routine would diff against itself. A non-dollar-quoted body (`AS 'file',
+ * 'symbol'`) is already in the dump's spelling and is returned unchanged.
+ */
+function pgDumpBody(body: string): string {
+  const opening = /^\$([A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/.exec(body);
+  if (opening === null) return body;
+  const tag = opening[0];
+  if (body.length < tag.length * 2 || !body.endsWith(tag)) return body;
+  const content = body.slice(tag.length, body.length - tag.length);
+  let middle = '';
+  while (content.includes(`$${middle}`)) {
+    middle = middle === '' ? '_' : `${middle}X`;
+  }
+  const chosen = `$${middle}$`;
+  return `${chosen}${content}${chosen}`;
+}
+
+/** A refusal marker's stable catalog placeholder: the catalog has no source offset. */
+const CATALOG_FORM_POSITION: SourcePosition = { offset: 0, line: 1, column: 1 };
+
+/**
+ * One imported trigger, rule, or routine with its refusal markers re-positioned: the importer's
+ * positions index the synthetic definition text, which is not the source the model records.
+ */
+function withCatalogFormPositions<
+  Object extends {
+    readonly unsupportedForms?: readonly ProgrammableUnsupportedForm[];
+  },
+>(object: Object): Object {
+  if (object.unsupportedForms === undefined) return object;
+  return {
+    ...object,
+    unsupportedForms: object.unsupportedForms.map((form) => ({
+      ...form,
+      position: CATALOG_FORM_POSITION,
+    })),
+  };
+}
+
+/**
+ * The routine's privileges from its exploded ACL, or `undefined` when nothing is stated.
+ *
+ * A NULL `proacl` is PostgreSQL's default ACL: `PUBLIC` holds EXECUTE implicitly and the owner
+ * holds it explicitly, so nothing needs to be stated and `pg_dump` emits no ACL statement.
+ * For any other ACL, entries matching those two implicit defaults are dropped (as `pg_dump`
+ * drops them), every remaining entry is a grant, and a missing `PUBLIC` EXECUTE records the
+ * explicit revoke marker. The marker's and each grant's privilege list canonicalizes to
+ * `['execute']` (EXECUTE is a function's only privilege), the same spelling the dump importer
+ * produces for a hand-written `GRANT EXECUTE`, so the two read paths never diff by spelling.
+ */
+function routinePrivileges(row: RoutineRow): readonly RoutinePrivilege[] | undefined {
+  if (row.aclIsNull === true) return undefined;
+  const grants: RoutinePrivilege[] = [];
+  let publicExecute = false;
+  let ownerExecute = false;
+  for (const entry of row.privileges ?? []) {
+    if (entry.grantee === 'PUBLIC') {
+      publicExecute = true;
+      if (!entry.grantOption) continue;
+    }
+    if (entry.grantee === row.owner) {
+      ownerExecute = true;
+      if (!entry.grantOption) continue;
+    }
+    grants.push({
+      grantee: entry.grantee,
+      privileges: 'ALL',
+      action: 'grant',
+      ...(entry.grantOption ? { grantOption: true } : {}),
+    });
+  }
+  if (!publicExecute) {
+    grants.push({ grantee: 'PUBLIC', privileges: 'ALL', action: 'revoke' });
+  }
+  // The owner's EXECUTE is part of the default ACL too: an ACL without it records the same
+  // explicit revoke marker as a missing PUBLIC EXECUTE, so applying the model reproduces it.
+  if (!ownerExecute && row.owner !== null) {
+    grants.push({ grantee: row.owner, privileges: 'ALL', action: 'revoke' });
+  }
+  const canonical = canonicalRoutinePrivileges(grants);
+  return canonical.length === 0 ? undefined : canonical;
+}
+
+/** Routines in the importer's canonical identity order: schema, name, then argument types. */
+function compareRoutineModels(left: Routine, right: Routine): number {
+  return (
+    compareStrings(left.schema, right.schema) ||
+    compareStrings(left.name, right.name) ||
+    compareStringArrays(left.args, right.args)
+  );
+}
+
+/** Triggers and rules in canonical identity order: target table, then their own name. */
+function compareProgrammableModels(left: Trigger | Rule, right: Trigger | Rule): number {
+  return (
+    compareStrings(left.table.schema, right.table.schema) ||
+    compareStrings(left.table.name, right.table.name) ||
+    compareStrings(left.name, right.name)
+  );
 }
 
 /** The ordinary table a column, key, index, constraint, or not-null row must reference. */
@@ -3060,6 +3603,127 @@ function parseExtensionRow(value: unknown, path: string): ExtensionRow {
     oid,
     name: expectString(row, path, 'name'),
     schema: expectString(row, path, 'schema'),
+    comment: expectCommentText(row, path, 'comment'),
+  };
+}
+
+/**
+ * A `routines` row, validated field by field. A function or procedure carries every modeled
+ * field; an aggregate or window function carries only its identity and kind, so any modeled
+ * field on one is a contract throw rather than a silently ignored value.
+ */
+function parseRoutineRow(value: unknown, path: string): RoutineRow {
+  const row = expectObject(value, path);
+  expectFields(row, path, [
+    'schema',
+    'name',
+    'prokind',
+    'definition',
+    'owner',
+    'aclIsNull',
+    'privileges',
+    'hasSqlBody',
+    'comment',
+  ]);
+  const prokind = expectString(row, path, 'prokind');
+  if (prokind !== 'f' && prokind !== 'p' && prokind !== 'a' && prokind !== 'w') {
+    throw new Error(`${path}.prokind must be "f", "p", "a", or "w"`);
+  }
+  const definition = expectNullableString(row, path, 'definition');
+  const owner = expectNullableString(row, path, 'owner');
+  const aclIsNull = expectNullableBoolean(row, path, 'aclIsNull');
+  const privileges = parseRoutineAcl(row, path);
+  const hasSqlBody = expectNullableBoolean(row, path, 'hasSqlBody');
+  const comment = expectCommentText(row, path, 'comment');
+  if (prokind === 'f' || prokind === 'p') {
+    if (definition === null) {
+      throw new Error(`${path}.definition must be a string for a function or procedure`);
+    }
+    if (owner === null) {
+      throw new Error(`${path}.owner must be a string for a function or procedure`);
+    }
+    if (aclIsNull === null) {
+      throw new Error(`${path}.aclIsNull must be a boolean for a function or procedure`);
+    }
+    if (privileges === null) {
+      throw new Error(`${path}.privileges must be an array for a function or procedure`);
+    }
+    if (hasSqlBody === null) {
+      throw new Error(`${path}.hasSqlBody must be a boolean for a function or procedure`);
+    }
+  } else if (
+    definition !== null ||
+    owner !== null ||
+    aclIsNull !== null ||
+    privileges !== null ||
+    hasSqlBody !== null ||
+    comment !== null
+  ) {
+    throw new Error(`${path}: an aggregate or window function carries no modeled fields`);
+  }
+  return {
+    schema: expectString(row, path, 'schema'),
+    name: expectString(row, path, 'name'),
+    prokind,
+    definition,
+    owner,
+    aclIsNull,
+    privileges,
+    hasSqlBody,
+    comment,
+  };
+}
+
+/** One routine's exploded ACL entries, validated; null when the read states none. */
+function parseRoutineAcl(
+  row: Record<string, unknown>,
+  path: string,
+): readonly RoutineAclEntry[] | null {
+  const value = row.privileges;
+  if (value === null) return null;
+  if (!Array.isArray(value)) {
+    throw new Error(`${path}.privileges must be an array or null`);
+  }
+  return value.map((entry, index) => {
+    const aclPath = `${path}.privileges[${index}]`;
+    const acl = expectObject(entry, aclPath);
+    expectFields(acl, aclPath, ['grantee', 'privilege', 'grantOption']);
+    const privilege = expectString(acl, aclPath, 'privilege');
+    // A function's ACL only ever carries EXECUTE; anything else is not a pg_proc ACL.
+    if (privilege !== 'EXECUTE') {
+      throw new Error(`${aclPath}.privilege must be "EXECUTE"`);
+    }
+    return {
+      grantee: expectString(acl, aclPath, 'grantee'),
+      privilege,
+      grantOption: expectBoolean(acl, aclPath, 'grantOption'),
+    };
+  });
+}
+
+/** A `triggers` or `rules` row, validated field by field. */
+function parseProgrammableObjectRow(value: unknown, path: string): ProgrammableObjectRow {
+  const row = expectObject(value, path);
+  expectFields(row, path, [
+    'schema',
+    'tableName',
+    'name',
+    'targetKind',
+    'targetIsPartition',
+    'definition',
+    'comment',
+  ]);
+  const targetKind = expectString(row, path, 'targetKind');
+  if (targetKind.length !== 1) {
+    throw new Error(`${path}.targetKind must be one relation-kind letter`);
+  }
+  return {
+    schema: expectString(row, path, 'schema'),
+    tableName: expectString(row, path, 'tableName'),
+    name: expectString(row, path, 'name'),
+    targetKind,
+    targetIsPartition: expectBoolean(row, path, 'targetIsPartition'),
+    definition: expectString(row, path, 'definition'),
     comment: expectCommentText(row, path, 'comment'),
   };
 }

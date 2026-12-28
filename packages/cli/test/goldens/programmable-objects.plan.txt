@@ -1,0 +1,32 @@
+13 steps in one transaction:
+  1. create-routine  public.calculate(pg_catalog.int4) (replace)
+  2. create-routine  public.fresh(pg_catalog.text)
+  3. create-routine  public.touch(pg_catalog.int8)
+  4. revoke          function public.calculate(pg_catalog.int4): revoke PUBLIC: execute
+  5. drop-trigger    public.audit.audit_delete
+  6. create-rule     public.audit.audit_no_update: on update do instead nothing
+  7. create-trigger  public.audit.audit_update: after update on public.audit execute function public.audit_row()
+  8. drop-routine    public.gone()
+  9. comment         rule public.audit.audit_no_delete: "new rule note"
+ 10. comment         rule public.audit.audit_no_update: "new rule note"
+ 11. comment         trigger public.audit.audit_insert: "new trigger note"
+ 12. comment         function public.calculate(pg_catalog.int4): "new calculator"
+ 13. comment         function public.fresh(pg_catalog.text): "fresh function"
+
+BEGIN;
+SET check_function_bodies = false;
+CREATE OR REPLACE FUNCTION public.calculate(a integer) RETURNS integer LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT a + 2 $$;
+CREATE FUNCTION public.fresh(label text DEFAULT 'x') RETURNS text LANGUAGE sql AS $$ SELECT label $$;
+CREATE PROCEDURE public.touch(INOUT row_id bigint) LANGUAGE plpgsql AS $$ BEGIN row_id := row_id + 1; END $$;
+RESET check_function_bodies;
+REVOKE execute ON FUNCTION public.calculate(pg_catalog.int4) FROM PUBLIC;
+DROP TRIGGER audit_delete ON public.audit;
+CREATE RULE audit_no_update AS ON UPDATE TO public.audit DO INSTEAD NOTHING;
+CREATE TRIGGER audit_update AFTER UPDATE OF note ON public.audit FOR EACH ROW WHEN (NEW.note IS NOT NULL) EXECUTE FUNCTION public.audit_row();
+DROP FUNCTION public.gone();
+COMMENT ON RULE audit_no_delete ON public.audit IS 'new rule note';
+COMMENT ON RULE audit_no_update ON public.audit IS 'new rule note';
+COMMENT ON TRIGGER audit_insert ON public.audit IS 'new trigger note';
+COMMENT ON FUNCTION public.calculate(pg_catalog.int4) IS 'new calculator';
+COMMENT ON FUNCTION public.fresh(pg_catalog.text) IS 'fresh function';
+COMMIT;

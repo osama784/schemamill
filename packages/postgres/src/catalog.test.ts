@@ -314,6 +314,9 @@ const payload = (sections: {
   readonly sequences?: readonly unknown[];
   readonly views?: readonly unknown[];
   readonly extensions?: readonly unknown[];
+  readonly routines?: readonly unknown[];
+  readonly triggers?: readonly unknown[];
+  readonly rules?: readonly unknown[];
 }) => ({
   tables: [],
   columns: [],
@@ -324,6 +327,9 @@ const payload = (sections: {
   sequences: [],
   views: [],
   extensions: [],
+  routines: [],
+  triggers: [],
+  rules: [],
   detected_major: 16,
   ...sections,
 });
@@ -334,6 +340,64 @@ const withoutComment = (row: Record<string, unknown>): Record<string, unknown> =
   delete copy.comment;
   return copy;
 };
+
+/**
+ * A `routines` row: a function with the canonical definition, the default ACL, and no comment
+ * unless overridden. The ACL is the exploded `proacl`, one entry per grantee privilege.
+ */
+const routineRow = (
+  schema: string,
+  name: string,
+  definition: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  name,
+  prokind: 'f',
+  definition,
+  owner: 'postgres',
+  aclIsNull: true,
+  privileges: [],
+  hasSqlBody: false,
+  comment: null,
+  ...rest,
+});
+
+/** A `triggers` row: an ordinary-table target with no comment unless overridden. */
+const triggerRow = (
+  schema: string,
+  tableName: string,
+  name: string,
+  definition: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  tableName,
+  name,
+  targetKind: 'r',
+  targetIsPartition: false,
+  definition,
+  comment: null,
+  ...rest,
+});
+
+/** A `rules` row: an ordinary-table target with no comment unless overridden. */
+const ruleRow = (
+  schema: string,
+  tableName: string,
+  name: string,
+  definition: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  tableName,
+  name,
+  targetKind: 'r',
+  targetIsPartition: false,
+  definition,
+  comment: null,
+  ...rest,
+});
 
 test('maps a shuffled payload into the canonical model, order-significant', async () => {
   const read = await mapCatalog(
@@ -4814,4 +4878,539 @@ test('a live catalog read reports a detected major below the supported floor', a
       message: 'catalog read detected unsupported PostgreSQL major 12 (floor is 13)',
     },
   ]);
+});
+
+test('maps a routine from its canonical definition with owner, ACL, and comment attached', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'f',
+          'CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql AS $function$ SELECT a $function$',
+          {
+            owner: 'app',
+            aclIsNull: false,
+            privileges: [
+              { grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: false },
+              { grantee: 'app', privilege: 'EXECUTE', grantOption: false },
+              { grantee: 'app_user', privilege: 'EXECUTE', grantOption: true },
+            ],
+            comment: 'ef',
+          },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  assert.deepEqual(read.model.routines, [
+    {
+      schema: 'public',
+      name: 'f',
+      args: ['pg_catalog.int4'],
+      kind: 'function',
+      parameters: [{ mode: 'in', type: 'integer', name: 'a' }],
+      body: '$$ SELECT a $$',
+      bodyKind: 'as',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+      language: 'sql',
+      owner: 'app',
+      privileges: [
+        { grantee: 'app_user', privileges: ['execute'], action: 'grant', grantOption: true },
+      ],
+      comment: 'ef',
+    },
+  ]);
+  const [mapped] = read.model.routines ?? [];
+  assert.ok(mapped !== undefined, 'the routine is mapped');
+  assert.equal('replace' in mapped, false, 'replace is never catalog state');
+});
+
+test('the default ACL states nothing while a revoked PUBLIC or owner EXECUTE records the marker', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'default_acl',
+          'CREATE OR REPLACE FUNCTION public.default_acl() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+        ),
+        routineRow(
+          'public',
+          'revoked',
+          'CREATE OR REPLACE FUNCTION public.revoked() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            aclIsNull: false,
+            privileges: [{ grantee: 'postgres', privilege: 'EXECUTE', grantOption: false }],
+          },
+        ),
+        routineRow(
+          'public',
+          'public_grant_option',
+          'CREATE OR REPLACE FUNCTION public.public_grant_option() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            aclIsNull: false,
+            privileges: [
+              { grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: true },
+              { grantee: 'postgres', privilege: 'EXECUTE', grantOption: false },
+            ],
+          },
+        ),
+        routineRow(
+          'public',
+          'owner_revoked',
+          'CREATE OR REPLACE FUNCTION public.owner_revoked() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            owner: 'app',
+            aclIsNull: false,
+            privileges: [{ grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: false }],
+          },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  const byName = new Map(read.model.routines!.map((routine) => [routine.name, routine]));
+  assert.equal('privileges' in byName.get('default_acl')!, false, 'the default ACL states nothing');
+  assert.deepEqual(byName.get('revoked')!.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+  ]);
+  const granted = byName.get('public_grant_option')!;
+  assert.deepEqual(granted.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'grant', grantOption: true },
+  ]);
+  assert.equal(
+    granted.privileges?.some((privilege) => privilege.action === 'revoke'),
+    false,
+    'PUBLIC still holds EXECUTE, so no revoke marker is recorded',
+  );
+  assert.deepEqual(byName.get('owner_revoked')!.privileges, [
+    { grantee: 'app', privileges: ['execute'], action: 'revoke' },
+  ]);
+});
+
+test('folds the default COST and ROWS exactly as the importer does', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'folded',
+          'CREATE OR REPLACE FUNCTION public.folded() RETURNS integer LANGUAGE sql COST 100 ROWS 1000 AS $$ SELECT 1 $$',
+        ),
+        routineRow(
+          'public',
+          'explicit',
+          'CREATE OR REPLACE FUNCTION public.explicit() RETURNS integer LANGUAGE sql COST 50 ROWS 10 AS $$ SELECT 1 $$',
+        ),
+        routineRow(
+          'public',
+          'c_default',
+          "CREATE OR REPLACE FUNCTION public.c_default() RETURNS integer AS 'x', 'y' LANGUAGE c COST 1",
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  const [folded, explicit, cDefault] = read.model.routines!;
+  assert.equal(folded!.cost, undefined);
+  assert.equal(folded!.rows, undefined);
+  assert.equal(explicit!.cost, 50);
+  assert.equal(explicit!.rows, 10);
+  assert.equal(cDefault!.cost, undefined, "a C function's default COST is 1");
+});
+
+test('names and skips aggregates and window functions; a SQL-standard body keeps its refusal', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow('public', 'agg', '', {
+          prokind: 'a',
+          definition: null,
+          owner: null,
+          aclIsNull: null,
+          privileges: null,
+          hasSqlBody: null,
+        }),
+        routineRow(
+          'public',
+          'win',
+          'CREATE OR REPLACE FUNCTION public.win() RETURNS integer LANGUAGE sql WINDOW AS $$ SELECT 1 $$',
+          {
+            prokind: 'w',
+            definition: null,
+            owner: null,
+            aclIsNull: null,
+            privileges: null,
+            hasSqlBody: null,
+          },
+        ),
+        routineRow(
+          'public',
+          'sqlbody',
+          'CREATE OR REPLACE FUNCTION public.sqlbody() RETURNS integer LANGUAGE sql RETURN 1',
+          { hasSqlBody: true },
+        ),
+      ],
+    }),
+  );
+
+  const sqlBodyDetail =
+    'SQL-standard body on public.sqlbody() is not represented yet; the routine is marked unsupported';
+  assert.deepEqual(read.model.routines, [
+    {
+      schema: 'public',
+      name: 'sqlbody',
+      args: [],
+      kind: 'function',
+      body: '',
+      bodyKind: 'as',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      language: 'sql',
+      returnType: 'integer',
+      owner: 'postgres',
+      unsupportedForms: [
+        { form: 'sql_body', detail: sqlBodyDetail, position: { offset: 0, line: 1, column: 1 } },
+      ],
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.agg',
+      message: 'aggregate public.agg is not represented; only functions and procedures are read',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.win',
+      message:
+        'window function public.win is not represented; only functions and procedures are read',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.sqlbody()',
+      message: sqlBodyDetail,
+    },
+  ]);
+});
+
+test('skips a multi-statement SQL-standard body by name instead of failing the read', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'multi',
+          'CREATE OR REPLACE FUNCTION public.multi() RETURNS integer LANGUAGE sql\nBEGIN ATOMIC\n SELECT 1;\n SELECT 2;\nEND',
+          { hasSqlBody: true },
+        ),
+      ],
+    }),
+  );
+
+  assert.equal(read.model.routines, undefined);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.multi',
+      message:
+        'routine public.multi has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet',
+    },
+  ]);
+});
+
+test('maps a trigger with its comment and keeps the arguments refusal', async () => {
+  const read = await mapCatalog(
+    payload({
+      triggers: [
+        triggerRow(
+          'public',
+          't',
+          'trg',
+          "CREATE TRIGGER trg AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.trg('a')",
+          { comment: 'tee' },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.triggers, [
+    {
+      table: { schema: 'public', name: 't' },
+      name: 'trg',
+      timing: 'after',
+      events: ['insert'],
+      level: 'row',
+      function: { schema: 'public', name: 'trg' },
+      unsupportedForms: [
+        {
+          form: 'arguments',
+          detail:
+            'trigger arguments on public.t.trg are not represented yet; the trigger is marked unsupported',
+          position: { offset: 0, line: 1, column: 1 },
+        },
+      ],
+      comment: 'tee',
+    },
+  ]);
+  assert.deepEqual(
+    read.diagnostics.map((diagnostic) => diagnostic.message),
+    [
+      'trigger arguments on public.t.trg are not represented yet; the trigger is marked unsupported',
+    ],
+  );
+});
+
+test('maps a DO NOTHING rule and refuses an action rule by name', async () => {
+  const read = await mapCatalog(
+    payload({
+      rules: [
+        ruleRow(
+          'public',
+          't',
+          'r_nothing',
+          'CREATE RULE r_nothing AS ON INSERT TO public.t DO INSTEAD NOTHING;',
+          { comment: 'rn' },
+        ),
+        ruleRow(
+          'public',
+          't',
+          'r_action',
+          'CREATE RULE r_action AS ON INSERT TO public.t DO INSERT INTO public.t VALUES (1);',
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.rules, [
+    {
+      table: { schema: 'public', name: 't' },
+      name: 'r_action',
+      event: 'insert',
+      unsupportedForms: [
+        {
+          form: 'rule-action',
+          detail:
+            'actions on rule public.t.r_action are not represented yet; the rule is marked unsupported',
+          position: { offset: 0, line: 1, column: 1 },
+        },
+      ],
+    },
+    {
+      table: { schema: 'public', name: 't' },
+      name: 'r_nothing',
+      event: 'insert',
+      comment: 'rn',
+    },
+  ]);
+  assert.deepEqual(
+    read.diagnostics.map((diagnostic) => diagnostic.message),
+    ['actions on rule public.t.r_action are not represented yet; the rule is marked unsupported'],
+  );
+});
+
+test('a view-targeted trigger or rule keeps the importer refusal on its draft', async () => {
+  const read = await mapCatalog(
+    payload({
+      triggers: [
+        triggerRow(
+          'public',
+          'v',
+          'trg',
+          'CREATE TRIGGER trg INSTEAD OF INSERT ON public.v FOR EACH ROW EXECUTE FUNCTION public.trg()',
+          { targetKind: 'v' },
+        ),
+      ],
+      rules: [
+        ruleRow('app', 'mv', 'r', 'CREATE RULE r AS ON INSERT TO app.mv DO INSTEAD NOTHING;', {
+          targetKind: 'm',
+        }),
+      ],
+    }),
+  );
+
+  const [trigger] = read.model.triggers!;
+  assert.equal(trigger!.table.name, 'v');
+  assert.deepEqual(
+    trigger!.unsupportedForms?.map((form) => form.form),
+    ['instead-of', 'view-target'],
+  );
+  assert.equal(
+    trigger!.unsupportedForms?.[1]?.detail,
+    'trigger public.v.trg targets view public.v, which is not a modeled table',
+  );
+  const [rule] = read.model.rules!;
+  assert.deepEqual(
+    rule!.unsupportedForms?.map((form) => form.form),
+    ['view-target'],
+  );
+  assert.equal(
+    rule!.unsupportedForms?.[0]?.detail,
+    'rule app.mv.r targets view app.mv, which is not a modeled table',
+  );
+});
+
+test('skips triggers on partitioned, partition, and foreign targets by name', async () => {
+  const read = await mapCatalog(
+    payload({
+      triggers: [
+        triggerRow(
+          'public',
+          'part',
+          'trg_part',
+          'CREATE TRIGGER trg_part AFTER INSERT ON public.part FOR EACH STATEMENT EXECUTE FUNCTION public.trg()',
+          { targetKind: 'p' },
+        ),
+        triggerRow(
+          'public',
+          'child',
+          'trg_child',
+          'CREATE TRIGGER trg_child AFTER INSERT ON public.child FOR EACH STATEMENT EXECUTE FUNCTION public.trg()',
+          { targetIsPartition: true },
+        ),
+        triggerRow(
+          'public',
+          'ft',
+          'trg_ft',
+          'CREATE TRIGGER trg_ft AFTER INSERT ON public.ft FOR EACH STATEMENT EXECUTE FUNCTION public.trg()',
+          { targetKind: 'f' },
+        ),
+      ],
+    }),
+  );
+
+  assert.equal('triggers' in read.model, false);
+  assert.deepEqual(
+    read.diagnostics.map((diagnostic) => diagnostic.message),
+    [
+      'trigger public.part.trg_part targets partitioned table public.part; it is not represented',
+      'trigger public.child.trg_child targets partition public.child; it is not represented',
+      'trigger public.ft.trg_ft targets foreign table public.ft; it is not represented',
+    ],
+  );
+});
+
+test('rejects malformed programmable rows', async () => {
+  await assert.rejects(
+    () =>
+      mapCatalog(payload({ routines: [routineRow('public', 'x', 'SELECT 1', { prokind: 'x' })] })),
+    /catalog payload\.routines\[0\]\.prokind must be "f", "p", "a", or "w"/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(payload({ routines: [routineRow('public', 'x', 'SELECT 1', { owner: null })] })),
+    /catalog payload\.routines\[0\]\.owner must be a string for a function or procedure/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          routines: [
+            routineRow('public', 'x', 'SELECT 1', {
+              privileges: [{ grantee: 'PUBLIC', privilege: 'SELECT', grantOption: false }],
+            }),
+          ],
+        }),
+      ),
+    /catalog payload\.routines\[0\]\.privileges\[0\]\.privilege must be "EXECUTE"/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          routines: [
+            routineRow('public', 'x', '', {
+              prokind: 'a',
+              definition: 'CREATE FUNCTION x() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+            }),
+          ],
+        }),
+      ),
+    /catalog payload\.routines\[0\]: an aggregate or window function carries no modeled fields/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          triggers: [
+            triggerRow(
+              'public',
+              't',
+              'trg',
+              'CREATE TRIGGER trg AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.trg()',
+              { targetKind: 'rr' },
+            ),
+          ],
+        }),
+      ),
+    /catalog payload\.triggers\[0\]\.targetKind must be one relation-kind letter/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          rules: [
+            ruleRow('public', 't', 'r', 'CREATE RULE r AS ON INSERT TO public.t DO NOTHING;', {
+              comment: 'a\u0000b',
+            }),
+          ],
+        }),
+      ),
+    /catalog payload\.rules\[0\]\.comment must not contain a NUL character/,
+  );
+});
+
+test('re-tags a routine body with the dollar quote pg_dump would choose', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'plain',
+          'CREATE OR REPLACE FUNCTION public.plain() RETURNS text LANGUAGE sql AS $outer$ SELECT 1 $outer$',
+        ),
+        routineRow(
+          'public',
+          'has_dollar',
+          `CREATE OR REPLACE FUNCTION public.has_dollar() RETURNS text LANGUAGE sql AS $outer$ SELECT '$$' $outer$`,
+        ),
+        routineRow(
+          'public',
+          'has_tag_prefix',
+          `CREATE OR REPLACE FUNCTION public.has_tag_prefix() RETURNS text LANGUAGE sql AS $outer$ SELECT '$_' $outer$`,
+        ),
+        routineRow(
+          'public',
+          'has_next_tag',
+          `CREATE OR REPLACE FUNCTION public.has_next_tag() RETURNS text LANGUAGE sql AS $outer$ SELECT '$_X' $outer$`,
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  const bodies = Object.fromEntries(
+    read.model.routines!.map((routine) => [routine.name, routine.body]),
+  );
+  // pg_dump extends its opening delimiter ($_, $_X, $_XX, ...) until the body lacks it.
+  assert.deepEqual(bodies, {
+    plain: '$$ SELECT 1 $$',
+    has_dollar: `$_$ SELECT '$$' $_$`,
+    has_tag_prefix: `$_X$ SELECT '$_' $_X$`,
+    has_next_tag: `$_XX$ SELECT '$_X' $_XX$`,
+  });
 });

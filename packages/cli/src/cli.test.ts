@@ -3638,6 +3638,9 @@ interface JsonCounts {
   readonly sequences: number;
   readonly views: number;
   readonly extensions: number;
+  readonly routines: number;
+  readonly triggers: number;
+  readonly rules: number;
 }
 
 /** A typed view over the parsed document for assertions that do not need the whole envelope. */
@@ -3666,12 +3669,18 @@ const RICH_BASELINE_COUNTS: JsonCounts = {
   sequences: 0,
   views: 1,
   extensions: 0,
+  routines: 0,
+  triggers: 0,
+  rules: 0,
 };
 const RICH_TARGET_COUNTS: JsonCounts = {
   tables: 2,
   sequences: 1,
   views: 2,
   extensions: 1,
+  routines: 0,
+  triggers: 0,
+  rules: 0,
 };
 
 /** The documented envelope with the resolved dump paths and the command-specific result. */
@@ -4113,7 +4122,7 @@ test('plan --json --json-sql carries an empty sql string for a zero-step plan', 
   assert.ok(result.stdout.includes('"sql": ""'));
 });
 
-test('--json-counts appends an integer defaultPrivileges after the four v1 counts on both commands', async (t) => {
+test('--json-counts adds an integer defaultPrivileges after extensions on both commands', async (t) => {
   const dir = await fixtureDir(t);
   const baseline = await writeDump(dir, 'baseline.sql', '');
   const target = fixturePath('object-privileges.target.sql');
@@ -4131,6 +4140,9 @@ test('--json-counts appends an integer defaultPrivileges after the four v1 count
       'sequences',
       'views',
       'extensions',
+      'routines',
+      'triggers',
+      'rules',
     ]);
     assert.equal('defaultPrivileges' in before.sides.target.model, false);
     assert.deepEqual(Object.keys(after.sides.target.model), [
@@ -4139,6 +4151,9 @@ test('--json-counts appends an integer defaultPrivileges after the four v1 count
       'views',
       'extensions',
       'defaultPrivileges',
+      'routines',
+      'triggers',
+      'rules',
     ]);
     assert.deepEqual(Object.keys(after.sides.baseline.model), [
       'tables',
@@ -4146,6 +4161,9 @@ test('--json-counts appends an integer defaultPrivileges after the four v1 count
       'views',
       'extensions',
       'defaultPrivileges',
+      'routines',
+      'triggers',
+      'rules',
     ]);
     assert.equal(after.sides.baseline.model.defaultPrivileges, 0, `${command}: absent is 0`);
     assert.ok(Number.isInteger(after.sides.target.model.defaultPrivileges));

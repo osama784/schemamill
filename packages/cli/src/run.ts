@@ -1,7 +1,13 @@
 import { readFile } from 'node:fs/promises';
 
 import type { Diagnostic, Model, Plan, ReadResult } from '@schemamill/core';
-import { resolveWorkspace, SequenceOwnershipError, ViewDependencyError } from '@schemamill/core';
+import {
+  resolveWorkspace,
+  ProgrammableDependencyError,
+  RoutineReplaceError,
+  SequenceOwnershipError,
+  ViewDependencyError,
+} from '@schemamill/core';
 import { importDump } from '@schemamill/postgres';
 
 import { formatDiagnostics, hasErrors, type Side } from './diagnostics.ts';
@@ -245,16 +251,23 @@ export async function importSide(ddl: string): Promise<ReadResult<Model, Diagnos
 
 /**
  * Runs `run` and returns its plan, or reports a plan-time contract error and returns `undefined`:
- * a dangling target sequence owner throws `SequenceOwnershipError` and an unsafe view dependency
- * graph throws `ViewDependencyError`. Either is written as exactly one `schemamill: <message>`
- * stderr line with the exit code set to 1. Every other thrown error is a bug and is rethrown. A
- * command must print no artifact after `undefined`.
+ * a dangling target sequence owner throws `SequenceOwnershipError`, an unsafe view dependency
+ * graph throws `ViewDependencyError`, an unsafe programmable dependency graph throws
+ * `ProgrammableDependencyError`, and an in-place routine replace PostgreSQL cannot apply throws
+ * `RoutineReplaceError`. Each is written as exactly one `schemamill: <message>` stderr line with
+ * the exit code set to 1. Every other thrown error is a bug and is rethrown. A command must print
+ * no artifact after `undefined`.
  */
 export function planOrReport(run: () => Plan): Plan | undefined {
   try {
     return run();
   } catch (error) {
-    if (!(error instanceof SequenceOwnershipError) && !(error instanceof ViewDependencyError)) {
+    if (
+      !(error instanceof SequenceOwnershipError) &&
+      !(error instanceof ViewDependencyError) &&
+      !(error instanceof ProgrammableDependencyError) &&
+      !(error instanceof RoutineReplaceError)
+    ) {
       throw error;
     }
     process.stderr.write(`schemamill: ${error.message}\n`);
