@@ -5414,3 +5414,71 @@ test('re-tags a routine body with the dollar quote pg_dump would choose', async 
     has_next_tag: `$_XX$ SELECT '$_X' $_XX$`,
   });
 });
+
+/** The `CATALOG_SQL` section for `name`, sliced from its top-level `json_build_object` key. */
+function catalogSection(name: string): string {
+  const sql = catalogModule.CATALOG_SQL;
+  const marker = `\n  '${name}', COALESCE((`;
+  const start = sql.indexOf(marker);
+  assert.notEqual(start, -1, `CATALOG_SQL has no section '${name}'`);
+  const next = sql.indexOf(`\n  '`, start + marker.length);
+  return sql.slice(start, next === -1 ? sql.length : next);
+}
+
+/** The inline `NOT EXISTS` predicate a section uses to exclude extension members. */
+function extensionMemberPredicate(catalog: string, alias: string): string {
+  return (
+    `AND NOT EXISTS ( SELECT 1 FROM pg_catalog.pg_depend AS dependency ` +
+    `WHERE dependency.classid = '${catalog}'::regclass ` +
+    `AND dependency.objid = ${alias}.oid AND dependency.deptype = 'e' )`
+  );
+}
+
+test('CATALOG_SQL excludes extension members in every member section', () => {
+  const normalize = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+
+  const sections: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['tables', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['columns', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['primaryKeys', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['constraints', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['notNullConstraints', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['indexes', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['sequences', [extensionMemberPredicate('pg_class', 'sequence_relation')]],
+    ['views', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['routines', [extensionMemberPredicate('pg_proc', 'proc')]],
+    [
+      'triggers',
+      [
+        extensionMemberPredicate('pg_trigger', 'trigger'),
+        extensionMemberPredicate('pg_class', 'relation'),
+      ],
+    ],
+    [
+      'rules',
+      [
+        extensionMemberPredicate('pg_rewrite', 'rewrite'),
+        extensionMemberPredicate('pg_class', 'relation'),
+      ],
+    ],
+  ];
+
+  for (const [name, predicates] of sections) {
+    const section = normalize(catalogSection(name));
+    for (const predicate of predicates) {
+      assert.ok(
+        section.includes(predicate),
+        `section '${name}' is missing predicate: ${predicate}\n--- section ---\n${section}`,
+      );
+    }
+  }
+
+  const extensions = normalize(catalogSection('extensions'));
+  assert.ok(
+    !extensions.includes(`deptype = 'e'`),
+    `the extensions section must not filter extension members:\n${extensions}`,
+  );
+
+  const total = catalogModule.CATALOG_SQL.split(`deptype = 'e'`).length - 1;
+  assert.equal(total, 13, 'CATALOG_SQL must carry 13 extension-member predicates');
+});

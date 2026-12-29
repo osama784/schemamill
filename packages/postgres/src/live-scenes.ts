@@ -8361,6 +8361,182 @@ const extensionRoundTripScene = (): LiveScene => {
 };
 
 /**
+ * The extension-member scene: `pg_buffercache` is installed in `public` and a table with its
+ * primary key and check constraint, a standalone index, a sequence, a trigger function, a
+ * trigger, a view, and a rule are added to it with `ALTER EXTENSION … ADD`. PostgreSQL records
+ * an own `deptype = 'e'` row only for the table, sequence, view, and function; the constraints,
+ * index, trigger, and rule are member-owned child rows with no own `'e'` row. Both models are
+ * empty, so the round trip's dumps omit every member (a normal dump never emits extension
+ * members) and both imports model only the `pg_buffercache` extension in `public`; the
+ * `matches-import` introspection assertion proves the catalog read drops every member and child
+ * row and agrees with the applied dump's import.
+ */
+const extensionMemberFilterScene = (): LiveScene => {
+  const setupSql = [
+    'CREATE EXTENSION IF NOT EXISTS pg_buffercache WITH SCHEMA public;',
+    "CREATE TABLE public.extension_member_table (id integer NOT NULL, label text NOT NULL, CONSTRAINT extension_member_table_pkey PRIMARY KEY (id), CONSTRAINT extension_member_table_label_check CHECK (label <> ''));",
+    'CREATE INDEX extension_member_table_label_idx ON public.extension_member_table (label);',
+    'CREATE SEQUENCE public.extension_member_sequence;',
+    'CREATE FUNCTION public.extension_member_trigger_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;',
+    'CREATE TRIGGER extension_member_trigger BEFORE INSERT ON public.extension_member_table FOR EACH ROW EXECUTE FUNCTION public.extension_member_trigger_fn();',
+    'CREATE VIEW public.extension_member_view AS SELECT id, label FROM public.extension_member_table;',
+    'CREATE RULE extension_member_rule AS ON INSERT TO public.extension_member_view DO INSTEAD NOTHING;',
+    'ALTER EXTENSION pg_buffercache ADD TABLE public.extension_member_table;',
+    'ALTER EXTENSION pg_buffercache ADD SEQUENCE public.extension_member_sequence;',
+    'ALTER EXTENSION pg_buffercache ADD VIEW public.extension_member_view;',
+    'ALTER EXTENSION pg_buffercache ADD FUNCTION public.extension_member_trigger_fn();',
+  ].join('\n');
+
+  const extensionMemberCount = (classid: string, objid: string): string =>
+    `select count(*) from pg_catalog.pg_depend` +
+    ` where classid = 'pg_catalog.${classid}'::regclass` +
+    ` and objid = ${objid} and objsubid = 0` +
+    ` and refclassid = 'pg_catalog.pg_extension'::regclass and deptype = 'e'`;
+
+  const memberChecks = (subject: string): readonly SceneCheck[] => [
+    {
+      description: `the ${subject} installed pg_buffercache in public`,
+      sql: extensionSchema('pg_buffercache'),
+      expected: 'public',
+    },
+    {
+      description: `the ${subject} physically holds the member table`,
+      sql: relationExists('extension_member_table'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member view`,
+      sql: relationExists('extension_member_view'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member sequence`,
+      sql: relationExists('extension_member_sequence'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member trigger function`,
+      sql: "select to_regprocedure('public.extension_member_trigger_fn()') is not null",
+      expected: 't',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member table`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_table'::regclass"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member sequence`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_sequence'::regclass"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member view`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_view'::regclass"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member function`,
+      sql: extensionMemberCount('pg_proc', "'public.extension_member_trigger_fn()'::regprocedure"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's primary key`,
+      sql: extensionMemberCount(
+        'pg_constraint',
+        "(select oid from pg_catalog.pg_constraint where conrelid = 'public.extension_member_table'::regclass and conname = 'extension_member_table_pkey')",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's check constraint`,
+      sql: extensionMemberCount(
+        'pg_constraint',
+        "(select oid from pg_catalog.pg_constraint where conrelid = 'public.extension_member_table'::regclass and conname = 'extension_member_table_label_check')",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's index`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_table_label_idx'::regclass"),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's trigger`,
+      sql: extensionMemberCount(
+        'pg_trigger',
+        "(select oid from pg_catalog.pg_trigger where tgrelid = 'public.extension_member_table'::regclass and tgname = 'extension_member_trigger' and not tgisinternal)",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member view's rule`,
+      sql: extensionMemberCount(
+        'pg_rewrite',
+        "(select oid from pg_catalog.pg_rewrite where ev_class = 'public.extension_member_view'::regclass and rulename = 'extension_member_rule')",
+      ),
+      expected: '0',
+    },
+  ];
+
+  return {
+    name: 'extension-member-filter',
+    baseline: model(),
+    target: model(),
+    setupSql,
+    baselineChecks: memberChecks('baseline'),
+    checks: memberChecks('migrated database'),
+    importChecks: [
+      {
+        description:
+          'both imports model only the pg_buffercache extension in public and no member or child object',
+        failure: (imported, source) => {
+          const extensions = imported.model.extensions;
+          if (
+            extensions.length !== 1 ||
+            extensions[0]?.name !== 'pg_buffercache' ||
+            extensions[0]?.schema !== 'public'
+          ) {
+            return `${source}: imported extensions ${JSON.stringify(extensions)}`;
+          }
+          const counts: ReadonlyArray<readonly [string, number]> = [
+            ['tables', imported.model.tables.length],
+            ['views', imported.model.views.length],
+            ['sequences', imported.model.sequences.length],
+            ['routines', (imported.model.routines ?? []).length],
+            ['triggers', (imported.model.triggers ?? []).length],
+            ['rules', (imported.model.rules ?? []).length],
+          ];
+          const leaked = counts.filter(([, count]) => count !== 0);
+          return leaked.length === 0
+            ? undefined
+            : `${source}: imported member objects ${leaked
+                .map(([kind, count]) => `${kind}=${count}`)
+                .join(', ')}`;
+        },
+      },
+      {
+        description:
+          'the import reports no error diagnostic and no diagnostic naming an extension or member',
+        failure: (imported, source) => {
+          const offending = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'error' ||
+              diagnostic.message.toLowerCase().includes('extension') ||
+              diagnostic.message.toLowerCase().includes('member'),
+          );
+          return offending.length === 0
+            ? undefined
+            : `${source}: diagnostics: ${offending
+                .map((diagnostic) => `${diagnostic.kind}: ${diagnostic.message}`)
+                .join('; ')}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
  * The export round trip: the migrated database is built by applying the rendered SQL behind the
  * CLI Export artifact. `baseline` is the empty model, and there is no `setupSql` or
  * `targetExtraSql`, so the applied database starts with only `public`: its baseline build is empty,
@@ -10221,6 +10397,7 @@ export const scenes: readonly LiveScene[] = [
   commentIntrospectionScene(),
   commentRoundTripScene(),
   extensionRoundTripScene(),
+  extensionMemberFilterScene(),
   exportRoundTripScene(),
   viewDependencyChainScene(),
   viewColumnRewriteScene(),

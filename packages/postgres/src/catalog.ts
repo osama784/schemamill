@@ -203,10 +203,16 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * and its comment. The read covers all four `pg_proc` kinds so aggregates and window functions
  * can be named and skipped, never modeled: only functions and procedures enter the model.
  * Trigger rows carry `pg_get_triggerdef`'s DDL and the target relation's kind; rule rows carry
- * `pg_get_ruledef`'s. Both exclude internal triggers (`tgisinternal`), view `_RETURN` rules
- * (the `views` section already models them), and extension members, which the dump importer
- * never sees either. Decompiled DDL is canonical, not byte-identical to author input: the
- * mapper runs each definition through the same dump importer, so the model keeps the
+ * `pg_get_ruledef`'s. Both exclude internal triggers (`tgisinternal`) and view `_RETURN` rules
+ * (the `views` section already models them). Every member-object section — `tables`, `columns`,
+ * `primaryKeys`, `constraints`, `notNullConstraints`, `indexes`, `sequences`, `views`,
+ * `routines`, `triggers`, and `rules` — excludes extension members and their member-owned child
+ * rows, which the dump importer never sees either: a `pg_depend` row with `deptype = 'e'` on the
+ * object itself or on its owning relation (PostgreSQL tags the relation, not the columns,
+ * constraints, indexes, triggers, or rules that hang off it). The `extensions` section is not
+ * filtered: it reads installed extensions, not their members. Decompiled DDL is canonical, not
+ * byte-identical to author input: the mapper runs each definition through the same dump importer,
+ * so the model keeps the
  * importer's normalized meaning, and then attaches the owner, ACL, and comment the catalog
  * read supplies.
  *
@@ -223,7 +229,11 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * deletes on empty). A primary key's description and its backing index's name and description
  * repeat on every key row, and the mapper requires the rows to agree.
  */
-const CATALOG_SQL = `
+/**
+ * The one catalog `SELECT` the live read runs. Exported for the unit test suite only; the barrel
+ * does not expose it (same precedent as `introspectLiveWith`).
+ */
+export const CATALOG_SQL = `
 SELECT json_build_object(
   'tables', COALESCE((
     SELECT json_agg(row_to_json(table_row))
@@ -240,6 +250,12 @@ SELECT json_build_object(
       WHERE relation.relkind IN ('r', 'p')
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname
     ) AS table_row
   ), '[]'::json),
@@ -286,6 +302,12 @@ SELECT json_build_object(
         AND namespace.nspname NOT LIKE 'pg\\_%'
         AND attribute.attnum > 0
         AND NOT attribute.attisdropped
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname, attribute.attnum
     ) AS column_row
   ), '[]'::json),
@@ -320,6 +342,12 @@ SELECT json_build_object(
         AND NOT relation.relispartition
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname, key_column.ordinality
     ) AS key_row
   ), '[]'::json),
@@ -446,6 +474,12 @@ SELECT json_build_object(
         AND NOT relation.relispartition
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname, c.conname
     ) AS constraint_row
   ), '[]'::json),
@@ -475,6 +509,12 @@ SELECT json_build_object(
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
         AND NOT attribute.attisdropped
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname, attribute.attnum
     ) AS not_null_row
   ), '[]'::json),
@@ -507,6 +547,12 @@ SELECT json_build_object(
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
         AND c.oid IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname, index_relation.relname
     ) AS index_row
   ), '[]'::json),
@@ -554,6 +600,12 @@ SELECT json_build_object(
       WHERE sequence_relation.relkind = 'S'
         AND sequence_namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND sequence_namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = sequence_relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY sequence_namespace.nspname, sequence_relation.relname
     ) AS sequence_row
   ), '[]'::json),
@@ -619,6 +671,12 @@ SELECT json_build_object(
       WHERE relation.relkind IN ('v', 'm')
         AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
         AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname
     ) AS view_row
   ), '[]'::json),
@@ -705,6 +763,12 @@ SELECT json_build_object(
             AND dependency.objid = trigger.oid
             AND dependency.deptype = 'e'
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
       ORDER BY namespace.nspname, relation.relname, trigger.tgname
     ) AS trigger_row
   ), '[]'::json),
@@ -730,6 +794,12 @@ SELECT json_build_object(
           SELECT 1 FROM pg_catalog.pg_depend AS dependency
           WHERE dependency.classid = 'pg_rewrite'::regclass
             AND dependency.objid = rewrite.oid
+            AND dependency.deptype = 'e'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
             AND dependency.deptype = 'e'
         )
       ORDER BY namespace.nspname, relation.relname, rewrite.rulename

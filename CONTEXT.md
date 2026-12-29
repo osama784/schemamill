@@ -234,6 +234,10 @@ _Avoid_: plugin, module, package
 An extension created by `initdb` rather than installed by a user, identified by a `pg_extension.oid` below `FirstNormalObjectId` (16384). A dump never recreates one, so the model never carries one, and the catalog read excludes them by the same rule.
 _Avoid_: system extension, default extension
 
+**Extension member**:
+An object recorded in `pg_depend` with `deptype = 'e'` as belonging to an extension — a relation, sequence, view, or routine — or a member-owned child row: columns, constraints, indexes, triggers, and rules of a member relation, which carry no own `'e'` row. Normal dumps omit both, so the catalog read excludes both from every member-object section by the same rule, filtering child rows by their owning relation's membership; the `extensions` section itself is not filtered. The model never carries one.
+_Avoid_: extension object, member object
+
 **Routine**:
 A function or procedure stored in the model, identified by its schema, name, and the canonical types of its input arguments, with `kind: 'function' | 'procedure'` as a discriminator. Its body is opaque verbatim text and its modeled options are normalized explicitly; a routine a dump declares `CREATE OR REPLACE` carries a `replace` declaration flag that is excluded from structural identity. Routines carry owner, privileges, and **Comment**. The canonical argument spelling is resolved through the parser's canonical type names and is shared by DROP, COMMENT ON, and golden output.
 _Avoid_: function, procedure, stored procedure, UDF
