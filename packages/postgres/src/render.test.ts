@@ -4839,9 +4839,20 @@ test('renders COMMENT ON for every target kind, synthesizing unnamed names', () 
       planOf(
         commentStep({ kind: 'table', table: target }, 'table'),
         commentStep({ kind: 'column', table: target, column: 'a' }, 'column'),
+        commentStep(
+          {
+            kind: 'identity-sequence',
+            table: target,
+            column: 'a',
+            sequenceName: identity('t_id_seq'),
+          },
+          'identity sequence',
+        ),
         commentStep({ kind: 'sequence', sequence: identity('s') }, 'sequence'),
         commentStep({ kind: 'view', view: identity('v'), materialized: false }, 'view'),
         commentStep({ kind: 'view', view: identity('mv'), materialized: true }, 'matview'),
+        commentStep({ kind: 'view-column', view: identity('v'), column: 'col' }, 'view column'),
+        commentStep({ kind: 'view-column', view: identity('mv'), column: 'col' }, 'matview column'),
         commentStep({ kind: 'extension', extension: { name: 'hstore' } }, 'extension'),
         commentStep({ kind: 'index', table: target, index }, 'index'),
         commentStep({ kind: 'primary-key', table: target, primaryKey }, 'primary'),
@@ -4857,9 +4868,12 @@ test('renders COMMENT ON for every target kind, synthesizing unnamed names', () 
       'BEGIN;',
       "COMMENT ON TABLE public.t IS 'table';",
       "COMMENT ON COLUMN public.t.a IS 'column';",
+      "COMMENT ON SEQUENCE public.t_id_seq IS 'identity sequence';",
       "COMMENT ON SEQUENCE public.s IS 'sequence';",
       "COMMENT ON VIEW public.v IS 'view';",
       "COMMENT ON MATERIALIZED VIEW public.mv IS 'matview';",
+      "COMMENT ON COLUMN public.v.col IS 'view column';",
+      "COMMENT ON COLUMN public.mv.col IS 'matview column';",
       "COMMENT ON EXTENSION hstore IS 'extension';",
       "COMMENT ON INDEX public.t_b_idx IS 'index';",
       "COMMENT ON CONSTRAINT t_pkey ON public.t IS 'primary';",
@@ -4907,6 +4921,84 @@ test('comment statements quote identifiers and keep explicit names as stored', (
       'COMMIT;',
       '',
     ].join('\n'),
+  );
+});
+
+test('identity-sequence and view-column comments support removal, quoting, escaping, and NUL refusal', () => {
+  const mixed = { schema: 'app', name: 'Order' };
+  assert.equal(
+    commentStatement(undefined, {
+      kind: 'identity-sequence',
+      table: mixed,
+      column: 'Mixed Case',
+      sequenceName: { schema: 'app', name: 'S q' },
+    }),
+    'COMMENT ON SEQUENCE app."S q" IS NULL;',
+  );
+  assert.equal(
+    commentStatement(undefined, { kind: 'view-column', view: mixed, column: 'Mixed Case' }),
+    'COMMENT ON COLUMN app."Order"."Mixed Case" IS NULL;',
+  );
+  assert.equal(
+    commentStatement("it's ready", { kind: 'view-column', view: identity('v'), column: 'c' }),
+    `COMMENT ON COLUMN public.v.c IS 'it''s ready';`,
+  );
+  assert.equal(
+    commentStatement('a\\b\nc', {
+      kind: 'identity-sequence',
+      table: identity('t'),
+      column: 'id',
+      sequenceName: identity('t_id_seq'),
+    }),
+    `COMMENT ON SEQUENCE public.t_id_seq IS E'a\\\\b\\nc';`,
+  );
+  assert.throws(
+    () => commentStatement('a\u0000b', { kind: 'view-column', view: identity('v'), column: 'c' }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message === 'refusing to render: a comment cannot contain a NUL character',
+  );
+  assert.throws(
+    () =>
+      commentStatement('a\u0000b', {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message === 'refusing to render: a comment cannot contain a NUL character',
+  );
+});
+
+test('an identity-sequence comment without a modeled sequence name is refused', () => {
+  assert.throws(
+    () =>
+      renderSql(
+        planOf(
+          commentStep(
+            { kind: 'identity-sequence', table: identity('t'), column: 'id' },
+            'identity comment',
+          ),
+        ),
+      ),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message ===
+        'refusing to render: identity column public.t.id has a comment but no modeled sequence name',
+  );
+  assert.throws(
+    () =>
+      commentStatement('identity comment', {
+        kind: 'identity-sequence',
+        table: { schema: 'app', name: 'Order' },
+        column: 'Mixed Case',
+      }),
+    (error: unknown) =>
+      error instanceof RenderRefusalError &&
+      error.message ===
+        'refusing to render: identity column app."Order"."Mixed Case" has a comment but no modeled sequence name',
   );
 });
 
@@ -5062,14 +5154,18 @@ test("a comment step's text wins over a stale comment on its target node", () =>
 
 test('golden: comments on every modeled family, a removal, and escaping', () => {
   // Only comments differ between the models, so the plan is the terminal comment phase alone:
-  // seven target kinds (both view kinds and each unnamed constraint kind), a table change, a
-  // column removal, and one text exercising the escape matrix.
+  // every modeled comment target kind (both view kinds, both view output-column kinds, identity
+  // sequence, and each unnamed constraint kind), a table change, a column removal, and one text
+  // exercising the escape matrix.
   const note = "it's a \\ backslash\nsecond line\twith a tab -- and a semicolon; ok";
+  const accountIdentity = identityColumn({
+    sequenceName: { schema: 'public', name: 'accounts_identity_seq' },
+  });
   const baseline: Model = {
     tables: [
       table('accounts', {
         columns: [
-          column('id', { type: 'integer', notNull: true }),
+          column('id', { type: 'integer', notNull: true, identity: accountIdentity }),
           column('email'),
           column('legacy_note', { comment: 'Retired note' }),
           column('note'),
@@ -5095,8 +5191,12 @@ test('golden: comments on every modeled family, a removal, and escaping', () => 
       view('account_totals', {
         materialized: true,
         definition: 'SELECT count(*) AS n FROM public.accounts',
+        columns: [{ name: 'n', type: '' }],
       }),
-      view('active_accounts', { definition: 'SELECT id FROM public.accounts' }),
+      view('active_accounts', {
+        definition: 'SELECT id AS account_id FROM public.accounts',
+        columns: [{ name: 'account_id', type: '' }],
+      }),
     ],
     extensions: [],
   };
@@ -5104,7 +5204,14 @@ test('golden: comments on every modeled family, a removal, and escaping', () => 
     tables: [
       table('accounts', {
         columns: [
-          column('id', { type: 'integer', notNull: true }),
+          column('id', {
+            type: 'integer',
+            notNull: true,
+            identity: {
+              ...accountIdentity,
+              comment: 'Account identity sequence',
+            },
+          }),
           column('email', { comment: 'Sign-in address' }),
           column('legacy_note'),
           column('note', { comment: note }),
@@ -5135,10 +5242,12 @@ test('golden: comments on every modeled family, a removal, and escaping', () => 
       view('account_totals', {
         materialized: true,
         definition: 'SELECT count(*) AS n FROM public.accounts',
+        columns: [{ name: 'n', type: '', comment: 'Row count' }],
         comment: 'Per-account totals',
       }),
       view('active_accounts', {
-        definition: 'SELECT id FROM public.accounts',
+        definition: 'SELECT id AS account_id FROM public.accounts',
+        columns: [{ name: 'account_id', type: '', comment: 'Active account id' }],
         comment: 'Active accounts',
       }),
     ],
@@ -6100,12 +6209,25 @@ test('identity-only comment targets are skipped and still render unchanged', () 
       statement: "COMMENT ON COLUMN public.t.a IS 'note';",
     },
     {
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      statement: "COMMENT ON SEQUENCE public.t_id_seq IS 'note';",
+    },
+    {
       target: { kind: 'sequence', sequence: identity('s') },
       statement: "COMMENT ON SEQUENCE public.s IS 'note';",
     },
     {
       target: { kind: 'view', view: identity('v'), materialized: false },
       statement: "COMMENT ON VIEW public.v IS 'note';",
+    },
+    {
+      target: { kind: 'view-column', view: identity('v'), column: 'c' },
+      statement: "COMMENT ON COLUMN public.v.c IS 'note';",
     },
     {
       target: { kind: 'extension', extension: { name: 'hstore' } },
@@ -6118,6 +6240,34 @@ test('identity-only comment targets are skipped and still render unchanged', () 
       ['BEGIN;', statement, 'COMMIT;', ''].join('\n'),
     );
   }
+});
+
+test('identity-sequence and view-column comments do not participate in the name collision guard', () => {
+  assert.equal(
+    renderSql(
+      planOf(
+        createIndex(identity('t2'), tableIndex(['b'], { name: 't_id_seq' })),
+        commentStep(
+          {
+            kind: 'identity-sequence',
+            table: identity('t'),
+            column: 'id',
+            sequenceName: identity('t_id_seq'),
+          },
+          'identity',
+        ),
+        commentStep({ kind: 'view-column', view: identity('v'), column: 'c' }, 'column'),
+      ),
+    ),
+    [
+      'BEGIN;',
+      'CREATE INDEX t_id_seq ON public.t2 USING btree (b);',
+      "COMMENT ON SEQUENCE public.t_id_seq IS 'identity';",
+      "COMMENT ON COLUMN public.v.c IS 'column';",
+      'COMMIT;',
+      '',
+    ].join('\n'),
+  );
 });
 
 test('two simultaneous comment collisions report the first one and its exact earlier claimant', () => {
