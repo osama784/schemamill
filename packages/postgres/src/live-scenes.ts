@@ -7184,6 +7184,12 @@ const extensionCount = (name: string): string =>
  * at most one check constraint per table). The label is the relation, member, structure, or
  * extension the comment belongs to, so a mismatch names the object and both texts. Values are
  * JSON-quoted, and `absent` (never a JSON-quoted text) means the entity states no comment.
+ *
+ * Identity-sequence and view-column entries are added only when the comment is defined. Existing
+ * comment scenes hand-build target views with no `columns`, while their dump imports model the
+ * output-column names, so unconditional entries would report every present column as absent on
+ * one side; emitting only stated comments still surfaces a lost, added, or invented comment by
+ * key or value and leaves uncommented identities and view columns unchanged.
  */
 function commentInventory(model: Model): ReadonlyMap<string, string> {
   const inventory = new Map<string, string>();
@@ -7199,6 +7205,9 @@ function commentInventory(model: Model): ReadonlyMap<string, string> {
     add('table', relation, table.comment);
     for (const column of table.columns) {
       add('column', [...relation, column.name], column.comment);
+      if (column.identity?.comment !== undefined) {
+        add('identity-sequence', [...relation, column.name], column.identity.comment);
+      }
     }
     if (table.primaryKey !== undefined) {
       add('primary-key', relation, table.primaryKey.comment);
@@ -7237,6 +7246,11 @@ function commentInventory(model: Model): ReadonlyMap<string, string> {
   }
   for (const view of model.views) {
     add('view', [view.schema, view.name, view.materialized], view.comment);
+    for (const column of view.columns ?? []) {
+      if (column.comment !== undefined) {
+        add('view-column', [view.schema, view.name, column.name], column.comment);
+      }
+    }
   }
   for (const extension of model.extensions) {
     add('extension', [extension.name], extension.comment);
@@ -8090,6 +8104,257 @@ const commentRoundTripScene = (): LiveScene => {
             return `${source}: the unnamed index comment is ${JSON.stringify(index.comment)}`;
           }
           return undefined;
+        },
+      },
+      {
+        description: 'the import names no dropped comment and skips no modeled COMMENT ON',
+        failure: (imported, source) => {
+          const dropped = imported.diagnostics.filter((diagnostic) =>
+            diagnostic.message.startsWith('dropped comment'),
+          );
+          if (dropped.length > 0) {
+            return `${source}: dropped comments: ${dropped
+              .map((diagnostic) => diagnostic.message)
+              .join('; ')}`;
+          }
+          const skipped = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'skip' &&
+              /^skipped COMMENT ON (TABLE|COLUMN|SEQUENCE|VIEW|MATERIALIZED VIEW|INDEX|CONSTRAINT)\b/.test(
+                diagnostic.message,
+              ),
+          );
+          return skipped.length === 0
+            ? undefined
+            : `${source}: skipped modeled comments: ${skipped
+                .map((diagnostic) => diagnostic.message)
+                .join('; ')}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description:
+          'the applied and target imports agree on every identity, structure, and comment',
+        failure: (applied, expected) => {
+          const structural = diff(applied.model, expected.model);
+          if (structural.length > 0) {
+            return `the server-derived imports differ structurally:\n${JSON.stringify(
+              structural,
+              null,
+              2,
+            )}`;
+          }
+          const differences = commentInventoryDifferences(
+            commentInventory(applied.model),
+            commentInventory(expected.model),
+            'applied',
+            'target',
+          );
+          if (differences.length > 0) {
+            return `the server-derived imports differ in their comments:\n${differences.join('\n')}`;
+          }
+          return isDeepStrictEqual(applied.model, expected.model)
+            ? undefined
+            : `the server-derived imports differ beyond structure and comments:\n${JSON.stringify(
+                { applied: applied.model, target: expected.model },
+                null,
+                2,
+              )}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * The identity-view-comments scene: an identity column's sequence comment and a plain view's
+ * output-column comments travel baseline -> migration -> target build -> both dumps, with the
+ * structure otherwise identical so the plan is comment-only. The table `counters` has an
+ * `integer` identity column whose named sequence `public.counters_id_seq` carries a comment that
+ * changes, and the plain view `counter_view` has all-aliased expression targets so `pg_dump`
+ * preserves the aliases and the importer models the output columns; `counter_id`'s comment
+ * changes, `doubled` gains a comment, and the whole-view comment stays unchanged on both sides.
+ *
+ * `baselineChecks`, `targetChecks`, and `checks` pin the server's stored descriptions through
+ * `relationComment` for the identity sequence and whole view and `columnComment` for the view's
+ * output columns. `planChecks` pin that every step is a comment step with the expected count and
+ * that rendering emits `COMMENT ON SEQUENCE public.counters_id_seq` and `COMMENT ON COLUMN
+ * public.counter_view.<column>` statements. `importChecks` compare the extended `commentInventory`
+ * of each dump's import against the target model and reject any `dropped comment` diagnostic, and
+ * `crossImportChecks` compare the applied and target imports by structure, comment inventory, and
+ * deep equality.
+ *
+ * The truthful `matches-import` split: comparing the catalog read with the dump import covers
+ * the identity comment (`column.identity.comment` is not ignored), but it does not cover the
+ * catalog `ViewOutputColumn.comment` because `withoutIgnoredFacts` deletes `view.columns`
+ * wholesale from both sides and no per-field narrowing exists. Catalog `ViewOutputColumn.comment`
+ * is pinned by the catalog unit tests, the scene's SQL checks pin the server's stored
+ * `col_description` values, and `importChecks`/`commentInventory` pin the dump import against the
+ * target model.
+ */
+const identityViewCommentsScene = (): LiveScene => {
+  const identityBaselineComment = 'counters id sequence, baseline';
+  const identityTargetComment = 'counters id sequence, target';
+  const viewComment = 'counter view comment';
+  const counterIdBaselineComment = 'counter id, baseline';
+  const counterIdTargetComment = 'counter id, target';
+  const doubledTargetComment = 'doubled value, target';
+
+  const counters = (identityComment: string): Table =>
+    table('counters', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: {
+            ...identityColumn('integer', { sequenceName: sequenceIdentity('counters_id_seq') }),
+            comment: identityComment,
+          },
+        }),
+        column('label'),
+      ],
+    });
+
+  const baseline: Model = {
+    tables: [counters(identityBaselineComment)],
+    sequences: [],
+    views: [
+      view('counter_view', {
+        definition: 'SELECT id + 0 AS counter_id, id * 2 AS doubled FROM public.counters',
+        columns: [
+          { name: 'counter_id', type: '', comment: counterIdBaselineComment },
+          { name: 'doubled', type: '' },
+        ],
+        comment: viewComment,
+      }),
+    ],
+    extensions: [],
+  };
+  const target: Model = {
+    tables: [counters(identityTargetComment)],
+    sequences: [],
+    views: [
+      view('counter_view', {
+        definition: 'SELECT id + 0 AS counter_id, id * 2 AS doubled FROM public.counters',
+        columns: [
+          { name: 'counter_id', type: '', comment: counterIdTargetComment },
+          { name: 'doubled', type: '', comment: doubledTargetComment },
+        ],
+        comment: viewComment,
+      }),
+    ],
+    extensions: [],
+  };
+
+  const targetStateChecks = (subject: string): readonly SceneCheck[] => [
+    commentCheck(
+      `the ${subject} stored the changed identity-sequence comment`,
+      relationComment('counters_id_seq'),
+      identityTargetComment,
+    ),
+    commentCheck(
+      `the ${subject} stored the changed counter_view.counter_id comment`,
+      columnComment('counter_view', 'counter_id'),
+      counterIdTargetComment,
+    ),
+    commentCheck(
+      `the ${subject} stored the added counter_view.doubled comment`,
+      columnComment('counter_view', 'doubled'),
+      doubledTargetComment,
+    ),
+    commentCheck(
+      `the ${subject} kept the whole-view comment`,
+      relationComment('counter_view'),
+      viewComment,
+    ),
+  ];
+
+  return {
+    name: 'identity-view-comments',
+    baseline,
+    target,
+    baselineChecks: [
+      commentCheck(
+        'the baseline stored the identity-sequence comment',
+        relationComment('counters_id_seq'),
+        identityBaselineComment,
+      ),
+      commentCheck(
+        'the baseline stored the counter_view.counter_id comment',
+        columnComment('counter_view', 'counter_id'),
+        counterIdBaselineComment,
+      ),
+      commentCheck(
+        'the baseline counter_view.doubled carries no comment',
+        columnComment('counter_view', 'doubled'),
+        undefined,
+      ),
+      commentCheck(
+        'the baseline stored the whole-view comment',
+        relationComment('counter_view'),
+        viewComment,
+      ),
+    ],
+    targetChecks: targetStateChecks('target build'),
+    planChecks: [
+      {
+        description: 'a comment-only change plans three comment steps and no structural work',
+        failure: (steps) => {
+          const structural = steps.filter((step) => step.kind !== 'comment');
+          if (structural.length > 0) {
+            return `non-comment steps: ${structural.map((step) => step.kind).join(', ')}`;
+          }
+          const targets = steps.flatMap((step) =>
+            step.kind === 'comment' ? [step.target.kind] : [],
+          );
+          const expectedTargets = ['view-column', 'view-column', 'identity-sequence'];
+          if (!isDeepStrictEqual(targets, expectedTargets)) {
+            return `comment targets: ${JSON.stringify(targets)}, expected ${JSON.stringify(
+              expectedTargets,
+            )}`;
+          }
+          return steps.length === 3
+            ? undefined
+            : `comment steps: ${steps.length}, expected 3 (${steps
+                .map((step) => step.kind)
+                .join(', ')})`;
+        },
+      },
+      {
+        description:
+          'the rendered migration emits COMMENT ON SEQUENCE and COMMENT ON COLUMN statements',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const expected = [
+            `COMMENT ON COLUMN public.counter_view.counter_id IS '${counterIdTargetComment}';`,
+            `COMMENT ON COLUMN public.counter_view.doubled IS '${doubledTargetComment}';`,
+            `COMMENT ON SEQUENCE public.counters_id_seq IS '${identityTargetComment}';`,
+          ];
+          const missing = expected.filter((statement) => !sql.includes(statement));
+          return missing.length === 0
+            ? undefined
+            : `missing statements: ${missing.join(' | ')}; sql: ${JSON.stringify(sql)}`;
+        },
+      },
+    ],
+    checks: targetStateChecks('migrated database'),
+    importChecks: [
+      {
+        description:
+          'both imports carry every target comment, including the identity sequence and view output columns',
+        failure: (imported) => {
+          const differences = commentInventoryDifferences(
+            commentInventory(imported.model),
+            commentInventory(target),
+            'imported',
+            'target',
+          );
+          return differences.length === 0
+            ? undefined
+            : `the imported comments differ from the target model:\n${differences.join('\n')}`;
         },
       },
       {
@@ -10396,6 +10661,7 @@ export const scenes: readonly LiveScene[] = [
   matviewIndexRoundTripScene(),
   commentIntrospectionScene(),
   commentRoundTripScene(),
+  identityViewCommentsScene(),
   extensionRoundTripScene(),
   extensionMemberFilterScene(),
   exportRoundTripScene(),
