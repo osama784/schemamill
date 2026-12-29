@@ -164,9 +164,11 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  * A comment addition, change, or removal becomes a comment step carrying a `CommentTarget` and
  * the target's text, absent text meaning `COMMENT … IS NULL`. The target's copied nodes never
  * carry their own `comment`: the step's `text` is the single source of the rendered value. A
- * node a structural change recreates (an index, a primary key, a constraint, or a view) gets a
- * comment step right after its create when the target node states a comment, because the drop
- * took the old one away; the plan then keeps one step per target, first occurrence wins.
+ * node a structural change recreates (an index, a primary key, a constraint, a view, or an
+ * identity) or a view drop+create (every commented target output column) gets a comment step
+ * right after its create when the target node states a comment, because the drop took the old
+ * one away; a `replace-view` keeps its output-column comments and re-asserts none. The plan
+ * then keeps one step per target, first occurrence wins.
  *
  * Cluster-wide default privileges map to one `alter-default-privileges` step per grant, in scope
  * order: a baseline-only grant scope is revoked, a target-only scope is emitted as declared, and
@@ -249,9 +251,10 @@ import { viewColumnIncompatibility } from './view-columns.ts';
  *    concurrent index elsewhere cannot split a drop from its create;
  * 12. comment — every comment addition, change, and removal, in target identity order, before
  *    the extension teardown. Every commented object exists by then (tables, columns,
- *    constraints, and indexes from phase 6, views from phase 7, sequences from phases 3 and 9,
- *    identities from phase 11, extensions from phase 1) and comments never affect structure. A
- *    removed extension emits no comment step: the drop takes its comment with it;
+ *    constraints, and indexes from phase 6, views and their output columns from phase 7,
+ *    sequences from phases 3 and 9, identities and their sequences from phase 11, extensions
+ *    from phase 1) and comments never affect structure. A removed extension emits no comment
+ *    step: the drop takes its comment with it;
  * 13. alter-extension, then drop-extension — the schema moves in name order, then the removals
  *    in name order, last (after every dependent object and comment; a dropped extension takes
  *    its comment with it).
@@ -421,10 +424,23 @@ export interface TransactionGroup {
  * `ViewIdentity` alone does not say which kind it names. The not-null variant carries the whole
  * column because the renderer resolves the constraint name at render time from `notNullName` or
  * the synthesized formula, exactly as it does for the other constraint variants.
+ *
+ * The `identity-sequence` and `view-column` variants are identity-only: they name an identity
+ * column's implicit sequence (carrying the modeled sequence name only when the source states
+ * one — the renderer refuses an unnamed identity sequence rather than synthesizing PostgreSQL's
+ * default name) and a view's output column (the owning view identity plus the column name,
+ * the same form for plain and materialized views). Neither carries a whole node, so neither
+ * adds name claims or enters the index-name collision guard.
  */
 export type CommentTarget =
   | { readonly kind: 'table'; readonly table: TableIdentity }
   | { readonly kind: 'column'; readonly table: TableIdentity; readonly column: string }
+  | {
+      readonly kind: 'identity-sequence';
+      readonly table: TableIdentity;
+      readonly column: string;
+      readonly sequenceName?: SequenceIdentity;
+    }
   | {
       readonly kind: 'not-null';
       readonly table: TableIdentity;
@@ -432,6 +448,7 @@ export type CommentTarget =
     }
   | { readonly kind: 'sequence'; readonly sequence: SequenceIdentity }
   | { readonly kind: 'view'; readonly view: ViewIdentity; readonly materialized: boolean }
+  | { readonly kind: 'view-column'; readonly view: ViewIdentity; readonly column: string }
   | { readonly kind: 'extension'; readonly extension: ExtensionIdentity }
   | { readonly kind: 'index'; readonly table: TableIdentity; readonly index: Index }
   | { readonly kind: 'primary-key'; readonly table: TableIdentity; readonly primaryKey: PrimaryKey }
@@ -2615,6 +2632,20 @@ export function applyChange(
                     name: tableChange.name,
                     identity: copyColumnIdentity(identityChange.identity),
                   });
+                  // The drop takes the implicit sequence and its comment away, so a stated
+                  // comment is re-asserted after the replacement identity exists.
+                  pushRecreateComment(
+                    application,
+                    {
+                      kind: 'identity-sequence',
+                      table: change.table,
+                      column: tableChange.name,
+                      ...(identityChange.identity.sequenceName === undefined
+                        ? {}
+                        : { sequenceName: identityChange.identity.sequenceName }),
+                    },
+                    identityChange.identity.comment,
+                  );
                   break;
                 case 'changed':
                   if (identityChange.fields.length > 0) {
@@ -3099,6 +3130,15 @@ export function applyChange(
           },
           change.after.comment,
         );
+        // The drop+create loses every output-column comment; re-assert each commented target
+        // column. The replace branch keeps them, so it re-asserts none.
+        for (const column of change.after.columns ?? []) {
+          pushRecreateComment(
+            application,
+            { kind: 'view-column', view: change.after, column: column.name },
+            column.comment,
+          );
+        }
       }
       break;
     }
@@ -3263,7 +3303,11 @@ export function applyChange(
 
 /** A copy of one output column, independent of the diff's change. */
 function copyViewColumn(column: ViewOutputColumn): ViewOutputColumn {
-  return { name: column.name, type: column.type };
+  return {
+    name: column.name,
+    type: column.type,
+    ...(column.comment === undefined ? {} : { comment: column.comment }),
+  };
 }
 
 /** A copy of `view`, independent of the diff's change, including its indexes and columns. */
@@ -3770,6 +3814,15 @@ function copyCommentTarget(target: CommentTarget): CommentTarget {
       return { kind: 'table', table: copyIdentity(target.table) };
     case 'column':
       return { kind: 'column', table: copyIdentity(target.table), column: target.column };
+    case 'identity-sequence':
+      return {
+        kind: 'identity-sequence',
+        table: copyIdentity(target.table),
+        column: target.column,
+        ...(target.sequenceName === undefined
+          ? {}
+          : { sequenceName: copySequenceIdentity(target.sequenceName) }),
+      };
     case 'not-null': {
       const column: Mutable<Column> = copyColumn(target.column);
       delete column.comment;
@@ -3784,6 +3837,8 @@ function copyCommentTarget(target: CommentTarget): CommentTarget {
         view: copyViewIdentity(target.view),
         materialized: target.materialized,
       };
+    case 'view-column':
+      return { kind: 'view-column', view: copyViewIdentity(target.view), column: target.column };
     case 'extension':
       return { kind: 'extension', extension: copyExtensionIdentity(target.extension) };
     case 'routine':
@@ -3851,6 +3906,13 @@ function commentTargetKey(target: CommentTarget): string {
       return JSON.stringify([target.table.schema, target.table.name, 'table', '']);
     case 'column':
       return JSON.stringify([target.table.schema, target.table.name, 'column', target.column]);
+    case 'identity-sequence':
+      return JSON.stringify([
+        target.table.schema,
+        target.table.name,
+        'identity-sequence',
+        target.column,
+      ]);
     case 'not-null':
       return JSON.stringify([
         target.table.schema,
@@ -3862,6 +3924,8 @@ function commentTargetKey(target: CommentTarget): string {
       return JSON.stringify([target.sequence.schema, target.sequence.name, 'sequence', '']);
     case 'view':
       return JSON.stringify([target.view.schema, target.view.name, 'view', '']);
+    case 'view-column':
+      return JSON.stringify([target.view.schema, target.view.name, 'view-column', target.column]);
     case 'extension':
       return JSON.stringify(['', target.extension.name, 'extension', '']);
     case 'routine':
