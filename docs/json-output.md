@@ -2,7 +2,7 @@
 
 **Status:** built 2026-11-23 · living document
 
-`schemamill compare --json` and `schemamill plan --json` write exactly one JSON document to stdout. The document is a stable, versioned projection of the same diff and migration plan the human commands compute; it introduces no new change, step, hazard, or diagnostic semantics. Without `--json`, both commands keep their human stdout, stderr wording, and exit codes byte-for-byte. `schemamill export --format json` is a different artifact — bare canonical model bytes, not wrapped or versioned ([ADR 0023](./adr/0023-export-projects-the-model.md)).
+`schemamill compare --json` and `schemamill plan --json` write exactly one JSON document to stdout, or to the `--out <path>` file instead when that flag is passed; the file receives exactly the bytes the same invocation would write to stdout. The document is a stable, versioned projection of the same diff and migration plan the human commands compute; it introduces no new change, step, hazard, or diagnostic semantics. Without `--json`, both commands keep their human stdout, stderr wording, and exit codes byte-for-byte, and `--out` writes the same human artifact bytes to the file. `schemamill export --format json` is a different artifact — bare canonical model bytes, not wrapped or versioned ([ADR 0023](./adr/0023-export-projects-the-model.md)); [ADR 0063](./adr/0063-cli-file-output-for-compare-and-plan.md) records the shared `--out` publisher and the `plan --out` render-refusal exception.
 
 This page is the contract: every field, every DTO key set, the byte rules, and the stream/exit matrix. [ADR 0033](./adr/0033-json-output-envelope.md) records why the envelope and versioning rule are shaped this way, and the [slice plan](./plans/structured-json.md) records what shipped.
 
@@ -52,7 +52,7 @@ A side object has:
 | `model.tables`, `model.sequences`, `model.views`, `model.extensions`, `model.routines`, `model.triggers`, `model.rules` | integer | Counts of the modeled families, written in that order; an absent optional family counts as `0`. |
 | `model.defaultPrivileges?` | integer, optional | Count of the modeled cluster-wide default privileges — `0` when the model declares none. Present only under `--json-counts`, after `extensions`; omitted otherwise. No identity or comparison semantics. |
 
-A `plan` result carries the semantic plan in this order; `result.sql` is absent unless `--json-sql` and then holds the exact human Migration SQL bytes (`plan` still renders for validation — see [Streams, verbose, and exit status](#streams-verbose-and-exit-status)):
+A `plan` result carries the semantic plan in this order; `result.sql` is absent unless `--json-sql` and then holds the exact `renderSql` Migration SQL bytes with no Export banner (`plan` still renders for validation — see [Streams, verbose, and exit status](#streams-verbose-and-exit-status)):
 
 | Command | `result` fields |
 | --- | --- |
@@ -223,7 +223,7 @@ The `entity` payload is one of `kind: "sequence"` (`sequence`), `kind: "identity
 - **Empty arrays stay empty.** Every documented array is always present and serializes as `[]` when it has no entries — including `result.changes`, `result.steps`, `result.groups`, `result.hazards`, and both diagnostic arrays.
 - **Optionals are omitted, not nulled.** A missing optional key is absent from the object; the only `null` the document ever writes is `workspace: null` when neither side came from a workspace.
 - **Deterministic order.** Changes follow diff order; steps follow plan order; groups follow group order; hazards follow plan order; each side's findings follow dump order, baseline before target. Object keys are inserted in the order shown on this page. No clock, random identifier, filesystem walk, or locale sort enters the document.
-- **Canonical rendering.** `stringifyJsonDocument` writes two-space indentation and exactly one trailing newline (`\n`). The document is emitted at one final write site, after all validation, so a failure never leaves partial JSON on stdout.
+- **Canonical rendering.** `stringifyJsonDocument` writes two-space indentation and exactly one trailing newline (`\n`). The document is emitted at one final write site per invocation, after all validation, to stdout or — with `--out <path>` — to the file, so a failure never leaves partial JSON on stdout or in the file.
 
 ## Variable fields in goldens
 
@@ -239,6 +239,8 @@ This rule applies to the `compare` and `plan` documents only. The `export --form
 
 With `--json`, stdout carries exactly one document plus its trailing newline and no human text. Diagnostics stay on stderr in their existing wording: a counts line whenever there are findings, every `error` line always, and `skip`/`flag` lines only under `--verbose`. The document always carries every `error`, `skip`, and `flag` finding whether or not `--verbose` was passed, so `--json --verbose` produces stdout identical to `--json` alone and grows only stderr.
 
+`--out <path>` on `compare` or `plan` writes the artifact to an exclusive-create file instead of stdout, for both human and JSON output (including `--json-sql`): on any run that emits an artifact, the file receives exactly the bytes the same invocation would write to stdout, stdout is empty, diagnostics stay on stderr, and the exit code is unchanged. A publish failure (`output target already exists`, `is a directory`, `directory does not exist`, or `cannot write`) writes its one stderr line, leaves stdout empty, creates no artifact or temp, and exits 1. The one exception to the stdout-equals-file rule is `plan --out`: in human, `--json`, and `--json-sql` modes a render refusal publishes no file and no temp, leaves stdout empty, keeps the `schemamill: refusing to render …` stderr line, and exits 1; the no-`--out` paths are unchanged (`plan --json` still writes the document without `sql`). `compare` renders no SQL and has no refusal path ([ADR 0063](./adr/0063-cli-file-output-for-compare-and-plan.md)).
+
 | Situation | stdout | stderr | Exit | Document? |
 | --- | --- | --- | --- | --- |
 | Usage error (bad flag, bad side/flag combination, invalid `--target-version`) | empty | Commander's error text | 1 | No |
@@ -247,5 +249,8 @@ With `--json`, stdout carries exactly one document plus its trailing newline and
 | Import returns a model with an `error` finding | one document | existing diagnostic lines | 1 (from the imported pair) | Yes |
 | Plan's rendered SQL is refused (the document omits `sql` unless `--json-sql`) | one document | existing `schemamill: refusing to render …` line | 1 | Yes |
 | Clean success | one document | unchanged diagnostic lines | 0 (from the imported pair) | Yes |
+| Success or import `error` with `--out` (human or JSON, including `--json-sql`) | empty | unchanged diagnostic lines | unchanged (1 on an import `error`) | Yes — the file holds exactly the bytes stdout would carry |
+| `--out` publish failure (existing target, directory, missing parent, other I/O code) | empty | import diagnostic lines (if any), then one `schemamill: output target …` line | 1 | No file, no temp |
+| `plan --out` render refusal (human, `--json`, or `--json-sql`) | empty | existing `schemamill: refusing to render …` line | 1 | No file, no temp |
 
 The exit status on a successful document is the imported pair's status: 1 when either side reported an `error` finding, otherwise 0; a render refusal overrides it with 1. `plan` still calls `renderSql` for validation, so a refusal cannot disappear under `--json`; `result.sql` is absent unless `--json-sql`, and absent on refusal even when it is set. `compare --target-version` now validates the same 13–18 span on both paths, but only human `compare` consumes the major for version-aware hazards: its document has no `hazards` or `targetVersion` field. The no-document paths are handled at the top of each action before the human path runs; without `--json`, that human path — including where each stderr line is written — is unchanged.

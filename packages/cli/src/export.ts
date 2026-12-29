@@ -1,13 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { lstat, link, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
-
 import { plan, resolveWorkspace, serializeModel } from '@schemamill/core';
 import type { Model } from '@schemamill/core';
 import { RenderRefusalError, renderSql } from '@schemamill/postgres';
 import type { Command } from 'commander';
 
 import { renderMarkdown } from './markdown.ts';
+import { publishArtifact } from './publish.ts';
 import { planOrReport } from './run.ts';
 import { validateTargetVersion } from './target-version.ts';
 
@@ -73,72 +70,6 @@ interface ExportOptions {
   readonly out?: string;
 }
 
-/**
- * Publishes `artifact` at `out` with exactly one exclusive-create algorithm: `lstat` the target,
- * write a uniquely named sibling temp, `link` temp to target, then `unlink` temp. `rename` never
- * appears: on POSIX it overwrites and would resurrect a silent-overwrite race. `lstat` never
- * follows a symlink, so a dangling symlink still refuses as an existing target. `EEXIST` from
- * the link maps to already-exists, and `ENOENT`/`ENOTDIR` to a missing parent directory; every
- * other failure is the stable Node `error.code`, never a locale-dependent OS message. On any
- * failure the temp is removed and no artifact is published; a post-link `unlink` failure is a
- * success with a named residual temp file.
- */
-async function publishArtifact(out: string, artifact: string): Promise<string | undefined> {
-  const target = resolve(process.cwd(), out);
-  const parent = dirname(target);
-  try {
-    const existing = await lstat(target);
-    if (existing.isDirectory()) return `schemamill: export target is a directory: ${target}`;
-    return `schemamill: export target already exists: ${target}`;
-  } catch (error) {
-    const code = failureCode(error);
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      return `schemamill: cannot write export target ${target}: ${code}`;
-    }
-  }
-
-  const temp = join(parent, `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temp, artifact, { flag: 'wx' });
-  } catch (error) {
-    await removeTemp(temp);
-    return writeFailure(target, parent, error);
-  }
-  try {
-    await link(temp, target);
-  } catch (error) {
-    await removeTemp(temp);
-    return writeFailure(target, parent, error);
-  }
-  await removeTemp(temp);
-  return undefined;
-}
-
-/** Maps one write/link failure to its single diagnostic line, using only stable error codes. */
-function writeFailure(target: string, parent: string, error: unknown): string {
-  const code = failureCode(error);
-  if (code === 'EEXIST') return `schemamill: export target already exists: ${target}`;
-  if (code === 'ENOENT' || code === 'ENOTDIR') {
-    return `schemamill: export target directory does not exist: ${parent}`;
-  }
-  return `schemamill: cannot write export target ${target}: ${code}`;
-}
-
-/** The stable Node code, or `UNKNOWN` for a non-system error — never an OS reason string. */
-function failureCode(error: unknown): string {
-  const code = (error as NodeJS.ErrnoException).code;
-  return typeof code === 'string' ? code : 'UNKNOWN';
-}
-
-/** Best-effort temp cleanup; the temp may never have been created. */
-async function removeTemp(temp: string): Promise<void> {
-  try {
-    await unlink(temp);
-  } catch {
-    // A post-link unlink failure leaves a named residual and still counts as a published target.
-  }
-}
-
 /** Registers `schemamill export` on `program`. */
 export function registerExport(program: Command): void {
   program
@@ -189,7 +120,7 @@ export function registerExport(program: Command): void {
         process.stdout.write(artifact);
         return;
       }
-      const diagnostic = await publishArtifact(options.out, artifact);
+      const diagnostic = await publishArtifact(options.out, artifact, 'export target');
       if (diagnostic !== undefined) {
         process.stderr.write(`${diagnostic}\n`);
         process.exitCode = 1;

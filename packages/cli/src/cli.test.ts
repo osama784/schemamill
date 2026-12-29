@@ -798,6 +798,7 @@ const COMPARE_HELP = [
   '  --target-version <major>  PostgreSQL major (13-18) (default: "13")',
   '  --json                    emit a structured JSON document',
   '  --json-counts             include the default-privilege count in JSON',
+  '  --out <path>              write the artifact to a file instead of stdout',
   '  -h, --help                display help for command',
   '',
   'A single path is the target; the workspace fills the baseline.',
@@ -865,6 +866,7 @@ const PLAN_HELP = [
   '  --json                    emit a structured JSON document',
   '  --json-sql                include the rendered SQL in the JSON document',
   '  --json-counts             include the default-privilege count in JSON',
+  '  --out <path>              write the artifact to a file instead of stdout',
   '  -h, --help                display help for command',
   '',
   'A single path is the target; the workspace fills the baseline.',
@@ -4302,6 +4304,708 @@ test('human compare and plan output without --json stays byte-identical to the g
       assert.equal(result.stderr, '');
       assert.equal(result.code, 0);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// --out on compare and plan: one shared publisher writes exactly the bytes the same invocation
+// would print to stdout, with stdout empty and stderr/exit unchanged; refusals publish nothing.
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs `argv` without and with `--out <outDir>/<fileName>` and asserts the `--out` run's stdout
+ * is empty, its stderr and exit code match the stdout run, the file bytes equal the stdout bytes,
+ * and the output directory holds only the target (no leaked temp). Returns both runs and the path.
+ */
+async function assertOutEqualsStdout(
+  root: string,
+  argv: readonly string[],
+  options: RunOptions,
+  fileName = 'artifact.out',
+): Promise<{ printed: CliResult; written: CliResult; target: string }> {
+  const outDir = await mkdtemp(join(root, 'out-'));
+  const target = join(outDir, fileName);
+  const printed = await runCli(...argv, options);
+  const written = await runCli(...argv, '--out', target, options);
+
+  assert.equal(written.stdout, '', `${argv.join(' ')}: --out stdout is empty`);
+  assert.equal(written.stderr, printed.stderr, `${argv.join(' ')}: stderr unchanged`);
+  assert.equal(written.code, printed.code, `${argv.join(' ')}: exit unchanged`);
+  assert.equal(
+    await readFile(target, 'utf8'),
+    printed.stdout,
+    `${argv.join(' ')}: file bytes equal stdout bytes`,
+  );
+  assert.deepEqual((await readdir(outDir)).sort(), [fileName], `${argv.join(' ')}: no temp`);
+  return { printed, written, target };
+}
+
+test('compare --out writes the exact stdout bytes for hazard-free, hazards, and zero-diff runs', async (t) => {
+  const dir = await fixtureDir(t);
+  const scenes = [
+    ['views', fixturePath('views.baseline.sql'), fixturePath('views.target.sql')],
+    ['hazards', fixturePath('hazards.baseline.sql'), fixturePath('hazards.target.sql')],
+    ['zero-diff', fixturePath('views.baseline.sql'), fixturePath('views.baseline.sql')],
+  ] as const;
+
+  for (const [label, baseline, target] of scenes) {
+    const { printed, written } = await assertOutEqualsStdout(
+      dir,
+      ['compare', baseline, target],
+      {},
+      `${label}.txt`,
+    );
+    assert.equal(printed.stderr, '', `${label}: stderr`);
+    assert.equal(printed.code, 0, `${label}: exit 0`);
+    assert.equal(written.stdout, '', `${label}: stdout empty`);
+    if (label === 'zero-diff') assert.equal(printed.stdout, 'No changes.\n');
+    if (label === 'hazards') assert.ok(printed.stdout.includes('Hazards:'));
+  }
+});
+
+test('plan --out writes the exact stdout bytes for hazard-free, hazards, and zero-step runs', async (t) => {
+  const dir = await fixtureDir(t);
+  const scenes = [
+    ['views', fixturePath('views.baseline.sql'), fixturePath('views.target.sql')],
+    ['hazards', fixturePath('hazards.baseline.sql'), fixturePath('hazards.target.sql')],
+    ['zero-step', fixturePath('views.baseline.sql'), fixturePath('views.baseline.sql')],
+  ] as const;
+
+  for (const [label, baseline, target] of scenes) {
+    const { printed, written } = await assertOutEqualsStdout(
+      dir,
+      ['plan', baseline, target],
+      {},
+      `${label}.txt`,
+    );
+    assert.equal(printed.stderr, '', `${label}: stderr`);
+    assert.equal(printed.code, 0, `${label}: exit 0`);
+    assert.equal(written.stdout, '', `${label}: stdout empty`);
+    if (label === 'zero-step') assert.equal(printed.stdout, 'No changes.\n');
+    if (label === 'hazards') assert.ok(printed.stdout.includes('Hazards:'));
+    if (label === 'views') assert.ok(printed.stdout.includes('BEGIN;'));
+  }
+});
+
+test('compare and plan JSON --out file bytes equal stdout bytes with empty stdout', async (t) => {
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const baseline = await writeDump(dumps, 'baseline.sql', JSON_BASE_DUMP);
+  const target = await writeDump(dumps, 'target.sql', JSON_TARGET_DUMP);
+  const empty = await writeDump(dumps, 'empty.sql', '');
+  const privileges = fixturePath('object-privileges.target.sql');
+  const cases: ReadonlyArray<readonly string[]> = [
+    ['compare', baseline, target, '--json'],
+    ['plan', baseline, target, '--json'],
+    ['plan', baseline, target, '--json', '--json-sql'],
+    ['compare', baseline, baseline, '--json'],
+    ['plan', baseline, baseline, '--json'],
+    ['compare', empty, privileges, '--json', '--json-counts'],
+    ['plan', empty, privileges, '--json', '--json-counts'],
+  ];
+
+  for (const argv of cases) {
+    const {
+      printed,
+      written,
+      target: path,
+    } = await assertOutEqualsStdout(dir, argv, {}, 'artifact.json');
+    assert.equal(printed.stderr, '');
+    assert.equal(printed.code, 0);
+    assert.equal(written.stdout, '');
+    assert.equal(
+      await readFile(path, 'utf8'),
+      `${JSON.stringify(JSON.parse(printed.stdout), null, 2)}\n`,
+    );
+    if (argv.includes('--json-counts')) {
+      assert.ok(printed.stdout.includes('"defaultPrivileges"'));
+    }
+  }
+});
+
+test('plan --json --json-sql --out on a zero-step plan writes the empty sql document', async (t) => {
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const dump = await writeDump(dumps, 'dump.sql', JSON_BASE_DUMP);
+
+  const { printed, written, target } = await assertOutEqualsStdout(
+    dir,
+    ['plan', dump, dump, '--json', '--json-sql'],
+    {},
+    'zero.json',
+  );
+
+  assert.equal(printed.stderr, '');
+  assert.equal(printed.code, 0);
+  assert.equal(written.stdout, '');
+  assert.ok(printed.stdout.includes('"sql": ""'));
+  assert.equal(await readFile(target, 'utf8'), printed.stdout);
+});
+
+test('compare and plan --out - is a literal filename in human and JSON modes', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = fixturePath('views.baseline.sql');
+  const target = fixturePath('views.target.sql');
+  const cases: ReadonlyArray<readonly string[]> = [
+    ['compare', baseline, target],
+    ['compare', baseline, target, '--json'],
+    ['plan', baseline, target],
+    ['plan', baseline, target, '--json'],
+  ];
+
+  for (const argv of cases) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const printed = await runCli(...argv, { cwd: outDir });
+    const written = await runCli(...argv, '--out', '-', { cwd: outDir });
+
+    assert.equal(written.stdout, '');
+    assert.equal(written.stderr, '');
+    assert.equal(written.code, 0);
+    assert.equal(await readFile(join(outDir, '-'), 'utf8'), printed.stdout);
+    assert.deepEqual(await readdir(outDir), ['-']);
+  }
+});
+
+test('compare and plan --out resolve a relative path against cwd', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = fixturePath('views.baseline.sql');
+  const target = fixturePath('views.target.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const printed = await runCli(command, baseline, target, { cwd: outDir });
+    const written = await runCli(command, baseline, target, '--out', 'artifact.txt', {
+      cwd: outDir,
+    });
+
+    assert.equal(written.stdout, '');
+    assert.equal(written.stderr, '');
+    assert.equal(written.code, 0);
+    assert.equal(await readFile(join(outDir, 'artifact.txt'), 'utf8'), printed.stdout);
+    assert.deepEqual(await readdir(outDir), ['artifact.txt']);
+  }
+});
+
+test('compare and plan --out do not expand a leading ~', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = fixturePath('views.baseline.sql');
+  const target = fixturePath('views.target.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const tilde = join(outDir, '~');
+    await mkdir(tilde);
+    const printed = await runCli(command, baseline, target, { cwd: outDir });
+    const written = await runCli(command, baseline, target, '--out', '~/artifact.txt', {
+      cwd: outDir,
+    });
+
+    assert.equal(written.stdout, '');
+    assert.equal(written.stderr, '');
+    assert.equal(written.code, 0);
+    assert.equal(await readFile(join(tilde, 'artifact.txt'), 'utf8'), printed.stdout);
+    assert.deepEqual(await readdir(tilde), ['artifact.txt']);
+  }
+});
+
+test('compare --out refuses an existing file without changing its bytes, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.txt');
+  await writeFile(target, 'keep me\n', 'utf8');
+
+  const result = await runCli(
+    'compare',
+    fixturePath('views.baseline.sql'),
+    fixturePath('views.target.sql'),
+    '--out',
+    target,
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+  assert.deepEqual(await readdir(outDir), ['artifact.txt']);
+});
+
+test('compare --out refuses a directory target, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.txt');
+  await mkdir(target);
+
+  const result = await runCli(
+    'compare',
+    fixturePath('views.baseline.sql'),
+    fixturePath('views.target.sql'),
+    '--out',
+    target,
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target is a directory: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.deepEqual(await readdir(outDir), ['artifact.txt']);
+});
+
+test('compare --out refuses a dangling symlink target, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'link.txt');
+  try {
+    await symlink('missing.txt', target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('dangling symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+
+  const result = await runCli(
+    'compare',
+    fixturePath('views.baseline.sql'),
+    fixturePath('views.target.sql'),
+    '--out',
+    target,
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+  assert.equal(result.code, 1);
+  assert.equal((await lstat(target)).isSymbolicLink(), true);
+  assert.deepEqual(await readdir(outDir), ['link.txt']);
+});
+
+test('compare --out refuses a symlink to a file or directory as an existing target, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const realFile = join(outDir, 'real.txt');
+  await writeFile(realFile, 'keep me\n', 'utf8');
+  const realDir = join(outDir, 'real');
+  await mkdir(realDir);
+  const fileLink = join(outDir, 'file-link.txt');
+  const dirLink = join(outDir, 'dir-link.txt');
+  try {
+    await symlink(realFile, fileLink);
+    await symlink(realDir, dirLink);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+
+  for (const target of [fileLink, dirLink]) {
+    const result = await runCli(
+      'compare',
+      fixturePath('views.baseline.sql'),
+      fixturePath('views.target.sql'),
+      '--out',
+      target,
+    );
+
+    assert.equal(result.stdout, '');
+    // A following `stat` would see the file or directory; `lstat` sees the link itself.
+    assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+    assert.equal(result.code, 1);
+  }
+  assert.equal(await readFile(realFile, 'utf8'), 'keep me\n');
+  assert.deepEqual((await readdir(outDir)).sort(), [
+    'dir-link.txt',
+    'file-link.txt',
+    'real',
+    'real.txt',
+  ]);
+});
+
+test('compare --out refuses a missing parent directory, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const parent = join(dir, 'absent');
+  const target = join(parent, 'artifact.txt');
+
+  const result = await runCli(
+    'compare',
+    fixturePath('views.baseline.sql'),
+    fixturePath('views.target.sql'),
+    '--out',
+    target,
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    `schemamill: output target directory does not exist: ${dirname(target)}\n`,
+  );
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(parent));
+});
+
+test('compare and plan --out map an injected link EIO to the stable diagnostic, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = fixturePath('views.baseline.sql');
+  const targetDump = fixturePath('views.target.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const target = join(outDir, 'artifact.txt');
+    const trace = join(dir, `spy-${command}.trace`);
+    const result = await runCli(command, baseline, targetDump, '--out', target, {
+      env: spyEnv(trace, { link: 'EIO' }),
+    });
+
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, `schemamill: cannot write output target ${target}: EIO\n`);
+    assert.equal(result.code, 1);
+    await assert.rejects(lstat(target));
+    assert.deepEqual(await readdir(outDir), []);
+  }
+});
+
+test('compare and plan --out map an injected EEXIST link race to output target already exists, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = fixturePath('views.baseline.sql');
+  const targetDump = fixturePath('views.target.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const target = join(outDir, 'artifact.txt');
+    const trace = join(dir, `spy-${command}.trace`);
+    const result = await runCli(command, baseline, targetDump, '--out', target, {
+      env: spyEnv(trace, { link: 'EEXIST' }),
+    });
+
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+    assert.equal(result.code, 1);
+    await assert.rejects(lstat(target));
+    assert.deepEqual(await readdir(outDir), []);
+  }
+});
+
+test('compare and plan --out publish with link and never rename, exit 0', async (t) => {
+  const dir = await fixtureDir(t);
+  const baseline = fixturePath('views.baseline.sql');
+  const targetDump = fixturePath('views.target.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const target = join(outDir, 'artifact.txt');
+    const trace = join(dir, `spy-${command}.trace`);
+    const result = await runCli(command, baseline, targetDump, '--out', target, {
+      env: spyEnv(trace),
+    });
+
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, '');
+    assert.equal(result.code, 0);
+    assert.ok((await readFile(target, 'utf8')).length > 0);
+    const operations = await spyTrace(trace);
+    assert.equal(operations.filter((operation) => operation === 'link').length, 1);
+    assert.equal(operations.filter((operation) => operation === 'rename').length, 0);
+    assert.deepEqual(await readdir(outDir), ['artifact.txt']);
+  }
+});
+
+test('compare and plan --out usage errors preserve an existing target byte-identical, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.txt');
+  await writeFile(target, 'keep me\n', 'utf8');
+  const cases: ReadonlyArray<readonly [string, readonly string[], string]> = [
+    [
+      'compare',
+      ['--target-version', '12', '--out', target],
+      'error: --target-version must be a PostgreSQL major from 13 to 18\n',
+    ],
+    [
+      'plan',
+      ['--target-version', '12', '--out', target],
+      'error: --target-version must be a PostgreSQL major from 13 to 18\n',
+    ],
+    ['compare', ['--json-counts', '--out', target], 'error: --json-counts requires --json\n'],
+    ['plan', ['--json-counts', '--out', target], 'error: --json-counts requires --json\n'],
+    ['plan', ['--json-sql', '--out', target], 'error: --json-sql requires --json\n'],
+  ];
+
+  for (const [command, flags, expected] of cases) {
+    const result = await runCli(command, ...flags, { cwd: dir });
+
+    assert.equal(result.stdout, '', `${command} ${flags.join(' ')}: stdout empty`);
+    assert.equal(result.stderr, expected, `${command} ${flags.join(' ')}: usage line`);
+    assert.equal(result.code, 1, `${command} ${flags.join(' ')}: exit 1`);
+    assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+    assert.deepEqual(await readdir(outDir), ['artifact.txt']);
+  }
+});
+
+test('compare and plan --out plan-time contract errors leave an existing target untouched and no temp', async (t) => {
+  const root = await fixtureDir(t);
+  await writeWorkspaceModel(root, DANGLING_TABLE_MODEL);
+  const dumps = await fixtureDir(t);
+  const empty = await writeDump(dumps, 'empty.sql', '');
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const existing = join(outDir, 'existing.txt');
+  await writeFile(existing, 'keep me\n', 'utf8');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const result = await runCli(command, '--target-workspace', empty, '--out', existing, {
+      cwd: root,
+    });
+
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, DANGLING_TABLE_ERROR);
+    assert.equal(result.code, 1);
+    assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+    assert.deepEqual(await readdir(outDir), ['existing.txt']);
+  }
+
+  const freshDir = join(root, 'fresh');
+  await mkdir(freshDir);
+  const freshTarget = join(freshDir, 'new.txt');
+  const fresh = await runCli('plan', '--target-workspace', empty, '--out', freshTarget, {
+    cwd: root,
+  });
+  assert.equal(fresh.stdout, '');
+  assert.equal(fresh.stderr, DANGLING_TABLE_ERROR);
+  assert.equal(fresh.code, 1);
+  await assert.rejects(lstat(freshTarget));
+  assert.deepEqual(await readdir(freshDir), []);
+});
+
+test('compare and plan --out read and workspace failures leave an existing target untouched', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const existing = join(outDir, 'existing.txt');
+  await writeFile(existing, 'keep me\n', 'utf8');
+  const missing = join(dir, 'missing.sql');
+
+  for (const command of ['compare', 'plan'] as const) {
+    const result = await runCli(command, missing, missing, '--out', existing, { cwd: dir });
+
+    assert.equal(result.stdout, '');
+    assert.equal(
+      result.stderr,
+      `schemamill: cannot read ${missing}: ENOENT: no such file or directory, open '${missing}'\n`,
+    );
+    assert.equal(result.code, 1);
+    assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+    assert.deepEqual(await readdir(outDir), ['existing.txt']);
+  }
+
+  const root = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const dump = await writeDump(dumps, 'target.sql', TARGET_DUMP);
+  for (const command of ['compare', 'plan'] as const) {
+    const result = await runCli(command, dump, '--out', existing, { cwd: root });
+
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, `schemamill: no workspace found from ${root}\n`);
+    assert.equal(result.code, 1);
+    assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+    assert.deepEqual(await readdir(outDir), ['existing.txt']);
+  }
+});
+
+test('plan --out on a zero-step render refusal leaves an existing target untouched and no temp', async (t) => {
+  const root = await declarationWorkspace(t, [
+    { name: 'c', type: 'text', notNull: true, notNullName: 't_c_nn' },
+  ]);
+  const dumps = await fixtureDir(t);
+  const baseline = await writeDump(dumps, 'baseline.sql', NAMED_NOT_NULL_DUMP);
+  const outDir = join(root, 'out');
+  await mkdir(outDir);
+  const existing = join(outDir, 'existing.txt');
+  await writeFile(existing, 'keep me\n', 'utf8');
+  const refusal =
+    'schemamill: refusing to render for PostgreSQL 13: named NOT NULL on public.t column c needs PostgreSQL 18 or newer\n';
+
+  const result = await runCli(
+    'plan',
+    '--target-workspace',
+    baseline,
+    '--target-version',
+    '13',
+    '--out',
+    existing,
+    { cwd: root },
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, refusal);
+  assert.equal(result.code, 1);
+  assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+  assert.deepEqual(await readdir(outDir), ['existing.txt']);
+});
+
+test('plan --out publishes nothing on a render refusal in human, --json, and --json-sql', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'artifact.txt');
+  const baseline = fixturePath('index-name-twin.baseline.sql');
+  const targetDump = fixturePath('index-name-twin.target.sql');
+  const refusal =
+    'schemamill: refusing to render: index creates on public.t would share the name "t_a_idx": an unnamed index on (a) and an index named "t_a_idx" on (a)\n';
+  const cases: ReadonlyArray<readonly string[]> = [[], ['--json'], ['--json', '--json-sql']];
+
+  for (const flags of cases) {
+    const result = await runCli('plan', baseline, targetDump, ...flags, '--out', target);
+
+    assert.equal(result.stdout, '', `${flags.join(' ')}: stdout empty`);
+    assert.equal(result.stderr, refusal, `${flags.join(' ')}: refusal line`);
+    assert.equal(result.code, 1, `${flags.join(' ')}: exit 1`);
+    await assert.rejects(lstat(target));
+    assert.deepEqual(await readdir(outDir), [], `${flags.join(' ')}: no temp`);
+  }
+});
+
+test('compare and plan --out publish the artifact and exit 1 on an imported error diagnostic', async (t) => {
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const baseline = await writeDump(dumps, 'baseline.sql', PARSE_FAILURE_BASELINE);
+  const targetDump = await writeDump(dumps, 'target.sql', PARSE_FAILURE_TARGET);
+  const expectedStderr = 'target: 1 failed\ntarget: [error] syntax error at or near ")" (7:2)\n';
+
+  for (const command of ['compare', 'plan'] as const) {
+    for (const flags of [[], ['--json']] as const) {
+      const { printed, written } = await assertOutEqualsStdout(
+        dir,
+        [command, baseline, targetDump, ...flags],
+        {},
+        'artifact.out',
+      );
+
+      assert.equal(printed.stderr, expectedStderr);
+      assert.equal(printed.code, 1);
+      assert.equal(written.stdout, '');
+      assert.equal(written.stderr, expectedStderr);
+      assert.equal(written.code, 1);
+    }
+  }
+});
+
+test('compare and plan --out keep import diagnostics on stderr and stay silent on stdout', async (t) => {
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const dump = await writeDump(dumps, 'dump.sql', PARTIAL_INDEX_DUMP);
+  const expectedStderr = 'baseline: 1 skipped\ntarget: 1 skipped\n';
+
+  for (const command of ['compare', 'plan'] as const) {
+    for (const flags of [[], ['--json']] as const) {
+      const { printed, written } = await assertOutEqualsStdout(
+        dir,
+        [command, dump, dump, ...flags],
+        {},
+        'artifact.out',
+      );
+
+      assert.equal(printed.stderr, expectedStderr);
+      assert.equal(printed.code, 0);
+      assert.equal(written.stdout, '');
+      assert.equal(written.stderr, expectedStderr);
+      assert.equal(written.code, 0);
+    }
+  }
+});
+
+test('--verbose --out keeps the verbose diagnostics on stderr', async (t) => {
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const dump = await writeDump(dumps, 'dump.sql', PARTIAL_INDEX_DUMP);
+
+  for (const command of ['compare', 'plan'] as const) {
+    const { printed, written } = await assertOutEqualsStdout(
+      dir,
+      [command, dump, dump, '--verbose'],
+      {},
+      'artifact.out',
+    );
+
+    assert.equal(printed.code, 0);
+    assert.equal(written.stdout, '');
+    assert.equal(written.stderr, printed.stderr);
+    assert.ok(
+      written.stderr.includes(
+        'baseline: [skip] skipped CREATE INDEX public.idx_users_email (access method hash) (5:1)',
+      ),
+    );
+  }
+});
+
+test('--out composes with workspace side flags and the lone-path workspace fill', async (t) => {
+  const root = await fixtureDir(t);
+  await writeWorkspaceModel(root, EMPTY_MODEL);
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const empty = await writeDump(dumps, 'empty.sql', '');
+  const targetDump = await writeDump(dumps, 'target.sql', TARGET_DUMP);
+  const cases: ReadonlyArray<readonly string[]> = [
+    ['compare', targetDump],
+    ['plan', targetDump],
+    ['compare', '--baseline-workspace', targetDump],
+    ['compare', '--target-workspace', targetDump],
+    ['plan', '--baseline-workspace', targetDump],
+    ['plan', '--target-workspace', empty],
+  ];
+
+  for (const argv of cases) {
+    const { printed, written } = await assertOutEqualsStdout(dir, argv, { cwd: root });
+
+    assert.equal(printed.stderr, '');
+    assert.equal(printed.code, 0);
+    assert.equal(written.stdout, '');
+    assert.equal(written.stderr, '');
+    assert.equal(written.code, 0);
+  }
+});
+
+test('--out reports import diagnostics before an existing-target failure', async (t) => {
+  const dir = await fixtureDir(t);
+  const dumps = await fixtureDir(t);
+  const dump = await writeDump(dumps, 'dump.sql', PARTIAL_INDEX_DUMP);
+
+  for (const command of ['compare', 'plan'] as const) {
+    const outDir = await mkdtemp(join(dir, 'out-'));
+    const target = join(outDir, 'existing.out');
+    await writeFile(target, 'keep me\n', 'utf8');
+    const result = await runCli(command, dump, dump, '--out', target);
+
+    assert.equal(result.stdout, '');
+    assert.equal(
+      result.stderr,
+      `baseline: 1 skipped\ntarget: 1 skipped\nschemamill: output target already exists: ${target}\n`,
+    );
+    assert.equal(result.code, 1);
+    assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+    assert.deepEqual(await readdir(outDir), ['existing.out']);
+  }
+});
+
+test("compare and plan --help place --out after --json-counts with export's description", async () => {
+  for (const command of ['compare', 'plan'] as const) {
+    const result = await runCli(command, '--help');
+    const lines = result.stdout.split('\n');
+
+    assert.equal(result.stderr, '');
+    assert.equal(result.code, 0);
+    const countsAt = lines.findIndex((line) => line.startsWith('  --json-counts '));
+    const outAt = lines.findIndex((line) => line.startsWith('  --out <path> '));
+    assert.notEqual(countsAt, -1, `${command}: --json-counts present`);
+    assert.equal(outAt, countsAt + 1, `${command}: --out follows --json-counts`);
+    assert.equal(
+      lines[outAt],
+      '  --out <path>              write the artifact to a file instead of stdout',
+    );
   }
 });
 

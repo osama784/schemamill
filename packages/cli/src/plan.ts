@@ -4,6 +4,7 @@ import type { Command } from 'commander';
 
 import { formatHazards, formatPlan } from './format.ts';
 import { buildJsonDocument, stringifyJsonDocument } from './json.ts';
+import { emitOut } from './publish.ts';
 import { importPair, mapSides, planOrReport } from './run.ts';
 import { validateTargetVersion } from './target-version.ts';
 
@@ -34,6 +35,7 @@ interface PlanOptions {
   readonly json?: boolean;
   readonly jsonSql?: boolean;
   readonly jsonCounts?: boolean;
+  readonly out?: string;
 }
 
 /** Registers `schemamill plan` on `program`. */
@@ -50,6 +52,7 @@ export function registerPlan(program: Command): void {
     .option('--json', 'emit a structured JSON document')
     .option('--json-sql', 'include the rendered SQL in the JSON document')
     .option('--json-counts', 'include the default-privilege count in JSON')
+    .option('--out <path>', 'write the artifact to a file instead of stdout')
     .addHelpText('after', '\nA single path is the target; the workspace fills the baseline.')
     .action(
       async (
@@ -125,6 +128,20 @@ export function registerPlan(program: Command): void {
             },
             options.jsonCounts === true,
           );
+          if (options.out !== undefined) {
+            if (refusal !== undefined) {
+              process.stderr.write(`schemamill: ${refusal}\n`);
+              process.exitCode = 1;
+              return;
+            }
+            const artifact = stringifyJsonDocument(document);
+            if (!(await emitOut(options.out, artifact, 'output target'))) {
+              process.exitCode = 1;
+              return;
+            }
+            process.exitCode = imported.exitCode;
+            return;
+          }
           process.stdout.write(stringifyJsonDocument(document));
           if (refusal !== undefined) {
             process.stderr.write(`schemamill: ${refusal}\n`);
@@ -145,23 +162,28 @@ export function registerPlan(program: Command): void {
           targetVersion: Number(options.targetVersion),
         });
         const hazardsBlock = hazards.length > 0 ? `${formatHazards(hazards)}\n` : '';
-        process.stdout.write(
+        const display =
           planned.steps.length === 0
             ? formatPlan(planned)
-            : `${formatPlan(planned)}\n${hazardsBlock}`,
-        );
+            : `${formatPlan(planned)}\n${hazardsBlock}`;
         // The target model reaches the gate so a declaration on an untouched table refuses too;
         // a zero-step plan has no SQL to write but is still validated, matching DDL export.
+        let artifact: string;
         try {
           const sql = renderSql(planned, {
             targetVersion: Number(options.targetVersion),
             baseline: imported.baseline,
             targetModel: imported.target,
           });
-          if (planned.steps.length > 0) process.stdout.write(sql);
+          artifact = planned.steps.length > 0 ? `${display}${sql}` : display;
         } catch (error) {
           if (!(error instanceof RenderRefusalError)) throw error;
+          if (options.out === undefined) process.stdout.write(display);
           process.stderr.write(`schemamill: ${error.message}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        if (!(await emitOut(options.out, artifact, 'output target'))) {
           process.exitCode = 1;
           return;
         }
