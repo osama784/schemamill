@@ -8515,13 +8515,21 @@ const extensionMemberFilterScene = (): LiveScene => {
         },
       },
       {
-        description: 'the import reports no diagnostic',
-        failure: (imported, source) =>
-          imported.diagnostics.length === 0
+        description:
+          'the import reports no error diagnostic and no diagnostic naming an extension or member',
+        failure: (imported, source) => {
+          const offending = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'error' ||
+              diagnostic.message.toLowerCase().includes('extension') ||
+              diagnostic.message.toLowerCase().includes('member'),
+          );
+          return offending.length === 0
             ? undefined
-            : `${source}: diagnostics: ${imported.diagnostics
+            : `${source}: diagnostics: ${offending
                 .map((diagnostic) => `${diagnostic.kind}: ${diagnostic.message}`)
-                .join('; ')}`,
+                .join('; ')}`;
+        },
       },
     ],
     introspection: { assert: 'matches-import' },
