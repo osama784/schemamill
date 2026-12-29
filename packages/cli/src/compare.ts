@@ -4,6 +4,7 @@ import type { Command } from 'commander';
 
 import { formatChanges, formatHazards } from './format.ts';
 import { buildJsonDocument, stringifyJsonDocument } from './json.ts';
+import { emitOut } from './publish.ts';
 import { importPair, mapSides, planOrReport } from './run.ts';
 import { validateTargetVersion } from './target-version.ts';
 
@@ -33,6 +34,7 @@ interface CompareOptions {
   readonly targetVersion: string;
   readonly json?: boolean;
   readonly jsonCounts?: boolean;
+  readonly out?: string;
 }
 
 /** Registers `schemamill compare` on `program`. */
@@ -48,6 +50,7 @@ export function registerCompare(program: Command): void {
     .option('--target-version <major>', 'PostgreSQL major (13-18)', '13')
     .option('--json', 'emit a structured JSON document')
     .option('--json-counts', 'include the default-privilege count in JSON')
+    .option('--out <path>', 'write the artifact to a file instead of stdout')
     .addHelpText('after', '\nA single path is the target; the workspace fills the baseline.')
     .action(
       async (
@@ -90,7 +93,11 @@ export function registerCompare(program: Command): void {
             },
             options.jsonCounts === true,
           );
-          process.stdout.write(stringifyJsonDocument(document));
+          const artifact = stringifyJsonDocument(document);
+          if (!(await emitOut(options.out, artifact, 'output target'))) {
+            process.exitCode = 1;
+            return;
+          }
           process.exitCode = imported.exitCode;
           return;
         }
@@ -105,9 +112,11 @@ export function registerCompare(program: Command): void {
           targetVersion: Number(options.targetVersion),
         });
         const hazardsBlock = hazards.length > 0 ? `\n${formatHazards(hazards)}` : '';
-        process.stdout.write(
-          `${formatChanges(diff(imported.baseline, imported.target))}${hazardsBlock}`,
-        );
+        const artifact = `${formatChanges(diff(imported.baseline, imported.target))}${hazardsBlock}`;
+        if (!(await emitOut(options.out, artifact, 'output target'))) {
+          process.exitCode = 1;
+          return;
+        }
         process.exitCode = imported.exitCode;
       },
     );
