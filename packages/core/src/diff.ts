@@ -1299,8 +1299,13 @@ type CommentChange = Extract<Change, { kind: 'comment-changed' }>;
  * expression, a foreign key's referencing columns and referenced table, and an index's name (an
  * unnamed index by its structure) — so a name or attribute change still compares both sides'
  * comments, while an identity change reads as absent from the baseline and reports an addition.
- * Every differing entry is emitted; the plan's terminal phase keeps one step per target, the
- * first in target order, mirroring its target key.
+ * Identity sequences compare by the column's table key and name: an identity added on the
+ * target reports its comment only when stated, a removed identity emits nothing, and an
+ * identity present on both sides keeps the baseline sequence name when the target omits it
+ * unless both sides state different names (a recreation). View output columns compare by the
+ * view key and column name, reading an absent baseline view or column as no comment; a removed
+ * output column emits nothing. Every differing entry is emitted; the plan's terminal phase
+ * keeps one step per target, the first in target order, mirroring its target key.
  */
 function diffComments(baseline: Model, target: Model): readonly CommentChange[] {
   const changes: CommentChange[] = [];
@@ -1333,16 +1338,33 @@ function diffComments(baseline: Model, target: Model): readonly CommentChange[] 
 
     const beforeColumns = new Map((before?.columns ?? []).map((entry) => [entry.name, entry]));
     for (const column of table.columns) {
-      emit(
-        { kind: 'column', table, column: column.name },
-        beforeColumns.get(column.name)?.comment,
-        column.comment,
-      );
+      const beforeColumn = beforeColumns.get(column.name);
+      emit({ kind: 'column', table, column: column.name }, beforeColumn?.comment, column.comment);
       emit(
         { kind: 'not-null', table, column },
-        beforeColumns.get(column.name)?.notNullComment,
+        beforeColumn?.notNullComment,
         column.notNullComment,
       );
+      if (column.identity !== undefined) {
+        const beforeIdentity = beforeColumn?.identity;
+        const recreated =
+          beforeIdentity !== undefined &&
+          !sameIdentityName(beforeIdentity.sequenceName, column.identity.sequenceName);
+        const sequenceName =
+          beforeIdentity !== undefined && !recreated
+            ? (column.identity.sequenceName ?? beforeIdentity.sequenceName)
+            : column.identity.sequenceName;
+        emit(
+          {
+            kind: 'identity-sequence',
+            table,
+            column: column.name,
+            ...(sequenceName === undefined ? {} : { sequenceName }),
+          },
+          beforeIdentity?.comment,
+          column.identity.comment,
+        );
+      }
     }
 
     if (table.primaryKey !== undefined) {
@@ -1426,11 +1448,20 @@ function diffComments(baseline: Model, target: Model): readonly CommentChange[] 
   }
 
   for (const view of target.views) {
-    emit(
-      { kind: 'view', view, materialized: view.materialized },
-      baselineViews.get(tableKey(view))?.comment,
-      view.comment,
-    );
+    const before = baselineViews.get(tableKey(view));
+    emit({ kind: 'view', view, materialized: view.materialized }, before?.comment, view.comment);
+    const beforeColumns = new Map((before?.columns ?? []).map((entry) => [entry.name, entry]));
+    for (const column of view.columns ?? []) {
+      emit(
+        {
+          kind: 'view-column',
+          view: { schema: view.schema, name: view.name },
+          column: column.name,
+        },
+        beforeColumns.get(column.name)?.comment,
+        column.comment,
+      );
+    }
   }
 
   for (const extension of target.extensions) {
@@ -1512,6 +1543,15 @@ function copyTarget(target: CommentTarget): CommentTarget {
         table: copyTargetIdentity(target.table),
         column: target.column,
       };
+    case 'identity-sequence':
+      return {
+        kind: 'identity-sequence',
+        table: copyTargetIdentity(target.table),
+        column: target.column,
+        ...(target.sequenceName === undefined
+          ? {}
+          : { sequenceName: copyTargetIdentity(target.sequenceName) }),
+      };
     case 'not-null': {
       const column: Mutable<Column> = copyColumn(target.column);
       delete column.comment;
@@ -1525,6 +1565,12 @@ function copyTarget(target: CommentTarget): CommentTarget {
         kind: 'view',
         view: copyTargetIdentity(target.view),
         materialized: target.materialized,
+      };
+    case 'view-column':
+      return {
+        kind: 'view-column',
+        view: copyTargetIdentity(target.view),
+        column: target.column,
       };
     case 'extension':
       return { kind: 'extension', extension: { name: target.extension.name } };
@@ -1600,6 +1646,13 @@ function commentTargetKey(target: CommentTarget): string {
       return JSON.stringify([target.table.schema, target.table.name, 'table', '']);
     case 'column':
       return JSON.stringify([target.table.schema, target.table.name, 'column', target.column]);
+    case 'identity-sequence':
+      return JSON.stringify([
+        target.table.schema,
+        target.table.name,
+        'identity-sequence',
+        target.column,
+      ]);
     case 'not-null':
       return JSON.stringify([
         target.table.schema,
@@ -1611,6 +1664,8 @@ function commentTargetKey(target: CommentTarget): string {
       return JSON.stringify([target.sequence.schema, target.sequence.name, 'sequence', '']);
     case 'view':
       return JSON.stringify([target.view.schema, target.view.name, 'view', '']);
+    case 'view-column':
+      return JSON.stringify([target.view.schema, target.view.name, 'view-column', target.column]);
     case 'extension':
       return JSON.stringify(['', target.extension.name, 'extension', '']);
     case 'routine':
@@ -1866,7 +1921,11 @@ function copySequence(sequence: Sequence): Sequence {
 
 /** A copy of one output column, independent of the caller's model. */
 function copyViewColumn(column: ViewOutputColumn): ViewOutputColumn {
-  return { name: column.name, type: column.type };
+  return {
+    name: column.name,
+    type: column.type,
+    ...(column.comment === undefined ? {} : { comment: column.comment }),
+  };
 }
 
 /** A copy of `view`, independent of the caller's model, including its indexes and columns. */

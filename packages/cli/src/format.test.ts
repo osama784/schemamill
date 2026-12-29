@@ -1461,6 +1461,16 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
   ['table public.users', { kind: 'table', table: users }],
   ['column public.users.email', { kind: 'column', table: users, column: 'email' }],
   [
+    'sequence public.users_id_seq',
+    {
+      kind: 'identity-sequence',
+      table: users,
+      column: 'id',
+      sequenceName: { schema: 'public', name: 'users_id_seq' },
+    },
+  ],
+  ['identity column public.users.id', { kind: 'identity-sequence', table: users, column: 'id' }],
+  [
     'not-null constraint public.users.email',
     {
       kind: 'not-null',
@@ -1479,6 +1489,14 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
   [
     'materialized view public.account_totals',
     { kind: 'view', view: { schema: 'public', name: 'account_totals' }, materialized: true },
+  ],
+  [
+    'column public.active_accounts.email',
+    {
+      kind: 'view-column',
+      view: { schema: 'public', name: 'active_accounts' },
+      column: 'email',
+    },
   ],
   ['extension uuid-ossp', { kind: 'extension', extension: { name: 'uuid-ossp' } }],
   [

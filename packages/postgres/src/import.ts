@@ -88,7 +88,11 @@
  *   flagged and dropped, never silently ignored. A repeated definition of one identity replaces
  *   the earlier view — the last wins, which is how a pg_dump dependency-loop
  *   `CREATE OR REPLACE VIEW` repairs its dummy — and so does a duplicate whose `materialized`
- *   flag differs (an invalid dump). A recursive view is skipped and named: the parser rewrites
+ *   flag differs (an invalid dump). A plain `CREATE OR REPLACE VIEW` retains the prior view's
+ *   whole-view comment and the prior comments on output columns the new definition still models
+ *   (keeping the prior column list when the new definition yields none); a plain repeated
+ *   `CREATE VIEW` and a repeated `CREATE MATERIALIZED VIEW` clear comments with the entity. A
+ *   recursive view is skipped and named: the parser rewrites
  *   it into a view-named recursive CTE and the body after `AS` omits that CTE, so the stored
  *   definition could not be re-rendered.
  * - `CREATE EXTENSION` becomes an `Extension`: its name and the `WITH SCHEMA` install schema,
@@ -123,17 +127,21 @@
  *   routine record `RoutinePrivilege`s with an explicit grant/revoke action; a plain revoke of
  *   `PUBLIC`'s implicit EXECUTE keeps a revoke marker.
  * - `COMMENT ON` stores the comment on every modeled family: a table, column, sequence, plain
- *   or materialized view, index, primary key, unique/check/foreign-key constraint, extension,
+ *   or materialized view, view output column, identity sequence (via the modeled
+ *   `Identity.sequenceName`), index, primary key, unique/check/foreign-key constraint, extension,
  *   routine (by canonical signature), trigger, or rule. The target is resolved by its stored
  *   server name — the drafts still carry it, because canonicalization runs after all statements
  *   — or, for a node the source declared unnamed, by the conventional name PostgreSQL would
  *   have synthesized, so a comment stays on the node after the name strip.
  *   `IS NULL` and `IS ''` clear the comment, a repeated comment replaces the earlier one, and a
- *   repeated `CREATE` clears it with the entity. A comment the import cannot place is flagged,
- *   never silent: an unknown or under-qualified object, a table/view kind mismatch, a view
- *   output column, or text carrying NUL. A comment on a PG18 named not-null constraint is
- *   flagged with its own wording (the model has no not-null entity); comments on unmodeled
- *   families stay skipped and named.
+ *   repeated `CREATE` clears it with the entity, except a plain `CREATE OR REPLACE VIEW`, which
+ *   retains the view and retained-column comments (see above). A comment the import cannot
+ *   place is flagged, never silent: an unknown or under-qualified object, a table/view kind
+ *   mismatch, a view
+ *   output column the view draft does not model, an identity sequence the draft does not name,
+ *   or text carrying NUL. A comment on a PG18 named not-null constraint is flagged with its own
+ *   wording (the model has no not-null entity); comments on unmodeled families stay skipped and
+ *   named.
  * - Everything outside the imported subset (schemas, settings, unmodeled grants, …) is skipped
  *   and named.
  *
@@ -2586,7 +2594,24 @@ function translateCommentStatement(
       const draft =
         target === undefined ? undefined : tables.get(tableKey(target.schema, target.table));
       const column = draft?.columns.find((candidate) => candidate.name === target?.column);
-      if (draft === undefined || column === undefined) {
+      if (draft !== undefined && column !== undefined) {
+        storeComment(
+          statement,
+          object,
+          comment.comment,
+          (text) => {
+            const position = draft.columns.indexOf(column);
+            draft.columns[position] = withComment(column, text);
+          },
+          diagnostics,
+        );
+        return;
+      }
+      const viewDraft =
+        target === undefined ? undefined : views.get(tableKey(target.schema, target.table));
+      const viewColumns = viewDraft?.columns;
+      const viewColumn = viewColumns?.find((candidate) => candidate.name === target?.column);
+      if (viewDraft === undefined || viewColumns === undefined || viewColumn === undefined) {
         flag();
         return;
       }
@@ -2595,8 +2620,10 @@ function translateCommentStatement(
         object,
         comment.comment,
         (text) => {
-          const position = draft.columns.indexOf(column);
-          draft.columns[position] = withComment(column, text);
+          const position = viewColumns.indexOf(viewColumn);
+          viewDraft.columns = viewColumns.map((candidate, index) =>
+            index === position ? withComment(candidate, text) : candidate,
+          );
         },
         diagnostics,
       );
@@ -2606,17 +2633,52 @@ function translateCommentStatement(
       const target = schemaQualifiedCommentTarget(parts);
       const draft =
         target === undefined ? undefined : sequences.get(tableKey(target.schema, target.name));
-      if (draft === undefined) {
+      if (draft !== undefined) {
+        storeComment(
+          statement,
+          object,
+          comment.comment,
+          (text) => {
+            if (text === undefined) delete draft.comment;
+            else draft.comment = text;
+          },
+          diagnostics,
+        );
+        return;
+      }
+      const matches: {
+        readonly draft: TableDraft;
+        readonly column: Column;
+        readonly identity: Identity;
+      }[] = [];
+      if (target !== undefined) {
+        for (const table of tables.values()) {
+          for (const column of table.columns) {
+            const identity = column.identity;
+            if (
+              identity?.sequenceName?.schema === target.schema &&
+              identity.sequenceName.name === target.name
+            ) {
+              matches.push({ draft: table, column, identity });
+            }
+          }
+        }
+      }
+      if (matches.length !== 1) {
         flag();
         return;
       }
+      const match = matches[0]!;
       storeComment(
         statement,
         object,
         comment.comment,
         (text) => {
-          if (text === undefined) delete draft.comment;
-          else draft.comment = text;
+          const position = match.draft.columns.indexOf(match.column);
+          match.draft.columns[position] = {
+            ...match.column,
+            identity: withComment(match.identity, text),
+          };
         },
         diagnostics,
       );
@@ -4943,7 +5005,8 @@ function translateCreateView(
   }
 
   // Persistence and the column list are not modeled; the view still imports with its body and
-  // check option. `CREATE OR REPLACE` is accepted: a repeat replaces the earlier definition.
+  // check option. `CREATE OR REPLACE` is accepted: a repeat replaces the earlier definition
+  // while keeping the comments PostgreSQL keeps on the same view and retained output columns.
   if (create.view?.relpersistence === 't') {
     diagnostics.push(flagAttribute(statement, identity, 'temporary-view persistence'));
   }
@@ -4962,6 +5025,10 @@ function translateCreateView(
     diagnostics,
   );
 
+  const key = tableKey(schema, name);
+  const prior = create.replace === true ? views.get(key) : undefined;
+  const retained = prior !== undefined && !prior.materialized ? prior : undefined;
+
   const draft: ViewDraft = {
     schema,
     name,
@@ -4969,11 +5036,24 @@ function translateCreateView(
     definition: extracted.definition,
   };
   const columns = viewOutputColumns(create.query);
-  if (columns !== undefined) draft.columns = columns;
+  if (columns !== undefined) {
+    const priorComments = new Map(
+      (retained?.columns ?? []).flatMap((column) =>
+        column.comment === undefined ? [] : [[column.name, column.comment] as const],
+      ),
+    );
+    draft.columns = columns.map((column) => {
+      const priorComment = priorComments.get(column.name);
+      return priorComment === undefined ? column : { ...column, comment: priorComment };
+    });
+  } else if (retained?.columns !== undefined) {
+    draft.columns = retained.columns;
+  }
+  if (retained?.comment !== undefined) draft.comment = retained.comment;
   const dependsOn = viewDependencies(create.query, schema);
   if (dependsOn !== undefined) draft.dependsOn = dependsOn;
   if (checkOption !== undefined) draft.checkOption = checkOption;
-  views.set(tableKey(schema, name), draft);
+  views.set(key, draft);
 }
 
 /**
@@ -5649,7 +5729,7 @@ function setIdentity(
     applyIdentityOption(statement, def, input, draft.schema, identity, place, diagnostics);
   }
 
-  const identityValue = effectiveIdentity(dataType, input);
+  const identityValue = withComment(effectiveIdentity(dataType, input), column.identity.comment);
   draft.columns = draft.columns.map((candidate) =>
     candidate === column ? { ...candidate, identity: identityValue } : candidate,
   );
@@ -8292,7 +8372,11 @@ function finalizeView(draft: ViewDraft, views: ReadonlyMap<string, ViewDraft>): 
     definition: draft.definition,
   };
   if (draft.columns !== undefined) {
-    view.columns = draft.columns.map((column) => ({ name: column.name, type: column.type }));
+    view.columns = draft.columns.map((column) => ({
+      name: column.name,
+      type: column.type,
+      ...(column.comment === undefined ? {} : { comment: column.comment }),
+    }));
   }
   if (draft.dependsOn !== undefined) {
     view.dependsOn = draft.dependsOn

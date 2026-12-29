@@ -720,8 +720,10 @@ function wholeNodeCommentTarget(target: CommentTarget): WholeNodeCommentTarget |
       return target;
     case 'table':
     case 'column':
+    case 'identity-sequence':
     case 'sequence':
     case 'view':
+    case 'view-column':
     case 'extension':
     case 'routine':
     case 'trigger':
@@ -1561,6 +1563,14 @@ function renderCommentTarget(target: CommentTarget): string {
       return `TABLE ${renderTable(target.table)}`;
     case 'column':
       return `COLUMN ${renderTable(target.table)}.${quoteIdentifier(target.column)}`;
+    case 'identity-sequence': {
+      if (target.sequenceName === undefined) {
+        throw new RenderRefusalError(
+          `refusing to render: identity column ${renderTable(target.table)}.${quoteIdentifier(target.column)} has a comment but no modeled sequence name`,
+        );
+      }
+      return `SEQUENCE ${renderSequence(target.sequenceName)}`;
+    }
     case 'not-null': {
       // An explicit name is modeled; a generated one was stripped on import, so resolve the
       // name the server keeps for the not-null fact on this column.
@@ -1571,6 +1581,8 @@ function renderCommentTarget(target: CommentTarget): string {
       return `SEQUENCE ${renderSequence(target.sequence)}`;
     case 'view':
       return `${target.materialized ? 'MATERIALIZED VIEW' : 'VIEW'} ${renderTable(target.view)}`;
+    case 'view-column':
+      return `COLUMN ${renderTable(target.view)}.${quoteIdentifier(target.column)}`;
     case 'extension':
       return `EXTENSION ${quoteIdentifier(target.extension.name)}`;
     case 'routine':

@@ -123,9 +123,11 @@ An `identity` on `column-changed` is an IdentityChange: `added`, `removed`, and 
 | --- | --- |
 | `table` | `table` |
 | `column` | `table`, `column` |
+| `identity-sequence` | `table`, `column`, `sequenceName` when modeled |
 | `not-null` | `table`, `column` |
 | `sequence` | `sequence` |
 | `view` | `view`, `materialized` |
+| `view-column` | `view`, `column` |
 | `extension` | `extension` |
 | `index` | `table`, `index` |
 | `primary-key` | `table`, `primaryKey` |
@@ -138,6 +140,8 @@ An `identity` on `column-changed` is an IdentityChange: `added`, `removed`, and 
 | `rule` | `rule` |
 
 An embedded `column` payload carries the optional `notNullComment` field beside `notNullName` when the column declares a not-null constraint comment ([ADR 0038](./adr/0038-not-null-constraint-comments-travel-the-model.md)); both keys are omitted when absent. It also carries `generated` as `{ "expression", "stored" }` when the column is generated, omitted when it is not; `expression` is the opaque generation text and `stored` distinguishes `STORED` from `VIRTUAL`. An embedded `table` carries `storageParameters` as a map of opaque parameter names to textual values when the source stated any, omitted when none were stated. The `not-null` target carries the whole column, not just its name, so a renderer can resolve the constraint by `notNullName ?? synthesizedNotNullName` when a generated name was stripped on import; its comment key is `[schema, table, 'not-null', column]`, distinct from the plain column target's key.
+
+An embedded `identity` payload carries `comment` when the identity sequence has a comment and omits it when absent; a `view.columns` output-column payload likewise carries `comment` when present and omits it when absent ([ADR 0064](./adr/0064-identity-and-view-output-column-comments-travel-the-diff.md)). The `identity-sequence` target's `sequenceName` is omitted when the source states no name; such a target is refused at render rather than having a name synthesized. Both new target kinds are additive, so `schemaVersion` stays 1.
 
 A view-index change or index step names its owner with `kind: "table"` (`table`) or `kind: "materialized-view"` (`view`); an ordinary view cannot own an index.
 

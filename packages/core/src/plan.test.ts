@@ -496,6 +496,12 @@ const copyIdentityDescriptor = (identity: Identity): Identity => ({
   ...(identity.sequenceName === undefined ? {} : { sequenceName: { ...identity.sequenceName } }),
 });
 
+/** A copy of a column for the simulated state, with its identity descriptor copied too. */
+const copyColumnState = (entry: Column): Mutable<Column> => ({
+  ...entry,
+  ...(entry.identity === undefined ? {} : { identity: copyIdentityDescriptor(entry.identity) }),
+});
+
 /** A copy of `sequence`, independent of the caller's payload, including its owner. */
 const copySequenceState = (sequence: Sequence): Mutable<Sequence> => ({
   ...sequence,
@@ -562,7 +568,7 @@ const stateOf = (model: Model): SimulatedState => {
   const tables = new Map<string, SimulatedTable>();
   for (const source of model.tables) {
     tables.set(keyOf(source), {
-      columns: new Map(source.columns.map((entry) => [entry.name, { ...entry }])),
+      columns: new Map(source.columns.map((entry) => [entry.name, copyColumnState(entry)])),
       primaryKey: source.primaryKey === undefined ? undefined : copyPrimaryKey(source.primaryKey),
       foreignKeys: source.foreignKeys.map(copyForeignKey),
       uniqueConstraints: source.uniqueConstraints.map(copyUniqueConstraint),
@@ -578,7 +584,7 @@ const stateOf = (model: Model): SimulatedState => {
   const sequences = new Map<string, Mutable<Sequence>>();
   for (const source of model.sequences) sequences.set(keyOf(source), copySequenceState(source));
   const views = new Map<string, Mutable<View>>();
-  for (const source of model.views) views.set(keyOf(source), { ...source });
+  for (const source of model.views) views.set(keyOf(source), structuredClone(source));
   const extensions = new Map<string, Mutable<Extension>>();
   for (const source of model.extensions) extensions.set(extensionKey(source), { ...source });
   const routines = new Map<string, Mutable<Routine>>();
@@ -703,6 +709,34 @@ const commentTargetNode = (
       assert.ok(column !== undefined, `comment on missing column ${target.column} of ${key}`);
       return column;
     }
+    case 'identity-sequence': {
+      const key = keyOf(target.table);
+      const table = state.tables.get(key);
+      assert.ok(table !== undefined, `comment on identity of missing table ${key}`);
+      const column = table.columns.get(target.column);
+      assert.ok(
+        column !== undefined,
+        `comment on identity of missing column ${target.column} of ${key}`,
+      );
+      const identity: Mutable<Identity> | undefined = column.identity;
+      assert.ok(identity !== undefined, `comment on missing identity of ${key}.${target.column}`);
+      if (identity.sequenceName !== undefined && target.sequenceName !== undefined) {
+        assert.deepStrictEqual(
+          identity.sequenceName,
+          target.sequenceName,
+          `comment on identity of ${key}.${target.column} must carry the live sequence name`,
+        );
+      }
+      return {
+        get comment(): string | undefined {
+          return identity.comment;
+        },
+        set comment(value: string | undefined) {
+          if (value === undefined) delete identity.comment;
+          else identity.comment = value;
+        },
+      };
+    }
     case 'not-null': {
       const key = keyOf(target.table);
       const table = state.tables.get(key);
@@ -734,6 +768,23 @@ const commentTargetNode = (
       assert.ok(view !== undefined, `comment on missing view ${key}`);
       assert.equal(view.materialized, target.materialized, `comment on ${key} must carry its kind`);
       return view;
+    }
+    case 'view-column': {
+      const key = keyOf(target.view);
+      const view = state.views.get(key);
+      assert.ok(view !== undefined, `comment on column of missing view ${key}`);
+      const column = (view.columns ?? []).find((entry) => entry.name === target.column);
+      assert.ok(column !== undefined, `comment on missing column ${target.column} of ${key}`);
+      return {
+        get comment(): string | undefined {
+          return column.comment;
+        },
+        set comment(value: string | undefined) {
+          const mutable = column as Mutable<ViewOutputColumn>;
+          if (value === undefined) delete mutable.comment;
+          else mutable.comment = value;
+        },
+      };
     }
     case 'extension': {
       const key = extensionKey(target.extension);
@@ -872,7 +923,7 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       const key = keyOf(step.table);
       assert.equal(state.tables.has(key), false, `create-table of live table ${key}`);
       state.tables.set(key, {
-        columns: new Map(step.table.columns.map((entry) => [entry.name, { ...entry }])),
+        columns: new Map(step.table.columns.map((entry) => [entry.name, copyColumnState(entry)])),
         primaryKey:
           step.table.primaryKey === undefined ? undefined : copyPrimaryKey(step.table.primaryKey),
         foreignKeys: [],
@@ -979,7 +1030,7 @@ const applyStep = (state: SimulatedState, step: Step): void => {
         false,
         `add-column of live ${step.column.name} on ${key}`,
       );
-      table.columns.set(step.column.name, { ...step.column });
+      table.columns.set(step.column.name, copyColumnState(step.column));
       return;
     }
     case 'alter-column': {
@@ -1382,7 +1433,7 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       // CREATE MATERIALIZED VIEW never creates its indexes; separate index steps populate
       // the simulated array so a view's final state matches the target model.
       state.views.set(key, {
-        ...step.view,
+        ...structuredClone(step.view),
         ...(step.view.indexes === undefined ? {} : { indexes: [] }),
       });
       return;
@@ -1480,8 +1531,8 @@ const applyStep = (state: SimulatedState, step: Step): void => {
     }
     case 'comment': {
       const node = commentTargetNode(state, step.target);
+      node.comment = step.text;
       if (step.text === undefined) delete node.comment;
-      else node.comment = step.text;
       return;
     }
     case 'create-routine': {
@@ -8860,6 +8911,393 @@ test('two commented constraints of each kind keep one terminal step each', () =>
   simulate(build('old'), build('new'));
 });
 
+test('an identity comment change is one terminal comment step after structural steps', () => {
+  const identified = (comment: string) =>
+    column('id', {
+      type: 'integer',
+      notNull: true,
+      identity: { ...identityColumn({ sequenceName: identity('t_id_seq') }), comment },
+    });
+  const baseline = model(table('t', { columns: [identified('old')] }));
+  const target = model(table('t', { columns: [identified('new'), column('extra')] }));
+
+  assertPlan(baseline, target, [
+    { kind: 'add-column', table: identity('t'), column: column('extra') },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a recreated identity re-asserts an unchanged comment', () => {
+  const baseline = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('old_seq') }), comment: 'keep' },
+        }),
+      ],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'keep' },
+        }),
+      ],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-identity', table: identity('t'), name: 'id' },
+    {
+      kind: 'add-identity',
+      table: identity('t'),
+      name: 'id',
+      identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'keep' },
+    },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('new_seq'),
+      },
+      text: 'keep',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a recreated identity with a changed comment keeps exactly one comment step', () => {
+  const baseline = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('old_seq') }), comment: 'old' },
+        }),
+      ],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'new' },
+        }),
+      ],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-identity', table: identity('t'), name: 'id' },
+    {
+      kind: 'add-identity',
+      table: identity('t'),
+      name: 'id',
+      identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'new' },
+    },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('new_seq'),
+      },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an alter-identity comment change emits one step and no duplicate', () => {
+  const identified = (generated: IdentityInput['generated'], comment: string) =>
+    column('id', {
+      type: 'integer',
+      notNull: true,
+      identity: {
+        ...identityColumn({ sequenceName: identity('t_id_seq'), generated }),
+        comment,
+      },
+    });
+  const baseline = model(table('t', { columns: [identified('always', 'old')] }));
+  const target = model(table('t', { columns: [identified('by default', 'new')] }));
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'alter-identity',
+      table: identity('t'),
+      name: 'id',
+      fields: [{ field: 'generated', before: 'always', after: 'by default' }],
+    },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a view drop and create re-asserts the view comment and each commented target column', () => {
+  const baseline = viewModel([
+    view('v', {
+      definition: 'SELECT 1',
+      comment: 'keep',
+      columns: [
+        { name: 'a', type: 'integer', comment: 'a-note' },
+        { name: 'b', type: 'integer' },
+      ],
+    }),
+  ]);
+  const targetView = view('v', {
+    definition: 'SELECT 2',
+    comment: 'keep',
+    columns: [
+      { name: 'a', type: 'integer', comment: 'a-note' },
+      { name: 'x', type: 'integer', comment: 'x-note' },
+    ],
+  });
+  const target = viewModel([targetView]);
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-view', view: identity('v'), materialized: false },
+    { kind: 'create-view', view: targetView },
+    {
+      kind: 'comment',
+      target: { kind: 'view', view: identity('v'), materialized: false },
+      text: 'keep',
+    },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'a-note',
+    },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'x' },
+      text: 'x-note',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a replace-view does not re-assert unchanged output-column comments', () => {
+  const columns = () => [{ name: 'a', type: 'integer', comment: 'a-note' }];
+  const baseline = viewModel([
+    view('v', { definition: 'SELECT 1', comment: 'keep', columns: columns() }),
+  ]);
+  const targetView = view('v', { definition: 'SELECT 2', comment: 'keep', columns: columns() });
+  const target = viewModel([targetView]);
+
+  assertPlan(baseline, target, [{ kind: 'replace-view', view: targetView }]);
+  simulate(baseline, target);
+
+  const [step] = plan(baseline, target).steps;
+  assert.equal(step?.kind, 'replace-view');
+  if (step?.kind === 'replace-view') {
+    assert.equal(step.view.columns?.[0]?.comment, 'a-note');
+    assert.notEqual(step.view.columns, targetView.columns);
+    assert.notEqual(step.view.columns?.[0], targetView.columns?.[0]);
+  }
+});
+
+test('an added commented identity relies on the diff comment step', () => {
+  const addedIdentity = {
+    ...identityColumn({ sequenceName: identity('t_id_seq') }),
+    comment: 'note',
+  };
+  const baseline = model(
+    table('t', { columns: [column('id', { type: 'integer', notNull: true })] }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id', { type: 'integer', notNull: true, identity: addedIdentity })],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'add-identity', table: identity('t'), name: 'id', identity: addedIdentity },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'note',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an appended commented view column relies on the diff comment step', () => {
+  const baseline = viewModel([
+    view('v', { definition: 'SELECT 1', columns: [{ name: 'a', type: 'integer' }] }),
+  ]);
+  const targetView = view('v', {
+    definition: 'SELECT 1',
+    columns: [
+      { name: 'a', type: 'integer' },
+      { name: 'x', type: 'integer', comment: 'x-note' },
+    ],
+  });
+  const target = viewModel([targetView]);
+
+  assertPlan(baseline, target, [
+    { kind: 'replace-view', view: targetView },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'x' },
+      text: 'x-note',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an added commented view relies on the diff comment step and keeps the payload comment', () => {
+  const added = view('v', { columns: [{ name: 'a', type: 'integer', comment: 'note' }] });
+  const baseline = viewModel([]);
+  const target = viewModel([added]);
+
+  const { steps } = plan(baseline, target);
+  assert.deepStrictEqual(steps, [
+    { kind: 'create-view', view: added },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'note',
+    },
+  ]);
+  const create = steps[0];
+  assert.equal(create?.kind, 'create-view');
+  if (create?.kind === 'create-view') {
+    assert.equal(create.view.columns?.[0]?.comment, 'note');
+    assert.notEqual(create.view.columns, added.columns);
+    assert.notEqual(create.view.columns?.[0], added.columns?.[0]);
+  }
+  simulate(baseline, target);
+});
+
+test('a comment-only view output-column change is one terminal comment step', () => {
+  const columns = (comment: string) => [
+    { name: 'a', type: 'integer', comment },
+    { name: 'b', type: 'text' },
+  ];
+  const baseline = viewModel([view('v', { columns: columns('old') })]);
+  const target = viewModel([view('v', { columns: columns('new') })]);
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('identity and view-column comment targets are copies without comment text', () => {
+  const baseline = deepFreeze({
+    tables: [
+      table('t', {
+        columns: [
+          column('id', {
+            type: 'integer',
+            notNull: true,
+            identity: { ...identityColumn({ sequenceName: identity('t_id_seq') }), comment: 'old' },
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [
+      view('v', {
+        columns: [{ name: 'a', type: 'integer', comment: 'old' }],
+      }),
+    ],
+    extensions: [],
+  });
+  const target = deepFreeze({
+    tables: [
+      table('t', {
+        columns: [
+          column('id', {
+            type: 'integer',
+            notNull: true,
+            identity: { ...identityColumn({ sequenceName: identity('t_id_seq') }), comment: 'new' },
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [
+      view('v', {
+        columns: [{ name: 'a', type: 'integer', comment: 'new' }],
+      }),
+    ],
+    extensions: [],
+  });
+
+  const { steps } = plan(baseline, target);
+  assert.deepStrictEqual(steps, [
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'new',
+    },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'new',
+    },
+  ]);
+
+  const [identityStep, viewColumnStep] = steps;
+  if (identityStep?.kind === 'comment' && identityStep.target.kind === 'identity-sequence') {
+    assert.notEqual(identityStep.target.table, target.tables[0]);
+    assert.notEqual(
+      identityStep.target.sequenceName,
+      target.tables[0]?.columns[0]?.identity?.sequenceName,
+    );
+    assert.equal(Object.hasOwn(identityStep.target, 'comment'), false);
+  }
+  if (viewColumnStep?.kind === 'comment' && viewColumnStep.target.kind === 'view-column') {
+    assert.notEqual(viewColumnStep.target.view, target.views[0]);
+    assert.equal(Object.hasOwn(viewColumnStep.target, 'comment'), false);
+  }
+});
+
 test('the terminal phase sorts diff changes and recreate re-assertions together', () => {
   const baseline = model(
     table('a', { columns: [column('id')], comment: 'old' }),
@@ -8933,9 +9371,15 @@ test('every comment step follows every structural step', () => {
   simulate(baseline, target);
 });
 
-test('the simulator applies comment steps to all nine target kinds', () => {
+test('the simulator applies comment steps to all eleven target kinds', () => {
   const live = table('t', {
-    columns: [column('id', { type: 'integer', notNull: true })],
+    columns: [
+      column('id', {
+        type: 'integer',
+        notNull: true,
+        identity: identityColumn({ sequenceName: identity('t_id_seq') }),
+      }),
+    ],
     primaryKey: { name: 't_pkey', columns: ['id'] },
     foreignKeys: [foreignKey(['id'], identity('p'), { referencedColumns: ['id'], name: 't_fkey' })],
     uniqueConstraints: [uniqueConstraint(['id'], { name: 't_key' })],
@@ -8945,14 +9389,21 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   const state = stateOf({
     tables: [table('p', { columns: [column('id', { type: 'integer' })] }), live],
     sequences: [sequence('s')],
-    views: [view('v')],
+    views: [view('v', { columns: viewColumns(['a', 'integer']) })],
     extensions: [],
   });
   const targets: readonly CommentTarget[] = [
     { kind: 'table', table: identity('t') },
     { kind: 'column', table: identity('t'), column: 'id' },
+    {
+      kind: 'identity-sequence',
+      table: identity('t'),
+      column: 'id',
+      sequenceName: identity('t_id_seq'),
+    },
     { kind: 'sequence', sequence: identity('s') },
     { kind: 'view', view: identity('v'), materialized: false },
+    { kind: 'view-column', view: identity('v'), column: 'a' },
     { kind: 'index', table: identity('t'), index: index(['id'], { name: 't_idx' }) },
     {
       kind: 'primary-key',
@@ -8985,6 +9436,7 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   assert.ok(liveTable !== undefined);
   assert.equal(liveTable.comment, 'note');
   assert.equal(liveTable.columns.get('id')?.comment, 'note');
+  assert.equal(liveTable.columns.get('id')?.identity?.comment, 'note');
   assert.equal(liveTable.primaryKey?.comment, 'note');
   assert.equal(liveTable.uniqueConstraints[0]?.comment, 'note');
   assert.equal(liveTable.checkConstraints[0]?.comment, 'note');
@@ -8992,11 +9444,13 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   assert.equal(liveTable.indexes[0]?.comment, 'note');
   assert.equal(state.sequences.get(keyOf(identity('s')))?.comment, 'note');
   assert.equal(state.views.get(keyOf(identity('v')))?.comment, 'note');
+  assert.equal(state.views.get(keyOf(identity('v')))?.columns?.[0]?.comment, 'note');
 
   for (const target of targets) applyStep(state, { kind: 'comment', target });
 
   assert.equal(liveTable.comment, undefined);
   assert.equal(liveTable.columns.get('id')?.comment, undefined);
+  assert.equal(liveTable.columns.get('id')?.identity?.comment, undefined);
   assert.equal(liveTable.primaryKey?.comment, undefined);
   assert.equal(liveTable.uniqueConstraints[0]?.comment, undefined);
   assert.equal(liveTable.checkConstraints[0]?.comment, undefined);
@@ -9004,6 +9458,7 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   assert.equal(liveTable.indexes[0]?.comment, undefined);
   assert.equal(state.sequences.get(keyOf(identity('s')))?.comment, undefined);
   assert.equal(state.views.get(keyOf(identity('v')))?.comment, undefined);
+  assert.equal(state.views.get(keyOf(identity('v')))?.columns?.[0]?.comment, undefined);
 });
 
 test('a comment step strips the target node so its text is the only source', () => {

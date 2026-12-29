@@ -4727,6 +4727,439 @@ test('a view comment is a comment change, not a view change', () => {
   ]);
 });
 
+test('an identity comment appears, changes, and disappears as one comment change', () => {
+  const named = identity('t_id_seq');
+  const identified = (comment?: string) =>
+    column('id', {
+      type: 'bigint',
+      notNull: true,
+      identity: columnIdentity({
+        sequenceName: named,
+        ...(comment === undefined ? {} : { comment }),
+      }),
+    });
+  const target = {
+    kind: 'identity-sequence',
+    table: identity('t'),
+    column: 'id',
+    sequenceName: named,
+  } as const;
+
+  assertDiff(
+    model(table('t', { columns: [identified()] })),
+    model(table('t', { columns: [identified('note')] })),
+    [{ kind: 'comment-changed', target, after: 'note' }],
+  );
+  assertDiff(
+    model(table('t', { columns: [identified('old')] })),
+    model(table('t', { columns: [identified('new')] })),
+    [{ kind: 'comment-changed', target, before: 'old', after: 'new' }],
+  );
+  assertDiff(
+    model(table('t', { columns: [identified('old')] })),
+    model(table('t', { columns: [identified()] })),
+    [{ kind: 'comment-changed', target, before: 'old' }],
+  );
+  assertDiff(
+    model(table('t', { columns: [identified('keep')] })),
+    model(table('t', { columns: [identified('keep')] })),
+    [],
+  );
+
+  // The change carries independent copies of the table and sequence identities.
+  const baselineTable = table('t', { columns: [identified('old')] });
+  const targetTable = table('t', { columns: [identified('new')] });
+  const [change] = diff(model(baselineTable), model(targetTable));
+  assert.equal(change?.kind, 'comment-changed');
+  if (change?.kind === 'comment-changed' && change.target.kind === 'identity-sequence') {
+    assert.notEqual(change.target.table, targetTable);
+    assert.notEqual(change.target.sequenceName, targetTable.columns[0]?.identity?.sequenceName);
+    assert.equal(Object.hasOwn(change.target, 'comment'), false);
+  }
+});
+
+test('an identity comment-only change emits no identity change', () => {
+  const identityOf = (comment: string) =>
+    column('id', {
+      type: 'bigint',
+      notNull: true,
+      identity: columnIdentity({
+        sequenceName: identity('t_id_seq'),
+        comment,
+      }),
+    });
+  const changes = diff(
+    model(table('t', { columns: [identityOf('old')] })),
+    model(table('t', { columns: [identityOf('new')] })),
+  );
+
+  assert.deepStrictEqual(
+    changes.filter((change) => change.kind === 'table-changed'),
+    [],
+  );
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0]?.kind, 'comment-changed');
+});
+
+test('a recreated identity with an unchanged comment emits no comment change', () => {
+  const baseline = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({
+      sequenceName: identity('t_id_seq'),
+      comment: 'keep',
+    }),
+  });
+  const recreated = columnIdentity({
+    sequenceName: identity('t_id_seq_v2'),
+    comment: 'keep',
+  });
+
+  assertDiff(
+    model(table('t', { columns: [baseline] })),
+    model(
+      table('t', {
+        columns: [column('id', { type: 'bigint', notNull: true, identity: recreated })],
+      }),
+    ),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'recreated', identity: recreated },
+          },
+        ],
+      },
+    ],
+  );
+});
+
+test('a recreated identity with a removed comment emits a removal naming the target sequence', () => {
+  const baseline = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({
+      sequenceName: identity('t_id_seq'),
+      comment: 'old',
+    }),
+  });
+  const recreated = columnIdentity({ sequenceName: identity('t_id_seq_v2') });
+
+  assertDiff(
+    model(table('t', { columns: [baseline] })),
+    model(
+      table('t', {
+        columns: [column('id', { type: 'bigint', notNull: true, identity: recreated })],
+      }),
+    ),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'recreated', identity: recreated },
+          },
+        ],
+      },
+      {
+        kind: 'comment-changed',
+        target: {
+          kind: 'identity-sequence',
+          table: identity('t'),
+          column: 'id',
+          sequenceName: identity('t_id_seq_v2'),
+        },
+        before: 'old',
+      },
+    ],
+  );
+});
+
+test('an unnamed target identity carries the baseline sequence name for a comment change', () => {
+  const baseline = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({
+      sequenceName: identity('t_id_seq'),
+      comment: 'old',
+    }),
+  });
+  const target = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({ comment: 'new' }),
+  });
+
+  assertDiff(model(table('t', { columns: [baseline] })), model(table('t', { columns: [target] })), [
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      before: 'old',
+      after: 'new',
+    },
+  ]);
+});
+
+test('an added unnamed identity with a comment emits a target without a sequence name', () => {
+  const added = columnIdentity({ comment: 'note' });
+
+  assertDiff(
+    model(table('t', { columns: [column('id', { type: 'bigint', notNull: true })] })),
+    model(
+      table('t', { columns: [column('id', { type: 'bigint', notNull: true, identity: added })] }),
+    ),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'added', identity: added },
+          },
+        ],
+      },
+      {
+        kind: 'comment-changed',
+        target: { kind: 'identity-sequence', table: identity('t'), column: 'id' },
+        after: 'note',
+      },
+    ],
+  );
+});
+
+test('a view output-column comment appears, changes, and disappears as one comment change', () => {
+  const columns = (comment?: string): ViewOutputColumn[] => [
+    { name: 'a', type: 'integer', ...(comment === undefined ? {} : { comment }) },
+    { name: 'b', type: 'text' },
+  ];
+  const target = { kind: 'view-column', view: identity('v'), column: 'a' } as const;
+
+  assertDiff(
+    viewModel([view('v', { columns: columns() })]),
+    viewModel([view('v', { columns: columns('note') })]),
+    [{ kind: 'comment-changed', target, after: 'note' }],
+  );
+  assertDiff(
+    viewModel([view('v', { columns: columns('old') })]),
+    viewModel([view('v', { columns: columns('new') })]),
+    [{ kind: 'comment-changed', target, before: 'old', after: 'new' }],
+  );
+  assertDiff(
+    viewModel([view('v', { columns: columns('old') })]),
+    viewModel([view('v', { columns: columns() })]),
+    [{ kind: 'comment-changed', target, before: 'old' }],
+  );
+  assertDiff(
+    viewModel([view('v', { columns: columns('keep') })]),
+    viewModel([view('v', { columns: columns('keep') })]),
+    [],
+  );
+
+  // The change carries an independent copy of the view identity.
+  const targetView = view('v', { columns: columns('note') });
+  const [change] = diff(viewModel([view('v', { columns: columns() })]), viewModel([targetView]));
+  assert.equal(change?.kind, 'comment-changed');
+  if (change?.kind === 'comment-changed' && change.target.kind === 'view-column') {
+    assert.notEqual(change.target.view, targetView);
+    assert.equal(Object.hasOwn(change.target, 'comment'), false);
+  }
+});
+
+test('a comment-only view output-column change emits no view change and no columns field', () => {
+  const changes = diff(
+    viewModel([
+      view('v', {
+        columns: [
+          { name: 'a', type: 'integer', comment: 'old' },
+          { name: 'b', type: 'text' },
+        ],
+      }),
+    ]),
+    viewModel([
+      view('v', {
+        columns: [
+          { name: 'a', type: 'integer', comment: 'new' },
+          { name: 'b', type: 'text' },
+        ],
+      }),
+    ]),
+  );
+
+  assert.deepStrictEqual(changes, [
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      before: 'old',
+      after: 'new',
+    },
+  ]);
+  assert.equal(
+    changes.some((change) => change.kind === 'view-changed'),
+    false,
+  );
+});
+
+test('a view change payload keeps output-column comments on its copies', () => {
+  const before = view('v', {
+    columns: [{ name: 'a', type: 'integer', comment: 'old' }],
+  });
+  const after = view('v', {
+    definition: 'SELECT 2',
+    columns: [
+      { name: 'a', type: 'integer', comment: 'new' },
+      { name: 'b', type: 'text' },
+    ],
+  });
+
+  assertDiff(viewModel([before]), viewModel([after]), [
+    {
+      kind: 'view-changed',
+      view: identity('v'),
+      changes: [
+        { field: 'definition', before: 'SELECT 1', after: 'SELECT 2' },
+        {
+          field: 'columns',
+          before: [{ name: 'a', type: 'integer', comment: 'old' }],
+          after: [
+            { name: 'a', type: 'integer', comment: 'new' },
+            { name: 'b', type: 'text' },
+          ],
+        },
+      ],
+      before: view('v', { columns: [{ name: 'a', type: 'integer', comment: 'old' }] }),
+      after: view('v', {
+        definition: 'SELECT 2',
+        columns: [
+          { name: 'a', type: 'integer', comment: 'new' },
+          { name: 'b', type: 'text' },
+        ],
+      }),
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      before: 'old',
+      after: 'new',
+    },
+  ]);
+});
+
+test('identity and view-column comment targets sort by relation, kind, and column', () => {
+  const identified = (comment: string) =>
+    column('id', {
+      type: 'bigint',
+      notNull: true,
+      identity: columnIdentity({
+        sequenceName: identity('t_id_seq'),
+        comment,
+      }),
+    });
+  const viewColumnsWithComments = (suffix: string): ViewOutputColumn[] => [
+    { name: 'b', type: 'text', comment: `b${suffix}` },
+    { name: 'a', type: 'integer', comment: `a${suffix}` },
+  ];
+  const baseline = {
+    tables: [
+      table('t', { columns: [column('c', { comment: 'old' }), identified('old')] }),
+      table('a', {
+        columns: [
+          column('id', {
+            type: 'bigint',
+            notNull: true,
+            identity: columnIdentity({ sequenceName: identity('a_id_seq'), comment: 'old' }),
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [view('v', { comment: 'old', columns: viewColumnsWithComments('') })],
+    extensions: [],
+  };
+  const target = {
+    tables: [
+      table('t', { columns: [column('c', { comment: 'new' }), identified('new')] }),
+      table('a', {
+        columns: [
+          column('id', {
+            type: 'bigint',
+            notNull: true,
+            identity: columnIdentity({ sequenceName: identity('a_id_seq'), comment: 'new' }),
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [view('v', { comment: 'new', columns: viewColumnsWithComments('2') })],
+    extensions: [],
+  };
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('a'),
+        column: 'id',
+        sequenceName: identity('a_id_seq'),
+      },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'column', table: identity('t'), column: 'c' },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view', view: identity('v'), materialized: false },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      before: 'a',
+      after: 'a2',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'b' },
+      before: 'b',
+      after: 'b2',
+    },
+  ]);
+});
+
 test('a comment-only change on a constraint or index never recreates it', () => {
   const constraint = (comment: string) => ({
     primaryKey: { name: 't_pkey', columns: ['id'], comment },
