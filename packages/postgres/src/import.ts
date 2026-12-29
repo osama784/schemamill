@@ -134,8 +134,10 @@
  *   — or, for a node the source declared unnamed, by the conventional name PostgreSQL would
  *   have synthesized, so a comment stays on the node after the name strip.
  *   `IS NULL` and `IS ''` clear the comment, a repeated comment replaces the earlier one, and a
- *   repeated `CREATE` clears it with the entity. A comment the import cannot place is flagged,
- *   never silent: an unknown or under-qualified object, a table/view kind mismatch, a view
+ *   repeated `CREATE` clears it with the entity, except a plain `CREATE OR REPLACE VIEW`, which
+ *   retains the view and retained-column comments (see above). A comment the import cannot
+ *   place is flagged, never silent: an unknown or under-qualified object, a table/view kind
+ *   mismatch, a view
  *   output column the view draft does not model, an identity sequence the draft does not name,
  *   or text carrying NUL. A comment on a PG18 named not-null constraint is flagged with its own
  *   wording (the model has no not-null entity); comments on unmodeled families stay skipped and
