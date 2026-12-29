@@ -718,7 +718,7 @@ const commentTargetNode = (
         column !== undefined,
         `comment on identity of missing column ${target.column} of ${key}`,
       );
-      const identity = column.identity as Mutable<Identity> | undefined;
+      const identity: Mutable<Identity> | undefined = column.identity;
       assert.ok(identity !== undefined, `comment on missing identity of ${key}.${target.column}`);
       if (identity.sequenceName !== undefined && target.sequenceName !== undefined) {
         assert.deepStrictEqual(

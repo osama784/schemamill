@@ -2048,12 +2048,12 @@ test('identity and view output-column comments map conditionally on every payloa
       assert.equal(fieldOf(payload, 'comment'), expected, `${label} carries its comment`);
     }
   };
-  const identityOfColumn = (column: unknown, _label: string): object => {
-    assert.equal(typeof column, 'object');
-    assert.notEqual(column, null);
+  const identityOfColumn = (column: unknown, label: string): object => {
+    assert.equal(typeof column, 'object', `${label} column is an object`);
+    assert.notEqual(column, null, `${label} column is not null`);
     const identity = fieldOf(column as object, 'identity');
-    assert.equal(typeof identity, 'object');
-    assert.notEqual(identity, null);
+    assert.equal(typeof identity, 'object', `${label} identity is an object`);
+    assert.notEqual(identity, null, `${label} identity is not null`);
     return identity as object;
   };
 
