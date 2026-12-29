@@ -1297,12 +1297,18 @@ function formatCommentTarget(target: CommentTarget): string {
       return `table ${formatIdentity(target.table)}`;
     case 'column':
       return `column ${formatIdentity(target.table)}.${target.column}`;
+    case 'identity-sequence':
+      return target.sequenceName === undefined
+        ? `identity column ${formatIdentity(target.table)}.${target.column}`
+        : `sequence ${formatIdentity(target.sequenceName)}`;
     case 'not-null':
       return `not-null constraint ${formatIdentity(target.table)}.${target.column.name}`;
     case 'sequence':
       return `sequence ${formatIdentity(target.sequence)}`;
     case 'view':
       return `${target.materialized ? 'materialized view' : 'view'} ${formatIdentity(target.view)}`;
+    case 'view-column':
+      return `column ${formatIdentity(target.view)}.${target.column}`;
     case 'extension':
       return `extension ${target.extension.name}`;
     case 'index': {

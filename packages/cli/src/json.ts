@@ -359,6 +359,7 @@ function mapIdentity(identity: Identity): object {
     start: identity.start,
     cache: identity.cache,
     cycle: identity.cycle,
+    ...(identity.comment === undefined ? {} : { comment: identity.comment }),
   };
 }
 
@@ -479,7 +480,11 @@ function mapSequence(sequence: Sequence): object {
 }
 
 function mapViewOutputColumn(column: ViewOutputColumn): object {
-  return { name: column.name, type: column.type };
+  return {
+    name: column.name,
+    type: column.type,
+    ...(column.comment === undefined ? {} : { comment: column.comment }),
+  };
 }
 
 function mapViewDependency(dependency: ViewDependency): object {
@@ -850,6 +855,15 @@ function mapCommentTarget(target: CommentTarget): object {
       return { kind: 'table', table: mapTableIdentity(target.table) };
     case 'column':
       return { kind: 'column', table: mapTableIdentity(target.table), column: target.column };
+    case 'identity-sequence':
+      return {
+        kind: 'identity-sequence',
+        table: mapTableIdentity(target.table),
+        column: target.column,
+        ...(target.sequenceName === undefined
+          ? {}
+          : { sequenceName: mapSequenceIdentity(target.sequenceName) }),
+      };
     case 'not-null':
       return {
         kind: 'not-null',
@@ -863,6 +877,12 @@ function mapCommentTarget(target: CommentTarget): object {
         kind: 'view',
         view: mapViewIdentity(target.view),
         materialized: target.materialized,
+      };
+    case 'view-column':
+      return {
+        kind: 'view-column',
+        view: mapViewIdentity(target.view),
+        column: target.column,
       };
     case 'extension':
       return { kind: 'extension', extension: mapExtensionIdentity(target.extension) };

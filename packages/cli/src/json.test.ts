@@ -207,12 +207,20 @@ const COMMENT_TARGETS: readonly CommentTarget[] = [
   { kind: 'table', table: TABLE_ID },
   { kind: 'column', table: TABLE_ID, column: 'id' },
   {
+    kind: 'identity-sequence',
+    table: TABLE_ID,
+    column: 'id',
+    sequenceName: SEQUENCE_ID,
+  },
+  { kind: 'identity-sequence', table: TABLE_ID, column: 'id' },
+  {
     kind: 'not-null',
     table: TABLE_ID,
     column: { name: 'id', type: 'integer', notNull: true },
   },
   { kind: 'sequence', sequence: SEQUENCE_ID },
   { kind: 'view', view: VIEW_ID, materialized: false },
+  { kind: 'view-column', view: VIEW_ID, column: 'id' },
   { kind: 'extension', extension: EXTENSION_ID },
   { kind: 'index', table: TABLE_ID, index: INDEX },
   { kind: 'primary-key', table: TABLE_ID, primaryKey: PRIMARY_KEY },
@@ -885,9 +893,11 @@ const HAZARD_KEYS: Record<Hazard['kind'], readonly string[]> = {
 const COMMENT_TARGET_KEYS: Record<CommentTarget['kind'], readonly string[]> = {
   table: ['kind', 'table'],
   column: ['kind', 'table', 'column'],
+  'identity-sequence': ['kind', 'table', 'column', 'sequenceName?'],
   'not-null': ['kind', 'table', 'column'],
   sequence: ['kind', 'sequence'],
   view: ['kind', 'view', 'materialized'],
+  'view-column': ['kind', 'view', 'column'],
   extension: ['kind', 'extension'],
   index: ['kind', 'table', 'index'],
   'primary-key': ['kind', 'table', 'primaryKey'],
@@ -1947,6 +1957,289 @@ test('the JSON mapper carries view dependencies alongside output columns', () =>
   assert.ok(bytes.includes('"columns": ['));
   assert.ok(bytes.includes('"dependsOn": ['));
   assert.deepEqual(assertNoInternalKeys(document), []);
+});
+
+test('identity-sequence and view-column comment targets map with exact DTO shapes', () => {
+  const cases: readonly (readonly [CommentTarget, object])[] = [
+    [
+      { kind: 'identity-sequence', table: TABLE_ID, column: 'id', sequenceName: SEQUENCE_ID },
+      {
+        kind: 'identity-sequence',
+        table: TABLE_ID,
+        column: 'id',
+        sequenceName: SEQUENCE_ID,
+      },
+    ],
+    [
+      { kind: 'identity-sequence', table: TABLE_ID, column: 'id' },
+      { kind: 'identity-sequence', table: TABLE_ID, column: 'id' },
+    ],
+    [
+      { kind: 'view-column', view: VIEW_ID, column: 'id' },
+      { kind: 'view-column', view: VIEW_ID, column: 'id' },
+    ],
+  ];
+
+  const compare = buildJsonDocument(
+    compareInput(
+      cases.map(([target]): Change => ({
+        kind: 'comment-changed',
+        target,
+        before: 'old',
+        after: 'new',
+      })),
+    ),
+  ) as Extract<JsonDocument, { command: 'compare' }>;
+  const changes = compare.result.changes;
+  cases.forEach(([, expected], index) => {
+    assert.deepEqual(
+      fieldOf(changes[index]!, 'target'),
+      expected,
+      `comment-changed target ${index}`,
+    );
+  });
+
+  const plan = buildJsonDocument(
+    planInput(cases.map(([target]): Step => ({ kind: 'comment', target, text: 'new' }))),
+  ) as Extract<JsonDocument, { command: 'plan' }>;
+  const steps = plan.result.steps;
+  cases.forEach(([, expected], index) => {
+    assert.deepEqual(fieldOf(steps[index]!, 'target'), expected, `comment step target ${index}`);
+  });
+
+  assert.deepEqual(
+    [...assertNoInternalKeys(compare), ...assertNoInternalKeys(plan)],
+    [],
+    'no internal key leaks through the new comment targets',
+  );
+});
+
+test('identity and view output-column comments map conditionally on every payload path', () => {
+  const IDENTITY_COMMENT = 'identity note';
+  const VIEW_COLUMN_COMMENT = 'view column note';
+  const COMMENTED_IDENTITY: Identity = {
+    ...IDENTITY,
+    sequenceName: SEQUENCE_ID,
+    comment: IDENTITY_COMMENT,
+  };
+  const PLAIN_IDENTITY: Identity = { ...IDENTITY, sequenceName: SEQUENCE_ID };
+  const COMMENTED_COLUMN: Column = {
+    name: 'id',
+    type: 'integer',
+    notNull: true,
+    identity: COMMENTED_IDENTITY,
+  };
+  const PLAIN_COLUMN: Column = { ...COMMENTED_COLUMN, identity: PLAIN_IDENTITY };
+  const COMMENTED_VIEW_COLUMN = { name: 'id', type: 'integer', comment: VIEW_COLUMN_COMMENT };
+  const PLAIN_VIEW_COLUMN = { name: 'id', type: 'integer' };
+  const COMMENTED_VIEW: View = {
+    ...VIEW,
+    columns: [COMMENTED_VIEW_COLUMN, PLAIN_VIEW_COLUMN],
+  };
+  const PLAIN_VIEW: View = { ...VIEW, columns: [PLAIN_VIEW_COLUMN] };
+
+  const assertComment = (value: unknown, expected: string | undefined, label: string): void => {
+    assert.equal(typeof value, 'object');
+    assert.notEqual(value, null);
+    const payload = value as object;
+    if (expected === undefined) {
+      assert.equal(Object.hasOwn(payload, 'comment'), false, `${label} omits comment`);
+    } else {
+      assert.equal(fieldOf(payload, 'comment'), expected, `${label} carries its comment`);
+    }
+  };
+  const identityOfColumn = (column: unknown, _label: string): object => {
+    assert.equal(typeof column, 'object');
+    assert.notEqual(column, null);
+    const identity = fieldOf(column as object, 'identity');
+    assert.equal(typeof identity, 'object');
+    assert.notEqual(identity, null);
+    return identity as object;
+  };
+
+  const compare = buildJsonDocument(
+    compareInput([
+      {
+        kind: 'table-changed',
+        table: TABLE_ID,
+        changes: [
+          { kind: 'column-added', column: COMMENTED_COLUMN },
+          { kind: 'column-removed', column: PLAIN_COLUMN },
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'added', identity: COMMENTED_IDENTITY },
+          },
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'removed', identity: PLAIN_IDENTITY },
+          },
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'recreated', identity: COMMENTED_IDENTITY },
+          },
+        ],
+      },
+      { kind: 'table-added', table: { ...TABLE, columns: [COMMENTED_COLUMN, PLAIN_COLUMN] } },
+      { kind: 'table-removed', table: { ...TABLE, columns: [PLAIN_COLUMN] } },
+      {
+        kind: 'comment-changed',
+        target: { kind: 'not-null', table: TABLE_ID, column: COMMENTED_COLUMN },
+        after: 'new',
+      },
+      {
+        kind: 'comment-changed',
+        target: { kind: 'not-null', table: TABLE_ID, column: PLAIN_COLUMN },
+        after: 'new',
+      },
+      { kind: 'view-added', view: COMMENTED_VIEW },
+      { kind: 'view-removed', view: PLAIN_VIEW },
+      {
+        kind: 'view-changed',
+        view: VIEW_ID,
+        changes: [
+          {
+            field: 'columns',
+            before: [COMMENTED_VIEW_COLUMN],
+            after: [PLAIN_VIEW_COLUMN],
+          },
+        ],
+        before: COMMENTED_VIEW,
+        after: PLAIN_VIEW,
+      },
+    ]),
+  ) as Extract<JsonDocument, { command: 'compare' }>;
+  const changes = compare.result.changes;
+
+  const tableChanges = fieldOf(changes[0]!, 'changes') as readonly object[];
+  assertComment(
+    identityOfColumn(fieldOf(tableChanges[0]!, 'column'), 'column-added'),
+    IDENTITY_COMMENT,
+    'column-added identity',
+  );
+  assertComment(
+    identityOfColumn(fieldOf(tableChanges[1]!, 'column'), 'column-removed'),
+    undefined,
+    'column-removed identity',
+  );
+  assertComment(
+    fieldOf(fieldOf(tableChanges[2]!, 'identity') as object, 'identity'),
+    IDENTITY_COMMENT,
+    'identity-added',
+  );
+  assertComment(
+    fieldOf(fieldOf(tableChanges[3]!, 'identity') as object, 'identity'),
+    undefined,
+    'identity-removed',
+  );
+  assertComment(
+    fieldOf(fieldOf(tableChanges[4]!, 'identity') as object, 'identity'),
+    IDENTITY_COMMENT,
+    'identity-recreated',
+  );
+
+  const addedTable = fieldOf(changes[1]!, 'table') as object;
+  const addedColumns = fieldOf(addedTable, 'columns') as readonly object[];
+  assertComment(identityOfColumn(addedColumns[0], 'table-added'), IDENTITY_COMMENT, 'table-added');
+  assertComment(identityOfColumn(addedColumns[1], 'table-added'), undefined, 'table-added');
+  const removedTable = fieldOf(changes[2]!, 'table') as object;
+  assertComment(
+    identityOfColumn((fieldOf(removedTable, 'columns') as readonly object[])[0], 'table-removed'),
+    undefined,
+    'table-removed',
+  );
+
+  const notNullColumn = (index: number): object =>
+    fieldOf(fieldOf(changes[index]!, 'target') as object, 'column') as object;
+  assertComment(
+    identityOfColumn(notNullColumn(3), 'not-null target'),
+    IDENTITY_COMMENT,
+    'not-null target',
+  );
+  assertComment(
+    identityOfColumn(notNullColumn(4), 'not-null target'),
+    undefined,
+    'not-null target',
+  );
+
+  const viewColumns = (view: unknown): readonly object[] => {
+    assert.equal(typeof view, 'object');
+    assert.notEqual(view, null);
+    return fieldOf(view as object, 'columns') as readonly object[];
+  };
+  const addedViewColumns = viewColumns(fieldOf(changes[5]!, 'view'));
+  assertComment(addedViewColumns[0], VIEW_COLUMN_COMMENT, 'view-added column');
+  assertComment(addedViewColumns[1], undefined, 'view-added plain column');
+  assertComment(viewColumns(fieldOf(changes[6]!, 'view'))[0], undefined, 'view-removed column');
+
+  const viewChange = changes[7]!;
+  assertComment(
+    viewColumns(fieldOf(viewChange, 'before'))[0],
+    VIEW_COLUMN_COMMENT,
+    'view-changed before',
+  );
+  assertComment(viewColumns(fieldOf(viewChange, 'after'))[0], undefined, 'view-changed after');
+  const fieldChange = (fieldOf(viewChange, 'changes') as readonly object[])[0]!;
+  assertComment(
+    (fieldOf(fieldChange, 'before') as readonly object[])[0],
+    VIEW_COLUMN_COMMENT,
+    'view columns change before',
+  );
+  assertComment(
+    (fieldOf(fieldChange, 'after') as readonly object[])[0],
+    undefined,
+    'view columns change after',
+  );
+
+  const plan = buildJsonDocument(
+    planInput([
+      { kind: 'create-table', table: { ...TABLE, columns: [COMMENTED_COLUMN, PLAIN_COLUMN] } },
+      { kind: 'add-column', table: TABLE_ID, column: COMMENTED_COLUMN },
+      { kind: 'drop-column', table: TABLE_ID, column: PLAIN_COLUMN },
+      { kind: 'add-identity', table: TABLE_ID, name: 'id', identity: COMMENTED_IDENTITY },
+      { kind: 'add-identity', table: TABLE_ID, name: 'id', identity: PLAIN_IDENTITY },
+      { kind: 'create-view', view: COMMENTED_VIEW },
+      { kind: 'replace-view', view: PLAIN_VIEW },
+    ]),
+  ) as Extract<JsonDocument, { command: 'plan' }>;
+  const steps = plan.result.steps;
+
+  const createdTable = fieldOf(steps[0]!, 'table') as object;
+  const createdColumns = fieldOf(createdTable, 'columns') as readonly object[];
+  assertComment(
+    identityOfColumn(createdColumns[0], 'create-table'),
+    IDENTITY_COMMENT,
+    'create-table',
+  );
+  assertComment(identityOfColumn(createdColumns[1], 'create-table'), undefined, 'create-table');
+  assertComment(
+    identityOfColumn(fieldOf(steps[1]!, 'column'), 'add-column'),
+    IDENTITY_COMMENT,
+    'add-column',
+  );
+  assertComment(
+    identityOfColumn(fieldOf(steps[2]!, 'column'), 'drop-column'),
+    undefined,
+    'drop-column',
+  );
+  assertComment(fieldOf(steps[3]!, 'identity'), IDENTITY_COMMENT, 'add-identity');
+  assertComment(fieldOf(steps[4]!, 'identity'), undefined, 'add-identity');
+
+  const createdViewColumns = viewColumns(fieldOf(steps[5]!, 'view'));
+  assertComment(createdViewColumns[0], VIEW_COLUMN_COMMENT, 'create-view column');
+  assertComment(createdViewColumns[1], undefined, 'create-view plain column');
+  assertComment(viewColumns(fieldOf(steps[6]!, 'view'))[0], undefined, 'replace-view column');
+
+  assert.deepEqual(
+    [...assertNoInternalKeys(compare), ...assertNoInternalKeys(plan)],
+    [],
+    'no internal key leaks through the conditional comment fields',
+  );
 });
 
 test('the JSON mapper carries expression elements, INCLUDE, and the partial WHERE', () => {
