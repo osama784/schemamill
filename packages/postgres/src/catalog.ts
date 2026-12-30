@@ -125,6 +125,7 @@ import {
   synthesizedPrimaryKeyName,
   synthesizedUniqueConstraintName,
 } from './names.ts';
+import { prepareConnection } from './transport.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -816,7 +817,8 @@ export interface LiveCatalogRead extends ReadResult<Model, Diagnostic> {
 }
 
 /**
- * Reads `connection` — a libpq connection URI — into the canonical model, with diagnostics for
+ * Reads `connection` — a libpq connection string (URI or keyword/value) — into the canonical
+ * model, with diagnostics for
  * the catalog state the model does not represent and the connected server's detected major.
  * Throws on transport failure, unparseable output, or a payload-contract violation.
  */
@@ -848,28 +850,72 @@ export async function introspect(connection: string): Promise<ReadResult<Model, 
   return introspectLive(connection);
 }
 
-/** The seam binding: a structurally checked `CatalogReader` over a libpq connection URI. */
+/** The seam binding: a structurally checked `CatalogReader` over a libpq connection string. */
 export const catalogReader: CatalogReader<string, Model, Diagnostic> = {
   introspect: introspectLive,
 };
 
-/** Spawns `psql` for the one read; a failure carries the exit code and the trimmed stderr. */
-async function runPsql(connection: string): Promise<string> {
+/** The executor `runPsqlWith` hands the prepared invocation to. */
+type PsqlExec = (args: readonly string[], env: NodeJS.ProcessEnv) => Promise<{ stdout: string }>;
+
+/**
+ * Runs the one catalog read through an injected executor. Exported for the unit suite only; the
+ * barrel does not expose it (same precedent as `introspectLiveWith`).
+ *
+ * The connection is prepared before the spawn so a parse refusal surfaces as its own redacted
+ * `connection string:` error rather than a `psql failed:` wrapper. Credentials are parsed off the
+ * connection string and an inline password is delivered through the child's `PGPASSWORD`, never
+ * the `psql` argv (ADR 0065).
+ */
+export async function runPsqlWith(
+  connection: string,
+  exec: PsqlExec,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const prepared = prepareConnection(connection, baseEnv);
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(prepared.env)) {
+    if (key.toUpperCase() !== 'PGOPTIONS') childEnv[key] = value;
+  }
+  childEnv.PGOPTIONS = CHILD_PGOPTIONS;
   try {
-    // Credentials stay on argv; password-free URIs are the supported posture (ADR 0017, #71).
-    const { stdout } = await execFileAsync(
-      'psql',
-      ['-X', '-q', '-w', '-tA', '-v', 'ON_ERROR_STOP=1', '-d', connection, '-c', CATALOG_SQL],
-      {
-        encoding: 'utf8',
-        maxBuffer: MAX_OUTPUT_BYTES,
-        env: { ...process.env, PGOPTIONS: CHILD_PGOPTIONS },
-      },
+    const { stdout } = await exec(
+      [
+        '-X',
+        '-q',
+        '-w',
+        '-tA',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-d',
+        prepared.connection,
+        '-c',
+        CATALOG_SQL,
+      ],
+      childEnv,
     );
     return stdout;
   } catch (error) {
     throw new Error(`psql failed: ${describeFailure(error)}`, { cause: error });
   }
+}
+
+/** Spawns `psql` for the one read; a failure carries the exit code and the trimmed stderr. */
+const execFilePsql: PsqlExec = async (args, env) => {
+  const { stdout } = await execFileAsync('psql', [...args], {
+    encoding: 'utf8',
+    maxBuffer: MAX_OUTPUT_BYTES,
+    env,
+  });
+  return { stdout };
+};
+
+/**
+ * The production read: parses the connection string, strips any password from argv, and spawns
+ * `psql`; a failure carries the exit code and the trimmed stderr (ADR 0065).
+ */
+async function runPsql(connection: string): Promise<string> {
+  return runPsqlWith(connection, execFilePsql, process.env);
 }
 
 /** One thrown `execFile` failure as `exit <code>: <trimmed stderr, or the message>`. */

@@ -5,7 +5,12 @@ import { diff, plan } from '@schemamill/core';
 import type { Diagnostic, Index, Model, TableIdentity } from '@schemamill/core';
 
 import * as catalogModule from './catalog.ts';
-import { canonicalizeConstraintNames, canonicalizeIndexNames, mapCatalog } from './catalog.ts';
+import {
+  canonicalizeConstraintNames,
+  canonicalizeIndexNames,
+  mapCatalog,
+  runPsqlWith,
+} from './catalog.ts';
 import { importDump } from './import.ts';
 import { RenderRefusalError, renderSql } from './render.ts';
 
@@ -5481,4 +5486,168 @@ test('CATALOG_SQL excludes extension members in every member section', () => {
 
   const total = catalogModule.CATALOG_SQL.split(`deptype = 'e'`).length - 1;
   assert.equal(total, 13, 'CATALOG_SQL must carry 13 extension-member predicates');
+});
+
+/** The `PGOPTIONS` value the child environment must always carry. */
+const expectedPgOptions = '-c search_path= -c default_transaction_read_only=on';
+
+test('runPsqlWith strips an inline URI password off argv and delivers it via PGPASSWORD', async () => {
+  let capturedArgs: readonly string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv = {};
+  const stdout = await runPsqlWith(
+    'postgresql://user:SENTINEL@host/db?sslmode=require',
+    (args, env) => {
+      capturedArgs = args;
+      capturedEnv = env;
+      return Promise.resolve({ stdout: '{"tables":[]}' });
+    },
+    {
+      PATH: '/x',
+      PGPASSWORD: 'inherited',
+      PgPassword: 'case-variant',
+      PgOptions: '-c bogus',
+      pgoptions: '-c other',
+      PGPASSFILE: '/x/pgpass',
+    },
+  );
+
+  assert.equal(stdout, '{"tables":[]}');
+  assert.deepEqual(capturedArgs, [
+    '-X',
+    '-q',
+    '-w',
+    '-tA',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-d',
+    'postgresql://user@host/db?sslmode=require',
+    '-c',
+    catalogModule.CATALOG_SQL,
+  ]);
+  const args = capturedArgs;
+  for (const arg of args) {
+    assert.equal(arg.includes('SENTINEL'), false, 'no argument carries the password');
+  }
+  assert.equal(args.join(' ').includes('SENTINEL'), false, 'the joined argv carries no password');
+  assert.equal(capturedEnv.PGPASSWORD, 'SENTINEL');
+  assert.equal(capturedEnv.PGOPTIONS, expectedPgOptions);
+  assert.equal(capturedEnv.PATH, '/x', 'other env keys are preserved');
+  assert.equal(capturedEnv.PGPASSFILE, '/x/pgpass', 'caller credential-file env is preserved');
+  assert.equal(
+    Object.hasOwn(capturedEnv, 'PgPassword'),
+    false,
+    'case-variant PGPASSWORD is removed',
+  );
+  assert.equal(Object.hasOwn(capturedEnv, 'PgOptions'), false, 'case-variant PGOPTIONS is removed');
+  assert.equal(Object.hasOwn(capturedEnv, 'pgoptions'), false, 'lowercase PGOPTIONS is removed');
+});
+
+test('runPsqlWith strips a keyword/value password off argv and delivers it via PGPASSWORD', async () => {
+  let capturedArgs: readonly string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv = {};
+  await runPsqlWith(
+    'host=h user=u password=SENTINEL dbname=db',
+    (args, env) => {
+      capturedArgs = args;
+      capturedEnv = env;
+      return Promise.resolve({ stdout: '' });
+    },
+    {},
+  );
+
+  assert.deepEqual(capturedArgs, [
+    '-X',
+    '-q',
+    '-w',
+    '-tA',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-d',
+    'host=h user=u dbname=db',
+    '-c',
+    catalogModule.CATALOG_SQL,
+  ]);
+  assert.equal(capturedArgs.join(' ').includes('SENTINEL'), false);
+  assert.equal(capturedEnv.PGPASSWORD, 'SENTINEL');
+  assert.equal(capturedEnv.PGOPTIONS, expectedPgOptions);
+});
+
+test('runPsqlWith leaves a password-free connection and inherited credential env untouched', async () => {
+  let capturedArgs: readonly string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv = {};
+  const connection = 'postgresql://user@host/db?sslmode=require';
+  await runPsqlWith(
+    connection,
+    (args, env) => {
+      capturedArgs = args;
+      capturedEnv = env;
+      return Promise.resolve({ stdout: '' });
+    },
+    { PATH: '/x', PGPASSWORD: 'inherited', PGSERVICE: 'svc' },
+  );
+
+  assert.deepEqual(capturedArgs, [
+    '-X',
+    '-q',
+    '-w',
+    '-tA',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-d',
+    connection,
+    '-c',
+    catalogModule.CATALOG_SQL,
+  ]);
+  assert.equal(capturedEnv.PGPASSWORD, 'inherited', 'an inherited PGPASSWORD is preserved');
+  assert.equal(capturedEnv.PGSERVICE, 'svc');
+  assert.equal(capturedEnv.PATH, '/x');
+  assert.equal(capturedEnv.PGOPTIONS, expectedPgOptions);
+  assert.deepEqual(capturedEnv, {
+    PATH: '/x',
+    PGPASSWORD: 'inherited',
+    PGSERVICE: 'svc',
+    PGOPTIONS: expectedPgOptions,
+  });
+});
+
+test('runPsqlWith refuses a malformed connection string before the executor runs', async () => {
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      runPsqlWith(
+        'postgresql://user:SENTINEL@host/db?password=x&',
+        () => {
+          calls += 1;
+          return Promise.resolve({ stdout: '' });
+        },
+        {},
+      ),
+    (thrown: unknown) => {
+      assert.ok(thrown instanceof Error);
+      assert.match(thrown.message, /^connection string:/);
+      assert.equal(thrown.message.includes('psql failed'), false);
+      assert.equal(thrown.message.includes('SENTINEL'), false, 'the secret is redacted');
+      assert.equal(thrown.cause, undefined, 'no cause carries the raw input');
+      return true;
+    },
+  );
+  assert.equal(calls, 0, 'the executor is never invoked');
+});
+
+test('runPsqlWith maps an executor failure to psql failed without echoing a secret', async () => {
+  const failure = Object.assign(new Error('spawn failed'), {
+    code: 2,
+    stderr: 'FATAL: no such database\n',
+  });
+  await assert.rejects(
+    () => runPsqlWith('postgresql://user:SENTINEL@host/db', () => Promise.reject(failure), {}),
+    (thrown: unknown) => {
+      assert.ok(thrown instanceof Error);
+      assert.equal(thrown.message, 'psql failed: exit 2: FATAL: no such database');
+      assert.equal(thrown.message.includes('SENTINEL'), false);
+      assert.equal(String(thrown.cause).includes('SENTINEL'), false);
+      assert.equal(thrown.cause, failure);
+      return true;
+    },
+  );
 });
