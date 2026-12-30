@@ -28,6 +28,7 @@ import {
   catalogReader,
   importDump,
   introspectLive,
+  prepareConnection,
   RenderRefusalError,
   renderSql,
 } from './index.ts';
@@ -599,13 +600,13 @@ function validateBaseUrl(raw: string): string {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`SCHEMAMILL_TEST_PG_URL is not a URL: ${raw}`);
+    throw new Error('SCHEMAMILL_TEST_PG_URL is not a URL');
   }
   if (parsed.protocol !== 'postgresql:' && parsed.protocol !== 'postgres:') {
-    throw new Error(`SCHEMAMILL_TEST_PG_URL must be a postgresql:// URI: ${raw}`);
+    throw new Error('SCHEMAMILL_TEST_PG_URL must be a postgresql:// URI');
   }
   if (parsed.pathname.length <= 1) {
-    throw new Error(`SCHEMAMILL_TEST_PG_URL must name a database, such as /postgres: ${raw}`);
+    throw new Error('SCHEMAMILL_TEST_PG_URL must name a database, such as /postgres');
   }
   return raw;
 }
@@ -1757,7 +1758,8 @@ async function dropDatabase(baseUrl: string, database: string): Promise<void> {
  */
 async function dump(url: string, args?: readonly string[]): Promise<string> {
   const flags = args ?? ['--schema-only', '--no-owner', '--no-privileges'];
-  const text = await run('pg_dump', [...flags, '-d', url]);
+  const prepared = prepareConnection(url, process.env);
+  const text = await run('pg_dump', [...flags, '-d', prepared.connection], prepared.env);
   return text.replace(/\r\n/g, '\n');
 }
 
@@ -1777,15 +1779,25 @@ async function query(url: string, sql: string): Promise<string> {
 
 /** `psql` with client-local settings off and error stops on. */
 function psql(url: string, args: readonly string[]): Promise<string> {
-  return run('psql', ['-d', url, '-X', '-v', 'ON_ERROR_STOP=1', ...args]);
+  const prepared = prepareConnection(url, process.env);
+  return run(
+    'psql',
+    ['-d', prepared.connection, '-X', '-v', 'ON_ERROR_STOP=1', ...args],
+    prepared.env,
+  );
 }
 
 /** Spawns a command and returns stdout, throwing with stderr and the exit code otherwise. */
-async function run(command: string, args: readonly string[]): Promise<string> {
+async function run(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
   try {
     const { stdout } = await execFileAsync(command, [...args], {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      env,
     });
     return stdout;
   } catch (error) {
