@@ -34,7 +34,10 @@ export function registerIntrospect(
   program
     .command('introspect')
     .description('Print the canonical model of one live PostgreSQL database.')
-    .argument('[url]', 'libpq connection URI (default: SCHEMAMILL_TEST_PG_URL)')
+    .argument(
+      '[url]',
+      'libpq connection string (URI or keyword/value) (default: SCHEMAMILL_TEST_PG_URL)',
+    )
     .option('--verbose', 'list every catalog diagnostic')
     .action(async (url: string | undefined, options: { verbose?: boolean }) => {
       const connection = url || process.env.SCHEMAMILL_TEST_PG_URL || undefined;

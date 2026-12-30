@@ -82,7 +82,7 @@ export function registerInit(
       } else if (options.fromUrl !== undefined) {
         const uri = options.fromUrl;
         if (uri.trim() === '') {
-          process.stderr.write('schemamill: --from-url requires a connection URI\n');
+          process.stderr.write('schemamill: --from-url requires a connection string\n');
           process.exitCode = 1;
           return;
         }

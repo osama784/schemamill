@@ -10,11 +10,11 @@
 Usage: schemamill introspect [options] [url]
 ```
 
-The optional positional `url` is a libpq connection URI. `--verbose` adds per-finding detail on stderr; `introspect --help` prints the usage above. stdout carries only the artifact — no workspace is required or changed, and no other command's output is mixed in. A DDL dump is not an input to this command; `report` and `init --from` remain the Import surfaces.
+The optional positional `url` is a libpq connection string — a URI or a keyword/value conninfo string. `--verbose` adds per-finding detail on stderr; `introspect --help` prints the usage above. stdout carries only the artifact — no workspace is required or changed, and no other command's output is mixed in. A DDL dump is not an input to this command; `report` and `init --from` remain the Import surfaces.
 
 ## URL source
 
-The positional `[url]` wins when supplied; otherwise the command reads `SCHEMAMILL_TEST_PG_URL` from the environment. An empty string in either position counts as unset — it is not a libpq-default connection. The variable is named for the gated test harness but is also the CLI's production fallback; the reader itself reads no environment variable and the caller supplies the URI. With no positional and no variable, the command fails loudly instead of treating an unset URL as a no-op; see [Streams and exit status](#streams-and-exit-status).
+The positional `[url]` wins when supplied; otherwise the command reads `SCHEMAMILL_TEST_PG_URL` from the environment. An empty string in either position counts as unset — it is not a libpq-default connection. The variable is named for the gated test harness but is also the CLI's production fallback; the CLI itself falls back only to `SCHEMAMILL_TEST_PG_URL`, while the reader prepares the child environment for `psql`: it copies the process environment for libpq credential transports and inspects `PGSERVICE` for the password-plus-service conflict guard. With no positional and no variable, the command fails loudly instead of treating an unset URL as a no-op; see [Streams and exit status](#streams-and-exit-status).
 
 ## Output
 
@@ -37,14 +37,13 @@ Both failure rows are single `schemamill:`-prefixed stderr reports, not promises
 
 ## Credentials
 
-The supported posture is a password-free URI: the connection string travels on `psql` argv ([ADR 0011](./adr/0011-introspection-transport.md)), and a URI supplied on the CLI's own argv is likewise visible in the process table and shell history. The `SCHEMAMILL_TEST_PG_URL` fallback only *sources* the URI — it does not sanitize, redact, or move the secret — and the command adds no credential mechanism of its own; a caller may supply libpq environment credentials at its own risk ([ADR 0017](./adr/0017-introspection-credentials-stay-on-transport.md)). Hardening this is named residual work, not a promise of this command.
+The reader parses the connection string — URI userinfo and query parameters or keyword/value conninfo — before spawning `psql`, strips every password occurrence, and delivers an inline non-empty password to the child as `PGPASSWORD`, never on argv ([ADR 0065](./adr/0065-introspection-credentials-move-off-argv.md), which supersedes [ADR 0017](./adr/0017-introspection-credentials-stay-on-transport.md); shipped in [#334](https://github.com/osama784/schemamill/issues/334)). Password-free connection strings still support libpq's `.pgpass`/`passfile`/`PGPASSFILE`, service-file (`service=`/`PGSERVICE`/`PGSERVICEFILE`), and environment transports. An inline password combined with a service is refused because the service file could override it, and `sslpassword` is refused because it has no environment transport; malformed or unsafe connection strings fail before any spawn with a redacted `connection string: …` message. Because the inline password travels as a child environment variable, it is visible to some operating systems' process-environment inspection (`ps`); callers who want a file-based secret use a password-free connection string with `.pgpass` or a service file. The CLI's own argv caveat remains: a connection string supplied on the CLI command line (`introspect <url>`, `init --from-url <uri>`) is visible in the process table and shell history before the reader strips it for `psql`, and the `SCHEMAMILL_TEST_PG_URL` fallback only *sources* the connection string. The reader's guaranteed invariant covers the spawned `psql`/`pg_dump` argv.
 
 ## Deferred
 
 Named for their owners, never silent:
 
 - **Studio consumption** — [#83](https://github.com/osama784/schemamill/issues/83).
-- **Credential transport** — `.pgpass`/service-file/environment transport, live-harness argv exposure, and keyword/value conninfo password stripping: [#334](https://github.com/osama784/schemamill/issues/334).
-- **Streaming and client transport** — large-catalog streaming and the client-library transport revisit: [#336](https://github.com/osama784/schemamill/issues/336).
+- **Streaming and client transport** — large-catalog streaming and the client-library transport revisit: [#336](https://github.com/osama784/schemamill/issues/336), with the client-library revisit under [#364](https://github.com/osama784/schemamill/issues/364).
 - **DDL and Markdown introspection projections** — [#177](https://github.com/osama784/schemamill/issues/177); a structured introspection envelope keeps its own owner.
 - **Live-DB workspace population's persistence policy** — `init --from-url` shipped in [#263](https://github.com/osama784/schemamill/issues/263) as Introspection over the already-decided `initWorkspace` path; the persistence-policy question remains with its owners: [#159](https://github.com/osama784/schemamill/issues/159) and [#113](https://github.com/osama784/schemamill/issues/113).

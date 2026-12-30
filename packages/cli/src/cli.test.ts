@@ -826,7 +826,8 @@ const INTROSPECT_HELP = [
   'Print the canonical model of one live PostgreSQL database.',
   '',
   'Arguments:',
-  '  url         libpq connection URI (default: SCHEMAMILL_TEST_PG_URL)',
+  '  url         libpq connection string (URI or keyword/value) (default:',
+  '              SCHEMAMILL_TEST_PG_URL)',
   '',
   'Options:',
   '  --verbose   list every catalog diagnostic',
@@ -5428,7 +5429,7 @@ test('init --from-url with an empty value is one reason line, empty stdout, exit
   });
 
   assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'schemamill: --from-url requires a connection URI\n');
+  assert.equal(result.stderr, 'schemamill: --from-url requires a connection string\n');
   assert.equal(result.exitCode, 1);
   assert.deepEqual(result.connections, [], 'no read is attempted for an empty URI');
   await assert.rejects(access(join(target, '.schemamill')));
@@ -5443,7 +5444,7 @@ test('init --from-url with a whitespace-only value is one reason line, empty std
   });
 
   assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'schemamill: --from-url requires a connection URI\n');
+  assert.equal(result.stderr, 'schemamill: --from-url requires a connection string\n');
   assert.equal(result.exitCode, 1);
   assert.deepEqual(result.connections, [], 'no read is attempted for a whitespace-only URI');
   await assert.rejects(access(join(target, '.schemamill')));
@@ -5552,4 +5553,45 @@ test('init --from-url writes the read model into a fresh workspace, exit 0', asy
     await readFile(join(target, '.schemamill', 'model.json'), 'utf8'),
     serializeModel(FROM_URL_MODEL),
   );
+});
+
+// ---------------------------------------------------------------------------
+// Real catalog reader path: a malformed connection string is refused by
+// `prepareConnection` before any `psql` spawn. The spawned CLI runs the real
+// `catalogReader`; no fake reader, no live database, and no `psql` are involved.
+// ---------------------------------------------------------------------------
+
+test('introspect with a malformed connection string fails before psql with a redacted error', async () => {
+  const secret = 'SENTINEL_Ws3_Introspect_Secret';
+  const malformed = `postgresql://user:${secret}@host/db?sslmode=require&`;
+
+  const result = await runCliWithoutUrl('introspect', malformed);
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    'schemamill: catalog read failed: connection string: empty query parameter\n',
+  );
+  assert.equal(result.code, 1);
+  assert.equal(result.stderr.includes(secret), false, 'the secret never appears on stderr');
+  assert.equal(result.stdout.includes(secret), false, 'the secret never appears on stdout');
+});
+
+test('init --from-url with a malformed connection string fails before psql, creates no workspace', async (t) => {
+  const dir = await fixtureDir(t);
+  const target = join(dir, 'root');
+  const secret = 'SENTINEL_Ws3_Init_Secret';
+  const malformed = `postgresql://user:${secret}@host/db?options=%ZZ`;
+
+  const result = await runCliWithoutUrl('init', target, '--from-url', malformed);
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    'schemamill: catalog read failed: connection string: invalid percent-encoding in query parameter 1 value\n',
+  );
+  assert.equal(result.code, 1);
+  assert.equal(result.stderr.includes(secret), false, 'the secret never appears on stderr');
+  assert.equal(result.stdout.includes(secret), false, 'the secret never appears on stdout');
+  await assert.rejects(access(join(target, '.schemamill')));
 });

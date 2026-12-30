@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 
 import { serializeModel } from '@schemamill/core';
 import type { Model } from '@schemamill/core';
-import { importDump } from '@schemamill/postgres';
+import { importDump, prepareConnection } from '@schemamill/postgres';
 
 /**
  * The one gated live-CLI scene: a scratch database built from a named, PG13-parseable live-scene
@@ -88,7 +88,10 @@ test(
       await writeFile(setupPath, `${SETUP_SQL}\n`, 'utf8');
       await psql(scratchUrl, ['-f', setupPath]);
 
-      const result = await runCli('introspect', scratchUrl, '--verbose');
+      const prepared = prepareConnection(scratchUrl, process.env);
+      const result = await runCli('introspect', prepared.connection, '--verbose', {
+        env: prepared.env,
+      });
       assert.equal(result.code, 0, `CLI failed: ${result.stderr}`);
       assert.equal(result.stderr, EXPECTED_STDERR, 'three catalog flags, in canonical table order');
 
@@ -114,12 +117,24 @@ test(
   },
 );
 
-/** Spawns the built CLI with no inherited cwd or env tricks; the positional URL is authoritative. */
-async function runCli(...args: readonly string[]): Promise<CliResult> {
+interface RunOptions {
+  /** The complete child environment, so the prepared `PGPASSWORD` reaches the CLI child. */
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Spawns the built CLI with no inherited cwd tricks; the positional connection string is
+ * authoritative and a trailing options object sets the child environment.
+ */
+async function runCli(...args: readonly (string | RunOptions)[]): Promise<CliResult> {
+  const last = args.at(-1);
+  const options: RunOptions = typeof last === 'object' ? last : {};
+  const argv = (typeof last === 'object' ? args.slice(0, -1) : args) as readonly string[];
   try {
-    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI, ...args], {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI, ...argv], {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      env: options.env,
     });
     return { stdout, stderr, code: 0 };
   } catch (error) {
@@ -134,13 +149,13 @@ function validateBaseUrl(raw: string): string {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`SCHEMAMILL_TEST_PG_URL is not a URL: ${raw}`);
+    throw new Error('SCHEMAMILL_TEST_PG_URL is not a URL');
   }
   if (parsed.protocol !== 'postgresql:' && parsed.protocol !== 'postgres:') {
-    throw new Error(`SCHEMAMILL_TEST_PG_URL must be a postgresql:// URI: ${raw}`);
+    throw new Error('SCHEMAMILL_TEST_PG_URL must be a postgresql:// URI');
   }
   if (parsed.pathname.length <= 1) {
-    throw new Error(`SCHEMAMILL_TEST_PG_URL must name a database, such as /postgres: ${raw}`);
+    throw new Error('SCHEMAMILL_TEST_PG_URL must name a database, such as /postgres');
   }
   return raw;
 }
@@ -190,21 +205,36 @@ function normalizeDump(text: string): string {
 
 /** `pg_dump --schema-only --no-owner --no-privileges`, with sandbox nonces and CRLF normalized. */
 async function dump(url: string): Promise<string> {
-  const text = await run('pg_dump', ['--schema-only', '--no-owner', '--no-privileges', '-d', url]);
+  const prepared = prepareConnection(url, process.env);
+  const text = await run(
+    'pg_dump',
+    ['--schema-only', '--no-owner', '--no-privileges', '-d', prepared.connection],
+    prepared.env,
+  );
   return normalizeDump(text);
 }
 
 /** `psql` with client-local settings off and error stops on. */
 function psql(url: string, args: readonly string[]): Promise<string> {
-  return run('psql', ['-d', url, '-X', '-q', '-w', '-tA', '-v', 'ON_ERROR_STOP=1', ...args]);
+  const prepared = prepareConnection(url, process.env);
+  return run(
+    'psql',
+    ['-d', prepared.connection, '-X', '-q', '-w', '-tA', '-v', 'ON_ERROR_STOP=1', ...args],
+    prepared.env,
+  );
 }
 
 /** Spawns a client command and returns stdout, throwing with stderr and the exit code otherwise. */
-async function run(command: string, args: readonly string[]): Promise<string> {
+async function run(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
   try {
     const { stdout } = await execFileAsync(command, args, {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      env,
     });
     return stdout;
   } catch (error) {
