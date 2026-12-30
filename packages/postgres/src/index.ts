@@ -12,6 +12,8 @@ export const coreVersionUsed = coreVersion;
 export { analyzeHazards, hazardAnalyzer } from './hazards.ts';
 export { catalogReader, introspectLive } from './catalog.ts';
 export type { LiveCatalogRead } from './catalog.ts';
+export { prepareConnection } from './transport.ts';
+export type { PreparedConnection } from './transport.ts';
 export {
   collectDeclarationFacts,
   COMPRESSION_DECLARATION_MIN_MAJOR,
