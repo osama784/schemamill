@@ -4,8 +4,8 @@
  * The transport is the `psql` binary — the live harness's choice, so no client-library
  * dependency is added. One `-c` batch carries one `SELECT` returning one `json` document with
  * the `tables`, `columns`, `primaryKeys`, `indexes`, `constraints`, `notNullConstraints`,
- * `sequences`, `views`, `extensions`, `routines`, `triggers`, and `rules` sections plus a
- * `detected_major` envelope key; `psql`
+ * `sequences`, `views`, `extensions`, `routines`, `triggers`, `rules`, and `policies` sections
+ * plus a `detected_major` envelope key; `psql`
  * runs a single `-c` batch as one implicit transaction, so the sections share one snapshot. The child
  * environment's `PGOPTIONS` sets `search_path=''` — the congruence with `pg_dump`, which
  * reads the catalog under the same empty path, so `format_type`'s spelling matches the dumped
@@ -22,8 +22,9 @@
  * Failure handling is a split. Transport failures (spawn error, non-zero exit, unparseable
  * JSON output) and any violation of the `SELECT`'s own payload contract — a missing or
  * wrong-typed field, an unknown or duplicate relation, orphan column, primary-key, index,
- * constraint, not-null, or sequence rows, a duplicate `(schema, table, conname)` constraint
- * row, a duplicate not-null row for one column, a duplicate extension row, a NUL in an
+ * constraint, not-null, sequence, or policy rows, a duplicate `(schema, table, conname)`
+ * constraint row, a duplicate not-null row for one column, a duplicate policy name per table,
+ * a duplicate extension row, a NUL in an
  * extension comment, a row-shape violation against its constraint
  * kind, a primary key whose rows disagree, a not-null row whose column is not read or not
  * `NOT NULL`, an unknown storage or compression letter behind an explicit setting, an index
@@ -75,6 +76,8 @@ import type {
   IdentityGeneration,
   Index,
   Model,
+  Policy,
+  PolicyCommand,
   PrimaryKey,
   ProgrammableUnsupportedForm,
   ReadResult,
@@ -98,7 +101,9 @@ import type {
 } from '@schemamill/core';
 import {
   canonicalIntType,
+  canonicalPolicies,
   canonicalRoutinePrivileges,
+  canonicalRowLevelSecurity,
   effectiveIdentity,
   effectiveSequence,
 } from '@schemamill/core';
@@ -143,7 +148,10 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * constraints, sequences, and views sections of every user schema, system schemas excluded,
  * and the `extensions` section of the whole database.
  * Tables carry what the deferred-states pass needs (`relkind`, `relispartition`,
- * `relpersistence`); columns are read
+ * `relpersistence`) and the row-level-security flags (`relrowsecurity`, `relforcerowsecurity`);
+ * the `policies` section reads ordinary non-partitioned relations' `pg_policy` rows with
+ * `pg_get_expr` clause text and `polroles` role names in array order (`PUBLIC` for OID 0),
+ * excluding extension-member relations and extension-member policy rows; columns are read
  * for ordinary tables only, in attribute order, with the type spelling `format_type` gives,
  * the `pg_attrdef` default expression `pg_get_expr` renders (null when there is none), the
  * explicit collation's `pg_dump` spelling (`format('%I.%I', …)` over `pg_collation` and its
@@ -207,10 +215,12 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * `pg_get_ruledef`'s. Both exclude internal triggers (`tgisinternal`) and view `_RETURN` rules
  * (the `views` section already models them). Every member-object section — `tables`, `columns`,
  * `primaryKeys`, `constraints`, `notNullConstraints`, `indexes`, `sequences`, `views`,
- * `routines`, `triggers`, and `rules` — excludes extension members and their member-owned child
- * rows, which the dump importer never sees either: a `pg_depend` row with `deptype = 'e'` on the
- * object itself or on its owning relation (PostgreSQL tags the relation, not the columns,
- * constraints, indexes, triggers, or rules that hang off it). The `extensions` section is not
+ * `routines`, `policies`, `triggers`, and `rules` — excludes extension members and their
+ * member-owned child rows, which the dump importer never sees either: a `pg_depend` row with
+ * `deptype = 'e'` on the object itself or on its owning relation (PostgreSQL tags the relation,
+ * not the columns, constraints, indexes, policies, triggers, or rules that hang off it; a
+ * policy is also excluded when its own `pg_policy` row is an extension member). The `extensions`
+ * section is not
  * filtered: it reads installed extensions, not their members. Decompiled DDL is canonical, not
  * byte-identical to author input: the mapper runs each definition through the same dump importer,
  * so the model keeps the
@@ -245,6 +255,8 @@ SELECT json_build_object(
         relation.relkind AS relkind,
         relation.relispartition AS relispartition,
         relation.relpersistence AS relpersistence,
+        relation.relrowsecurity AS "relrowsecurity",
+        relation.relforcerowsecurity AS "relforcerowsecurity",
         pg_catalog.obj_description(relation.oid, 'pg_class') AS comment
       FROM pg_catalog.pg_class AS relation
       JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
@@ -259,6 +271,49 @@ SELECT json_build_object(
         )
       ORDER BY namespace.nspname, relation.relname
     ) AS table_row
+  ), '[]'::json),
+  -- Policies on ordinary, non-partitioned relations; extension members are excluded on both
+  -- the owning relation and the policy row itself.
+  'policies', COALESCE((
+    SELECT json_agg(row_to_json(policy_row))
+    FROM (
+      SELECT
+        namespace.nspname AS schema,
+        relation.relname AS "tableName",
+        policy.polname AS "policyName",
+        policy.polcmd::text AS command,
+        policy.polpermissive AS permissive,
+        COALESCE((
+          SELECT json_agg(
+            CASE WHEN r = 0::oid THEN 'PUBLIC'
+                 ELSE pg_catalog.pg_get_userbyid(r) END
+            ORDER BY ord
+          )
+          FROM unnest(policy.polroles) WITH ORDINALITY AS t(r, ord)
+        ), '[]'::json) AS roles,
+        pg_catalog.pg_get_expr(policy.polqual, policy.polrelid) AS "using",
+        pg_catalog.pg_get_expr(policy.polwithcheck, policy.polrelid) AS "withCheck"
+      FROM pg_catalog.pg_policy AS policy
+      JOIN pg_catalog.pg_class AS relation ON relation.oid = policy.polrelid
+      JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+      WHERE relation.relkind = 'r'
+        AND NOT relation.relispartition
+        AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND namespace.nspname NOT LIKE 'pg\\_%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_class'::regclass
+            AND dependency.objid = relation.oid
+            AND dependency.deptype = 'e'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_depend AS dependency
+          WHERE dependency.classid = 'pg_catalog.pg_policy'::regclass
+            AND dependency.objid = policy.oid
+            AND dependency.deptype = 'e'
+        )
+      ORDER BY namespace.nspname, relation.relname, policy.polname
+    ) AS policy_row
   ), '[]'::json),
   'columns', COALESCE((
     SELECT json_agg(row_to_json(column_row))
@@ -938,7 +993,25 @@ interface TableRow {
   readonly relkind: 'r' | 'p';
   readonly relispartition: boolean;
   readonly relpersistence: 'p' | 'u' | 't';
+  readonly relrowsecurity: boolean;
+  readonly relforcerowsecurity: boolean;
   readonly comment: string | null;
+}
+
+/**
+ * One `policies` row of the payload, after validation: the table identification, the policy
+ * name, the canonical command, permissiveness, the role names in `polroles` array order, and
+ * the normalized `USING` and `WITH CHECK` clauses (null when the catalog states none).
+ */
+interface PolicyRow {
+  readonly schema: string;
+  readonly tableName: string;
+  readonly policyName: string;
+  readonly command: PolicyCommand;
+  readonly permissive: boolean;
+  readonly roles: readonly string[];
+  readonly using: string | null;
+  readonly withCheck: string | null;
 }
 
 /** One `columns` row of the payload, after validation. */
@@ -1224,6 +1297,7 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
     'routines',
     'triggers',
     'rules',
+    'policies',
     'detected_major',
   ]);
   const tables = expectArray(document, 'tables', 'catalog payload').map((row, index) =>
@@ -1263,6 +1337,9 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
   );
   const ruleRows = expectArray(document, 'rules', 'catalog payload').map((row, index) =>
     parseProgrammableObjectRow(row, `catalog payload.rules[${index}]`),
+  );
+  const policyRows = expectArray(document, 'policies', 'catalog payload').map((row, index) =>
+    parsePolicyRow(row, `catalog payload.policies[${index}]`),
   );
 
   const extensionNames = new Set<string>();
@@ -1418,6 +1495,26 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
   const viewsByKey = new Map<string, ViewRow>();
   for (const row of viewRows) {
     viewsByKey.set(tableKey(row.schema, row.name), row);
+  }
+
+  const policiesByTable = new Map<string, PolicyRow[]>();
+  const policyIdentities = new Set<string>();
+  for (const row of policyRows) {
+    const key = tableKey(row.schema, row.tableName);
+    requireOrdinaryTable(tablesByKey, key, row.schema, row.tableName, 'policy row');
+    const identityKey = `${key}\u0000${row.policyName}`;
+    if (policyIdentities.has(identityKey)) {
+      throw new Error(
+        `catalog payload: duplicate policy "${row.schema}.${row.tableName}.${row.policyName}"`,
+      );
+    }
+    policyIdentities.add(identityKey);
+    const tablePolicies = policiesByTable.get(key);
+    if (tablePolicies === undefined) {
+      policiesByTable.set(key, [row]);
+      continue;
+    }
+    tablePolicies.push(row);
   }
 
   const indexesByTable = new Map<string, IndexRow[]>();
@@ -1634,6 +1731,14 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
     indexFindings.sort(compareIndexRowNames);
     diagnostics.push(...indexFindings.map((finding) => finding.diagnostic));
 
+    const tablePolicies = canonicalPolicies(
+      (policiesByTable.get(tableKey(row.schema, row.name)) ?? []).map(policyFromRow),
+    );
+    const rowLevelSecurity = canonicalRowLevelSecurity({
+      enabled: row.relrowsecurity,
+      forced: row.relforcerowsecurity,
+    });
+
     modelTables.push({
       schema: row.schema,
       name: row.name,
@@ -1669,7 +1774,8 @@ export async function mapCatalog(payload: unknown): Promise<LiveCatalogRead> {
             ),
           }),
       indexes: canonicalizeIndexNames(identity, namedIndexes).sort(compareIndexes),
-      policies: [],
+      policies: tablePolicies,
+      ...(rowLevelSecurity === undefined ? {} : { rowLevelSecurity }),
       ...(persistence === undefined ? {} : { persistence }),
       ...(row.comment === null ? {} : { comment: row.comment }),
     });
@@ -3307,6 +3413,8 @@ function parseTableRow(value: unknown, path: string): TableRow {
     'relkind',
     'relispartition',
     'relpersistence',
+    'relrowsecurity',
+    'relforcerowsecurity',
     'comment',
   ]);
   const relkind = expectString(row, path, 'relkind');
@@ -3323,8 +3431,99 @@ function parseTableRow(value: unknown, path: string): TableRow {
     relkind,
     relispartition: expectBoolean(row, path, 'relispartition'),
     relpersistence,
+    relrowsecurity: expectBoolean(row, path, 'relrowsecurity'),
+    relforcerowsecurity: expectBoolean(row, path, 'relforcerowsecurity'),
     comment: expectCommentText(row, path, 'comment'),
   };
+}
+
+/** The raw `pg_policy.polcmd` letters mapped to the model's canonical commands. */
+const POLICY_COMMAND_LETTERS: Readonly<Record<string, PolicyCommand>> = {
+  '*': 'all',
+  r: 'select',
+  a: 'insert',
+  w: 'update',
+  d: 'delete',
+};
+
+/** A policy `USING` or `WITH CHECK` clause: nullable, non-empty, whitespace-normalized. */
+function expectPolicyExpression(
+  row: Record<string, unknown>,
+  path: string,
+  field: string,
+): string | null {
+  const value = expectNullableString(row, path, field);
+  if (value === null) return null;
+  if (value === '') {
+    throw new Error(`${path}.${field} must be a non-empty string or null`);
+  }
+  const normalized = normalizeSourceText(value);
+  if (normalized === '') {
+    throw new Error(`${path}.${field} must not normalize to an empty expression`);
+  }
+  return normalized;
+}
+
+/** The field as a non-empty array of non-empty role names, or a contract throw. */
+function expectPolicyRoles(
+  row: Record<string, unknown>,
+  path: string,
+  field: string,
+): readonly string[] {
+  const value = row[field];
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+    throw new Error(`${path}.${field} must be an array of strings`);
+  }
+  if (value.length === 0) {
+    throw new Error(`${path}.${field} must not be empty`);
+  }
+  if (value.some((entry) => entry === '')) {
+    throw new Error(`${path}.${field} must not carry an empty role name`);
+  }
+  return value as readonly string[];
+}
+
+/** A `policies` row, validated field by field and normalized to its model-ready shape. */
+function parsePolicyRow(value: unknown, path: string): PolicyRow {
+  const row = expectObject(value, path);
+  expectFields(row, path, [
+    'schema',
+    'tableName',
+    'policyName',
+    'command',
+    'permissive',
+    'roles',
+    'using',
+    'withCheck',
+  ]);
+  const commandLetter = expectString(row, path, 'command');
+  const command = POLICY_COMMAND_LETTERS[commandLetter];
+  if (command === undefined) {
+    throw new Error(`${path}.command must be "*", "r", "a", "w", or "d"`);
+  }
+  return {
+    schema: expectString(row, path, 'schema'),
+    tableName: expectString(row, path, 'tableName'),
+    policyName: expectString(row, path, 'policyName'),
+    command,
+    permissive: expectBoolean(row, path, 'permissive'),
+    roles: expectPolicyRoles(row, path, 'roles'),
+    using: expectPolicyExpression(row, path, 'using'),
+    withCheck: expectPolicyExpression(row, path, 'withCheck'),
+  };
+}
+
+/** One policy row as the model spells it; absent clauses leave no key. */
+function policyFromRow(row: PolicyRow): Policy {
+  const policy: Mutable<Policy> = {
+    name: row.policyName,
+    command: row.command,
+    permissive: row.permissive,
+    roles: [...row.roles],
+  };
+  if (row.using !== null) policy.using = row.using;
+  if (row.withCheck !== null) policy.withCheck = row.withCheck;
+  return policy;
 }
 
 /** A `columns` row, validated field by field. */

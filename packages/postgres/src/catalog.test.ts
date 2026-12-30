@@ -32,6 +32,8 @@ const table = (schema: string, name: string, rest: Record<string, unknown> = {})
   relkind: 'r',
   relispartition: false,
   relpersistence: 'p',
+  relrowsecurity: false,
+  relforcerowsecurity: false,
   comment: null,
   ...rest,
 });
@@ -322,6 +324,7 @@ const payload = (sections: {
   readonly routines?: readonly unknown[];
   readonly triggers?: readonly unknown[];
   readonly rules?: readonly unknown[];
+  readonly policies?: readonly unknown[];
 }) => ({
   tables: [],
   columns: [],
@@ -335,6 +338,7 @@ const payload = (sections: {
   routines: [],
   triggers: [],
   rules: [],
+  policies: [],
   detected_major: 16,
   ...sections,
 });
@@ -401,6 +405,26 @@ const ruleRow = (
   targetIsPartition: false,
   definition,
   comment: null,
+  ...rest,
+});
+
+/**
+ * A `policies` row: a permissive `FOR ALL` policy for `PUBLIC` with no clauses unless overridden.
+ */
+const policyRow = (
+  schema: string,
+  tableName: string,
+  policyName: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  tableName,
+  policyName,
+  command: '*',
+  permissive: true,
+  roles: ['PUBLIC'],
+  using: null,
+  withCheck: null,
   ...rest,
 });
 
@@ -5420,6 +5444,270 @@ test('re-tags a routine body with the dollar quote pg_dump would choose', async 
   });
 });
 
+test('maps policies with canonical names, commands, roles, and normalized expressions', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'users')],
+      policies: [
+        policyRow('public', 'users', 'zeta', { command: 'd', permissive: false }),
+        policyRow('public', 'users', 'alpha', { command: '*', roles: ['PUBLIC'] }),
+        policyRow('public', 'users', 'select_own', {
+          command: 'r',
+          roles: ['alice', 'bob', 'alice'],
+          using: '  (id > 1)  ',
+        }),
+        policyRow('public', 'users', 'insert_one', {
+          command: 'a',
+          roles: ['PUBLIC', 'alice'],
+          withCheck: '/* comment */ (id > 0)',
+        }),
+        policyRow('public', 'users', 'update_one', {
+          command: 'w',
+          roles: ['carol'],
+          using: '-- lead\n(id > 1)',
+          withCheck: 'id > 0',
+        }),
+      ],
+    }),
+  );
+
+  const policies = read.model.tables[0]?.policies ?? [];
+  assert.deepEqual(policies, [
+    { name: 'alpha', command: 'all', permissive: true, roles: [] },
+    { name: 'insert_one', command: 'insert', permissive: true, roles: [], withCheck: '(id > 0)' },
+    {
+      name: 'select_own',
+      command: 'select',
+      permissive: true,
+      roles: ['alice', 'bob'],
+      using: '(id > 1)',
+    },
+    {
+      name: 'update_one',
+      command: 'update',
+      permissive: true,
+      roles: ['carol'],
+      using: '(id > 1)',
+      withCheck: 'id > 0',
+    },
+    { name: 'zeta', command: 'delete', permissive: false, roles: [] },
+  ]);
+  assert.equal(Object.hasOwn(policies[0]!, 'using'), false, 'absent USING leaves no key');
+  assert.equal(Object.hasOwn(policies[0]!, 'withCheck'), false, 'absent WITH CHECK leaves no key');
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('maps row-level-security flags, absent when both are false', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [
+        table('public', 'enabled', { relrowsecurity: true }),
+        table('public', 'forced_only', { relforcerowsecurity: true }),
+        table('public', 'both', { relrowsecurity: true, relforcerowsecurity: true }),
+        table('public', 'off'),
+      ],
+    }),
+  );
+
+  const byName = new Map(read.model.tables.map((entry) => [entry.name, entry]));
+  assert.deepEqual(byName.get('enabled')?.rowLevelSecurity, { enabled: true, forced: false });
+  assert.deepEqual(byName.get('forced_only')?.rowLevelSecurity, {
+    enabled: false,
+    forced: true,
+  });
+  assert.deepEqual(byName.get('both')?.rowLevelSecurity, { enabled: true, forced: true });
+  assert.equal(
+    Object.hasOwn(byName.get('off')!, 'rowLevelSecurity'),
+    false,
+    'both-false state leaves no rowLevelSecurity key',
+  );
+});
+
+test('sorts policies independently of payload order', async () => {
+  const policies = [
+    policyRow('public', 'b', 'z_policy'),
+    policyRow('public', 'a', 'm_policy'),
+    policyRow('public', 'a', 'a_policy'),
+    policyRow('public', 'b', 'a_policy', { command: 'r' }),
+  ];
+  const forward = await mapCatalog(
+    payload({ tables: [table('public', 'a'), table('public', 'b')], policies }),
+  );
+  const reversed = await mapCatalog(
+    payload({
+      tables: [table('public', 'b'), table('public', 'a')],
+      policies: [...policies].reverse(),
+    }),
+  );
+
+  assert.deepEqual(forward, reversed, 'the mapper does not depend on policy payload order');
+  assert.deepEqual(
+    forward.model.tables.map((entry) => entry.policies.map((policy) => policy.name)),
+    [
+      ['a_policy', 'm_policy'],
+      ['a_policy', 'z_policy'],
+    ],
+    'policies follow canonical name order per table',
+  );
+});
+
+test('parses a policy row on a temporary-flagged table row', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't', { relpersistence: 't' })],
+      policies: [policyRow('public', 't', 'temp_policy')],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.policies, [
+    { name: 'temp_policy', command: 'all', permissive: true, roles: [] },
+  ]);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'table public.t is temporary; persistence is not represented yet',
+    },
+  ]);
+});
+
+test('rejects policy contract drift', async () => {
+  const base = { tables: [table('public', 't')] };
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          policies: [policyRow('public', 't', 'p'), policyRow('public', 't', 'p')],
+        }),
+      ),
+    /catalog payload: duplicate policy "public\.t\.p"/,
+    'two policy rows for one name on a table',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          policies: [policyRow('public', 'missing', 'p')],
+        }),
+      ),
+    /catalog payload: policy row for "public\.missing" references an unknown table/,
+    'a policy row without its table',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          tables: [{ ...table('public', 't'), relkind: 'p' }],
+          policies: [policyRow('public', 't', 'p')],
+        }),
+      ),
+    /catalog payload: policy row for "public\.t" belongs to a partitioned relation/,
+    'a policy row for a partitioned relation',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          policies: [policyRow('public', 't', 'p', { command: 'x' })],
+        }),
+      ),
+    /catalog payload\.policies\[0\]\.command must be "\*", "r", "a", "w", or "d"/,
+    'an unknown policy command',
+  );
+
+  const cases: readonly (readonly [string, unknown, RegExp])[] = [
+    [
+      'an unknown policy field',
+      policyRow('public', 't', 'p', { extra: true }),
+      /catalog payload\.policies\[0\] carries an unknown field "extra"/,
+    ],
+    [
+      'a missing policy name',
+      {
+        schema: 'public',
+        tableName: 't',
+        command: '*',
+        permissive: true,
+        roles: ['PUBLIC'],
+        using: null,
+        withCheck: null,
+      },
+      /catalog payload\.policies\[0\]\.policyName must be a string/,
+    ],
+    [
+      'a non-string schema',
+      policyRow('public', 't', 'p', { schema: 7 }),
+      /catalog payload\.policies\[0\]\.schema must be a string/,
+    ],
+    [
+      'a non-boolean permissive',
+      policyRow('public', 't', 'p', { permissive: 'yes' }),
+      /catalog payload\.policies\[0\]\.permissive must be a boolean/,
+    ],
+    [
+      'non-array roles',
+      policyRow('public', 't', 'p', { roles: 'PUBLIC' }),
+      /catalog payload\.policies\[0\]\.roles must be an array of strings/,
+    ],
+    [
+      'a non-string role',
+      policyRow('public', 't', 'p', { roles: ['alice', 7] }),
+      /catalog payload\.policies\[0\]\.roles must be an array of strings/,
+    ],
+    [
+      'an empty roles array',
+      policyRow('public', 't', 'p', { roles: [] }),
+      /catalog payload\.policies\[0\]\.roles must not be empty/,
+    ],
+    [
+      'an empty role name',
+      policyRow('public', 't', 'p', { roles: [''] }),
+      /catalog payload\.policies\[0\]\.roles must not carry an empty role name/,
+    ],
+    [
+      'a non-string using clause',
+      policyRow('public', 't', 'p', { using: 1 }),
+      /catalog payload\.policies\[0\]\.using must be a string or null/,
+    ],
+    [
+      'a non-string withCheck clause',
+      policyRow('public', 't', 'p', { withCheck: false }),
+      /catalog payload\.policies\[0\]\.withCheck must be a string or null/,
+    ],
+    [
+      'an empty using clause',
+      policyRow('public', 't', 'p', { using: '' }),
+      /catalog payload\.policies\[0\]\.using must be a non-empty string or null/,
+    ],
+    [
+      'an empty withCheck clause',
+      policyRow('public', 't', 'p', { withCheck: '' }),
+      /catalog payload\.policies\[0\]\.withCheck must be a non-empty string or null/,
+    ],
+    [
+      'a whitespace-only using clause',
+      policyRow('public', 't', 'p', { using: '  \n\t ' }),
+      /catalog payload\.policies\[0\]\.using must not normalize to an empty expression/,
+    ],
+    [
+      'a comment-only withCheck clause',
+      policyRow('public', 't', 'p', { withCheck: '/* nothing */' }),
+      /catalog payload\.policies\[0\]\.withCheck must not normalize to an empty expression/,
+    ],
+  ];
+  for (const [label, malformed, pattern] of cases) {
+    await assert.rejects(
+      () => mapCatalog(payload({ ...base, policies: [malformed] })),
+      pattern,
+      label,
+    );
+  }
+});
+
 /** The `CATALOG_SQL` section for `name`, sliced from its top-level `json_build_object` key. */
 function catalogSection(name: string): string {
   const sql = catalogModule.CATALOG_SQL;
@@ -5453,6 +5741,13 @@ test('CATALOG_SQL excludes extension members in every member section', () => {
     ['views', [extensionMemberPredicate('pg_class', 'relation')]],
     ['routines', [extensionMemberPredicate('pg_proc', 'proc')]],
     [
+      'policies',
+      [
+        extensionMemberPredicate('pg_class', 'relation'),
+        extensionMemberPredicate('pg_catalog.pg_policy', 'policy'),
+      ],
+    ],
+    [
       'triggers',
       [
         extensionMemberPredicate('pg_trigger', 'trigger'),
@@ -5485,7 +5780,7 @@ test('CATALOG_SQL excludes extension members in every member section', () => {
   );
 
   const total = catalogModule.CATALOG_SQL.split(`deptype = 'e'`).length - 1;
-  assert.equal(total, 13, 'CATALOG_SQL must carry 13 extension-member predicates');
+  assert.equal(total, 15, 'CATALOG_SQL must carry 15 extension-member predicates');
 });
 
 /** The `PGOPTIONS` value the child environment must always carry. */
