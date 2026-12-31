@@ -595,6 +595,8 @@ function assertOnlyLoadBearingSetupSql(): void {
       'CREATE TABLE public.flag_nulls (a integer);\nCREATE UNIQUE INDEX flag_nulls_idx ON public.flag_nulls USING btree (a) NULLS NOT DISTINCT;',
     'like-refusal':
       'CREATE TABLE public.like_source (id integer, label text);\nCREATE TABLE public.like_copy (LIKE public.like_source);',
+    'matview-index-comment-round-trip':
+      "CREATE MATERIALIZED VIEW public.mv_comment AS SELECT 1 AS id WITH NO DATA;\nCREATE INDEX mv_comment_id_idx ON public.mv_comment (id);\nCOMMENT ON INDEX public.mv_comment_id_idx IS 'matview index comment';",
     'object-privileges':
       'DO $$ BEGIN\n  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = \'Priv App User\') THEN\n    CREATE ROLE "Priv App User";\n  END IF;\nEND $$;',
     'programmable-privileges':
@@ -651,6 +653,26 @@ function assertOnlyLoadBearingSetupSql(): void {
     assert.equal(scene.setupSql, undefined, `${name} still declares no setup SQL`);
   }
 }
+
+test('the matview-index-comment-round-trip scene stages a matview index comment and asserts catalog introspection', () => {
+  const scene = scenes.find((candidate) => candidate.name === 'matview-index-comment-round-trip');
+  assert.ok(scene !== undefined, 'matview-index-comment-round-trip is part of the live corpus');
+  for (const model of [scene.baseline, scene.target]) {
+    assert.deepEqual(model.tables, []);
+    assert.deepEqual(model.views, []);
+    assert.deepEqual(model.sequences, []);
+    assert.deepEqual(model.extensions, []);
+  }
+  assert.ok(
+    scene.setupSql?.includes(
+      "COMMENT ON INDEX public.mv_comment_id_idx IS 'matview index comment';",
+    ),
+    'setup SQL stages the matview index comment',
+  );
+  assert.deepEqual(scene.introspection, { assert: 'matches-import' });
+  assert.deepEqual(scene.introspectionIgnore, ['view.columns', 'view.dependsOn']);
+  assert.ok((scene.importChecks ?? []).length > 0, 'the scene asserts its imports');
+});
 
 /** The base URI, checked to be a `postgresql:` URI that names a database. */
 function validateBaseUrl(raw: string): string {

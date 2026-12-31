@@ -2708,7 +2708,7 @@ function translateCommentStatement(
     }
     case 'OBJECT_INDEX': {
       const target = schemaQualifiedCommentTarget(parts);
-      const found = target === undefined ? undefined : findCommentedIndex(tables, target);
+      const found = target === undefined ? undefined : findCommentedIndex(tables, views, target);
       if (found === undefined) {
         if (target !== undefined && isExclusionBackingIndex(tables, target)) {
           // The model has no slot for a consumed backing index's comment. Name the index the
@@ -2723,10 +2723,7 @@ function translateCommentStatement(
         statement,
         object,
         comment.comment,
-        (text) => {
-          const position = found.draft.indexes.indexOf(found.index);
-          found.draft.indexes[position] = withComment(found.index, text);
-        },
+        (text) => replaceIndexComment(found.owner, found.position, found.index, text),
         diagnostics,
       );
       return;
@@ -2894,22 +2891,65 @@ function withNotNullComment<ColumnShape extends { readonly notNullComment?: stri
   return copy;
 }
 
-/** The draft index a `COMMENT ON INDEX` names, in its schema, by stored or synthesized name. */
+/**
+ * The draft index a `COMMENT ON INDEX` names, in its schema, by stored or synthesized name:
+ * table drafts first, then materialized-view drafts (plain views never carry indexes). The
+ * draft still carries its server-synthesized index name here; canonicalization strips it later,
+ * keeping the comment.
+ */
 function findCommentedIndex(
   tables: Map<string, TableDraft>,
+  views: Map<string, ViewDraft>,
   target: { readonly schema: string; readonly name: string },
-): { readonly draft: TableDraft; readonly index: Index } | undefined {
+):
+  | { readonly owner: TableDraft | ViewDraft; readonly position: number; readonly index: Index }
+  | undefined {
+  const matches = (draft: TableDraft | ViewDraft, candidate: Index): boolean => {
+    const identity: TableIdentity = { schema: draft.schema, name: draft.name };
+    return (
+      candidate.name === target.name ||
+      (candidate.name === undefined && synthesizedIndexName(identity, candidate) === target.name)
+    );
+  };
   for (const draft of tables.values()) {
     if (draft.schema !== target.schema) continue;
-    const identity: TableIdentity = { schema: draft.schema, name: draft.name };
-    const index = draft.indexes.find(
-      (candidate) =>
-        candidate.name === target.name ||
-        (candidate.name === undefined && synthesizedIndexName(identity, candidate) === target.name),
-    );
-    if (index !== undefined) return { draft, index };
+    const position = draft.indexes.findIndex((candidate) => matches(draft, candidate));
+    if (position < 0) continue;
+    const index = draft.indexes[position];
+    if (index !== undefined) return { owner: draft, position, index };
+  }
+  for (const draft of views.values()) {
+    if (
+      draft.materialized !== true ||
+      draft.indexes === undefined ||
+      draft.schema !== target.schema
+    ) {
+      continue;
+    }
+    const position = draft.indexes.findIndex((candidate) => matches(draft, candidate));
+    if (position < 0) continue;
+    const index = draft.indexes[position];
+    if (index !== undefined) return { owner: draft, position, index };
   }
   return undefined;
+}
+
+/**
+ * Replaces one draft index with a copy carrying `text`, or without a comment when absent. Both
+ * table and materialized-view drafts hold a mutable `Index[]`; the shared `View` field is
+ * declared readonly, the same mutable-array escape `attachIndex` uses.
+ */
+function replaceIndexComment(
+  owner: TableDraft | ViewDraft,
+  position: number,
+  index: Index,
+  text: string | undefined,
+): void {
+  const indexes = owner.indexes as Index[] | undefined;
+  if (indexes === undefined) {
+    throw new Error(`index comment target at position ${position} has no index array`);
+  }
+  indexes[position] = withComment(index, text);
 }
 
 /** Whether the target names a recorded exclusion constraint's backing index in its schema. */
