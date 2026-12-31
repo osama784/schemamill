@@ -235,14 +235,18 @@ test('the sequence retention guard allows state-only skips and rejects structura
 
 /**
  * The RLS scene's plan and catalog claims are checkable without a server: the plan shape and the
- * scene's own absence of introspection are facts about the scene, while the catalog facts need
+ * scene's introspection assertion are facts about the scene, while the catalog facts need
  * `SCHEMAMILL_TEST_PG_URL` and are asserted only by the gated harness loop. This guard keeps the
  * non-live half of the scene honest on every `pnpm test` run.
  */
-test('the row-level-security scene plans same-phase policies and omits catalog introspection', () => {
+test('the row-level-security scene plans same-phase policies and asserts catalog introspection', () => {
   const scene = scenes.find((candidate) => candidate.name === 'row-level-security');
   assert.ok(scene !== undefined, 'the row-level-security scene is part of the live corpus');
-  assert.equal(scene.introspection, undefined, 'catalog RLS introspection is deferred');
+  assert.deepEqual(
+    scene.introspection,
+    { assert: 'matches-import' },
+    'catalog RLS introspection matches the applied dump import',
+  );
 
   const planned = plan(scene.baseline, scene.target);
   assert.deepEqual(
@@ -274,14 +278,26 @@ test('the row-level-security scene plans same-phase policies and omits catalog i
 /**
  * The alter-policy-in-place scene's primary discriminator is a render fact, so its non-live half
  * runs on every `pnpm test` run without a live URL: the scene exists with no floor, the rewrite is
- * one in-place step, its SQL is an ALTER POLICY with every modeled clause and no drop or create
- * for the named policy, the catalog checks name the OID/role/expression facts, and the two dumps
- * carry both per-source and cross-import checks. The catalog values themselves need a live URL.
+ * one in-place step, its SQL is an ALTER POLICY with every modeled clause and the declared
+ * multi-role order and no drop or create for the named policy, the catalog checks name the
+ * OID/role/expression facts, the scene asserts `matches-import` introspection with policy role
+ * order excluded, and the two dumps carry both per-source and cross-import checks. The catalog
+ * values themselves need a live URL.
  */
-test('the alter-policy-in-place scene pins the in-place SQL discriminator', () => {
+test('the alter-policy-in-place scene pins the in-place multi-role SQL discriminator', () => {
   const scene = scenes.find((candidate) => candidate.name === 'alter-policy-in-place');
   assert.ok(scene !== undefined, 'the alter-policy-in-place scene is part of the live corpus');
   assert.equal(scene.minServerMajor, undefined, 'the modeled subset has no server floor');
+  assert.deepEqual(
+    scene.introspection,
+    { assert: 'matches-import' },
+    'catalog policy introspection matches the applied dump import',
+  );
+  assert.deepEqual(
+    scene.introspectionIgnore,
+    ['policy.roleOrder'],
+    'pg_dump emits the TO list from an unordered pg_roles subquery, so policy role order is excluded from dump parity',
+  );
 
   const planned = plan(scene.baseline, scene.target);
   assert.deepEqual(
@@ -297,8 +313,8 @@ test('the alter-policy-in-place scene pins the in-place SQL discriminator', () =
   });
   assert.match(
     sql,
-    /ALTER POLICY reader_policy ON public\.accounts TO PUBLIC USING \(id > 1\) WITH CHECK \(id < 100\);/,
-    'the migration rewrites every modeled clause in place',
+    /ALTER POLICY reader_policy ON public\.accounts TO alter_policy_reader, alter_policy_auditor USING \(id > 1\) WITH CHECK \(id < 100\);/,
+    'the migration rewrites every modeled clause and both roles in place',
   );
   assert.doesNotMatch(sql, /DROP\s+POLICY\s+reader_policy\b/, 'no drop of the named policy');
   assert.doesNotMatch(sql, /CREATE\s+POLICY\s+reader_policy\b/, 'no create of the named policy');
@@ -346,8 +362,8 @@ test('the alter-policy-in-place scene pins the in-place SQL discriminator', () =
     captured: ReadonlyMap<string, string>,
   ) => string;
   assert.equal(
-    rolesExpectation(new Map([['targetRoles', '{0}']])),
-    '{0}',
+    rolesExpectation(new Map([['targetRoles', '{16385,16386}']])),
+    '{16385,16386}',
     'the applied roles check reads the captured target roles',
   );
   assert.equal(
@@ -359,6 +375,48 @@ test('the alter-policy-in-place scene pins the in-place SQL discriminator', () =
   assert.ok((scene.planChecks ?? []).length > 0, 'the scene pins the plan discriminator');
   assert.ok((scene.importChecks ?? []).length > 0, 'the scene pins each dump import');
   assert.ok((scene.crossImportChecks ?? []).length > 0, 'the scene compares both imports');
+});
+
+/**
+ * The `policy.roleOrder` ignore normalizes only policy role order: two models that differ solely
+ * in role order deep-equal after normalization, a different role membership still differs, and
+ * an empty ignore returns the model unchanged with its original order.
+ */
+test('withoutIgnoredFacts excludes only policy role order for policy.roleOrder', () => {
+  const withRoles = (roles: readonly string[]): Model => ({
+    tables: [
+      {
+        schema: 'public',
+        name: 'accounts',
+        columns: [],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [{ name: 'reader_policy', command: 'all', permissive: true, roles }],
+      },
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+  const declared = withRoles(['alter_policy_reader', 'alter_policy_auditor']);
+  const dumped = withRoles(['alter_policy_auditor', 'alter_policy_reader']);
+  assert.deepEqual(
+    withoutIgnoredFacts(declared, ['policy.roleOrder']),
+    withoutIgnoredFacts(dumped, ['policy.roleOrder']),
+    'role order is excluded when policy.roleOrder is ignored',
+  );
+  assert.notDeepEqual(
+    withoutIgnoredFacts(withRoles(['reader']), ['policy.roleOrder']),
+    withoutIgnoredFacts(withRoles(['auditor', 'reader']), ['policy.roleOrder']),
+    'role membership is still compared when policy.roleOrder is ignored',
+  );
+  assert.equal(
+    withoutIgnoredFacts(declared, []),
+    declared,
+    'no ignore returns the model unchanged with its original role order',
+  );
 });
 
 /**
@@ -514,7 +572,7 @@ test('the partition and refused-form scenes pin their plan and import facts with
 function assertOnlyLoadBearingSetupSql(): void {
   const expectedSetupSql: Record<string, string> = {
     'alter-policy-in-place':
-      "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'alter_policy_reader') THEN EXECUTE 'CREATE ROLE alter_policy_reader'; END IF; END $do$;",
+      "DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'alter_policy_auditor') THEN EXECUTE 'CREATE ROLE alter_policy_auditor'; END IF; END $do$;\nDO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'alter_policy_reader') THEN EXECUTE 'CREATE ROLE alter_policy_reader'; END IF; END $do$;",
     'column-attributes':
       'CREATE SCHEMA app;\nCREATE COLLATION app."User_C" (provider = libc, locale = \'C\');',
     'constraint-backed-index-comments':
@@ -522,7 +580,7 @@ function assertOnlyLoadBearingSetupSql(): void {
     'exclusion-constraint-round-trip':
       'CREATE EXTENSION IF NOT EXISTS pg_trgm;\nCREATE EXTENSION IF NOT EXISTS btree_gist;',
     'extension-member-filter':
-      "CREATE EXTENSION IF NOT EXISTS pg_buffercache WITH SCHEMA public;\nCREATE TABLE public.extension_member_table (id integer NOT NULL, label text NOT NULL, CONSTRAINT extension_member_table_pkey PRIMARY KEY (id), CONSTRAINT extension_member_table_label_check CHECK (label <> ''));\nCREATE INDEX extension_member_table_label_idx ON public.extension_member_table (label);\nCREATE SEQUENCE public.extension_member_sequence;\nCREATE FUNCTION public.extension_member_trigger_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\nCREATE TRIGGER extension_member_trigger BEFORE INSERT ON public.extension_member_table FOR EACH ROW EXECUTE FUNCTION public.extension_member_trigger_fn();\nCREATE VIEW public.extension_member_view AS SELECT id, label FROM public.extension_member_table;\nCREATE RULE extension_member_rule AS ON INSERT TO public.extension_member_view DO INSTEAD NOTHING;\nALTER EXTENSION pg_buffercache ADD TABLE public.extension_member_table;\nALTER EXTENSION pg_buffercache ADD SEQUENCE public.extension_member_sequence;\nALTER EXTENSION pg_buffercache ADD VIEW public.extension_member_view;\nALTER EXTENSION pg_buffercache ADD FUNCTION public.extension_member_trigger_fn();",
+      "CREATE EXTENSION IF NOT EXISTS pg_buffercache WITH SCHEMA public;\nCREATE TABLE public.extension_member_table (id integer NOT NULL, label text NOT NULL, CONSTRAINT extension_member_table_pkey PRIMARY KEY (id), CONSTRAINT extension_member_table_label_check CHECK (label <> ''));\nCREATE INDEX extension_member_table_label_idx ON public.extension_member_table (label);\nCREATE SEQUENCE public.extension_member_sequence;\nCREATE FUNCTION public.extension_member_trigger_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\nCREATE TRIGGER extension_member_trigger BEFORE INSERT ON public.extension_member_table FOR EACH ROW EXECUTE FUNCTION public.extension_member_trigger_fn();\nCREATE VIEW public.extension_member_view AS SELECT id, label FROM public.extension_member_table;\nCREATE RULE extension_member_rule AS ON INSERT TO public.extension_member_view DO INSTEAD NOTHING;\nALTER EXTENSION pg_buffercache ADD TABLE public.extension_member_table;\nCREATE POLICY extension_member_policy ON public.extension_member_table USING (id > 0);\nALTER EXTENSION pg_buffercache ADD SEQUENCE public.extension_member_sequence;\nALTER EXTENSION pg_buffercache ADD VIEW public.extension_member_view;\nALTER EXTENSION pg_buffercache ADD FUNCTION public.extension_member_trigger_fn();",
     'inherits-refusal':
       'CREATE TABLE public.inh_parent (id integer);\nCREATE TABLE public.inh_child (payload text) INHERITS (public.inh_parent);',
     'introspection-flags':
@@ -1390,10 +1448,12 @@ function withoutExpectedUnsupportedForms(
 
 /**
  * A copy of `model` with the scene's excluded facts removed. The catalog reports typed view
- * output columns and dependency facts that a dump import cannot reproduce, and routine owners
- * and ACLs a `--no-owner --no-privileges` dump does not carry; a scene that declares
- * `introspectionIgnore` makes no `matches-import` parity claim for those named facts, so both
- * sides are normalized before the comparison. Every other field stays byte-identical.
+ * output columns and dependency facts that a dump import cannot reproduce, routine owners and
+ * ACLs a `--no-owner --no-privileges` dump does not carry, and policy role order a `pg_dump`
+ * round trip cannot reproduce; a scene that declares `introspectionIgnore` makes no
+ * `matches-import` parity claim for those named facts, so both sides are normalized before the
+ * comparison. For `policy.roleOrder` the policy role lists are sorted so membership still
+ * compares and only order is excluded. Every other field stays byte-identical.
  */
 function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[]): Model {
   if (ignore.length === 0) return model;
@@ -1409,8 +1469,18 @@ function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[
     if (ignore.includes('routine.privileges')) delete normalized.privileges;
     return normalized;
   });
+  const tables = ignore.includes('policy.roleOrder')
+    ? model.tables.map((table) => ({
+        ...table,
+        policies: table.policies.map((policy) => ({
+          ...policy,
+          roles: [...policy.roles].sort(),
+        })),
+      }))
+    : model.tables;
   return {
     ...model,
+    tables,
     views,
     ...(routines === undefined ? {} : { routines }),
   };
@@ -1421,7 +1491,7 @@ function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[
  * the seam type. The read runs against the migrated database; `matches-import` requires no
  * diagnostics, an empty `diff` against the applied dump's import, and a model deep-equal to
  * that import — the order-significant guard — while `flags` pins the diagnostics list exactly.
- * `ignore` names the view facts the scene excludes from that parity, before either comparison.
+ * `ignore` names the facts the scene excludes from that parity, before either comparison.
  */
 async function assertIntrospection(
   appliedUrl: string,

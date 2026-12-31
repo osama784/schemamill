@@ -513,12 +513,16 @@ export type SceneIntrospection =
 
 /**
  * A fact a scene deliberately excludes from `matches-import`: the catalog reports typed view
- * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)), and routine owners and ACLs that a
- * `--no-owner --no-privileges` dump does not carry. Both sides are normalized before the
- * deep-equality, so no parity is claimed for the named facts.
+ * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)), routine owners and ACLs that a
+ * `--no-owner --no-privileges` dump does not carry, and policy role order that a `pg_dump`
+ * round trip cannot reproduce — the catalog reports `polroles` order while `pg_dump` emits the
+ * `TO` list through an unordered `pg_roles` subquery. Both sides are normalized before the
+ * deep-equality, so no parity is claimed for the named facts; for `policy.roleOrder` both sides'
+ * policy role lists are sorted first, so role membership is still compared and only order is
+ * excluded.
  */
 export type IntrospectionIgnore =
-  'view.columns' | 'view.dependsOn' | 'routine.owner' | 'routine.privileges';
+  'view.columns' | 'view.dependsOn' | 'routine.owner' | 'routine.privileges' | 'policy.roleOrder';
 
 /**
  * A refused source form a scene expects a dump to preserve on both sides of the round trip.
@@ -600,10 +604,14 @@ export interface LiveScene {
    */
   readonly introspection?: SceneIntrospection;
   /**
-   * View facts this scene deliberately excludes from `matches-import` parity. The catalog reports
-   * typed output columns and dependency facts that a dump import cannot reproduce, so the named
-   * fields are normalized out of both models before the deep-equality. A scene that declares an
-   * ignore therefore makes no parity claim for that field; it does not weaken any other check.
+   * Catalog facts this scene deliberately excludes from `matches-import` parity: typed view
+   * output columns and dependency facts a dump import cannot reproduce, routine owners and ACLs
+   * a `--no-owner --no-privileges` dump does not carry, and policy role order a `pg_dump` round
+   * trip cannot reproduce (`polroles` order versus the dump's unordered `pg_roles` subquery). The
+   * named facts are normalized out of both models before the deep-equality; for
+   * `policy.roleOrder` the role lists are sorted so membership is still compared. A scene that
+   * declares an ignore therefore makes no parity claim for that fact; it does not weaken any
+   * other check.
    */
   readonly introspectionIgnore?: readonly IntrospectionIgnore[];
 }
@@ -8627,14 +8635,15 @@ const extensionRoundTripScene = (): LiveScene => {
 
 /**
  * The extension-member scene: `pg_buffercache` is installed in `public` and a table with its
- * primary key and check constraint, a standalone index, a sequence, a trigger function, a
- * trigger, a view, and a rule are added to it with `ALTER EXTENSION … ADD`. PostgreSQL records
- * an own `deptype = 'e'` row only for the table, sequence, view, and function; the constraints,
- * index, trigger, and rule are member-owned child rows with no own `'e'` row. Both models are
- * empty, so the round trip's dumps omit every member (a normal dump never emits extension
- * members) and both imports model only the `pg_buffercache` extension in `public`; the
- * `matches-import` introspection assertion proves the catalog read drops every member and child
- * row and agrees with the applied dump's import.
+ * primary key, check constraint, and a policy, a standalone index, a sequence, a trigger
+ * function, a trigger, a view, and a rule are added to it with `ALTER EXTENSION … ADD`. The
+ * policy is created on the extension-owned table without its own membership row. PostgreSQL
+ * records an own `deptype = 'e'` row only for the table, sequence, view, and function; the
+ * constraints, index, trigger, rule, and policy are member-owned child rows with no own `'e'`
+ * row. Both models are empty, so the round trip's dumps omit every member (a normal dump never
+ * emits extension members) and both imports model only the `pg_buffercache` extension in
+ * `public`; the `matches-import` introspection assertion proves the catalog read drops every
+ * member, child row, and policy on a member relation and agrees with the applied dump's import.
  */
 const extensionMemberFilterScene = (): LiveScene => {
   const setupSql = [
@@ -8647,6 +8656,7 @@ const extensionMemberFilterScene = (): LiveScene => {
     'CREATE VIEW public.extension_member_view AS SELECT id, label FROM public.extension_member_table;',
     'CREATE RULE extension_member_rule AS ON INSERT TO public.extension_member_view DO INSTEAD NOTHING;',
     'ALTER EXTENSION pg_buffercache ADD TABLE public.extension_member_table;',
+    'CREATE POLICY extension_member_policy ON public.extension_member_table USING (id > 0);',
     'ALTER EXTENSION pg_buffercache ADD SEQUENCE public.extension_member_sequence;',
     'ALTER EXTENSION pg_buffercache ADD VIEW public.extension_member_view;',
     'ALTER EXTENSION pg_buffercache ADD FUNCTION public.extension_member_trigger_fn();',
@@ -8683,6 +8693,11 @@ const extensionMemberFilterScene = (): LiveScene => {
       description: `the ${subject} physically holds the member trigger function`,
       sql: "select to_regprocedure('public.extension_member_trigger_fn()') is not null",
       expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member table's policy`,
+      sql: "select count(*) from pg_catalog.pg_policy where polrelid = 'public.extension_member_table'::regclass and polname = 'extension_member_policy'",
+      expected: '1',
     },
     {
       description: `the ${subject} has one own 'e' row for the member table`,
@@ -8738,6 +8753,14 @@ const extensionMemberFilterScene = (): LiveScene => {
       sql: extensionMemberCount(
         'pg_rewrite',
         "(select oid from pg_catalog.pg_rewrite where ev_class = 'public.extension_member_view'::regclass and rulename = 'extension_member_rule')",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's policy`,
+      sql: extensionMemberCount(
+        'pg_policy',
+        "(select oid from pg_catalog.pg_policy where polrelid = 'public.extension_member_table'::regclass and polname = 'extension_member_policy')",
       ),
       expected: '0',
     },
@@ -9621,10 +9644,10 @@ const unnamedNotNullOccupancyScene = (): LiveScene => {
 /**
  * Row-level-security round trip. The baseline has two policies and RLS enabled but not forced;
  * the target changes one policy, removes the other, adds a third, and flips both state bits. All
- * policies are `PUBLIC`, so the scene needs no database roles. Catalog introspection is deferred
- * (see the plan's `Deferred`): the scene deliberately declares no `introspection`, and its parity
- * evidence is the harness's unconditional cross-import full-model diff, backed by the raw-SQL
- * `pg_policy`/`pg_class` checks and the import checks on both dumps.
+ * policies are `PUBLIC`, so the scene needs no database roles. Its `introspection` assertion is
+ * `matches-import`: the catalog read returns the target's policies and RLS bits and deep-equals
+ * the applied dump's import, backed by the raw-SQL `pg_policy`/`pg_class` checks and the import
+ * checks on both dumps.
  */
 const rowLevelSecurityScene = (): LiveScene => {
   const id = column('id', { type: 'integer' });
@@ -9759,30 +9782,40 @@ const rowLevelSecurityScene = (): LiveScene => {
         },
       },
     ],
+    introspection: { assert: 'matches-import' },
   };
 };
 
 /**
- * In-place `ALTER POLICY` round trip. The baseline's named-role policy gains PUBLIC roles and a new
- * USING expression while its name, command, permissive flag, WITH CHECK and RLS bits stay put, so
- * the diff is one in-place step with no default-deny window. Its primary discriminator is the
- * rendered SQL: `ALTER POLICY` for the named policy and no `DROP POLICY`/`CREATE POLICY` for it.
- * The catalog then proves the same `pg_policy` row before and after in the one applied database —
- * the captured OID is unchanged while `polroles` and both `pg_get_expr` values match the target
- * build's — so a no-op cannot pass. Catalog policy introspection is still deferred: no
- * `introspection` is declared. The modeled subset has no version floor (PG13+).
+ * In-place `ALTER POLICY` round trip. The baseline's single-role policy gains a second named role
+ * and a new USING expression while its name, command, permissive flag, WITH CHECK and RLS bits
+ * stay put, so the diff is one in-place step with no default-deny window. Its primary
+ * discriminator is the rendered SQL: `ALTER POLICY` for the named policy and no
+ * `DROP POLICY`/`CREATE POLICY` for it. The catalog then proves the same `pg_policy` row before
+ * and after in the one applied database — the captured OID is unchanged while `polroles` and both
+ * `pg_get_expr` values match the target build's — so a no-op cannot pass. The target roles are
+ * declared `alter_policy_reader, alter_policy_auditor` while `setupSql` creates the auditor role
+ * before the reader, so role OID order differs from declared order and an OID-sorted read would
+ * fail the raw catalog checks (`roleNamesSql` with `WITH ORDINALITY` and the captured
+ * `polroles::text` pin `alter_policy_reader,alter_policy_auditor` against auditor-first role
+ * creation). `pg_dump` emits the `TO` list through an unordered `pg_roles` subselect, so a dump
+ * import preserves the dump text order rather than `polroles` order; the scene therefore declares
+ * `introspectionIgnore: ['policy.roleOrder']` and its import check compares role membership
+ * order-insensitively. The modeled subset has no version floor (PG13+).
  */
 const alterPolicyInPlaceScene = (): LiveScene => {
   const tableName = 'accounts';
   const policyName = 'reader_policy';
   const roleName = 'alter_policy_reader';
+  const auditorRoleName = 'alter_policy_auditor';
   const relation = `public.${tableName}`;
   const policyWhere = `polrelid = '${relation}'::regclass and polname = '${policyName}'`;
   const oidSql = `select oid::text from pg_catalog.pg_policy where ${policyWhere}`;
   const nameSql = `select polname from pg_catalog.pg_policy where ${policyWhere}`;
   const rolesSql = `select polroles::text from pg_catalog.pg_policy where ${policyWhere}`;
-  const publicRolesSql =
-    `select case when polroles = '{0}'::oid[] then 't' else 'f' end` +
+  const roleNamesSql =
+    `select coalesce((select string_agg(pg_catalog.pg_get_userbyid(r), ',' order by ord)` +
+    ` from unnest(polroles) with ordinality as t(r, ord)), '')` +
     ` from pg_catalog.pg_policy where ${policyWhere}`;
   const namedRolesSql =
     `select case when polroles <> '{0}'::oid[] then 't' else 'f' end` +
@@ -9791,6 +9824,9 @@ const alterPolicyInPlaceScene = (): LiveScene => {
   const withCheckSql =
     `select pg_catalog.pg_get_expr(polwithcheck, polrelid)` +
     ` from pg_catalog.pg_policy where ${policyWhere}`;
+  const roleSetup = (role: string): string =>
+    'DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = ' +
+    `'${role}') THEN EXECUTE 'CREATE ROLE ${role}'; END IF; END $do$;`;
 
   const policy: Policy = {
     name: policyName,
@@ -9810,7 +9846,7 @@ const alterPolicyInPlaceScene = (): LiveScene => {
   const target = model(
     table(tableName, {
       columns: [column('id', { type: 'integer' })],
-      policies: [{ ...policy, roles: [], using: 'id > 1' }],
+      policies: [{ ...policy, roles: [roleName, auditorRoleName], using: 'id > 1' }],
       rowLevelSecurity: { enabled: true, forced: false },
     }),
   );
@@ -9819,9 +9855,7 @@ const alterPolicyInPlaceScene = (): LiveScene => {
     name: 'alter-policy-in-place',
     baseline,
     target,
-    setupSql:
-      'DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = ' +
-      `'${roleName}') THEN EXECUTE 'CREATE ROLE ${roleName}'; END IF; END $do$;`,
+    setupSql: [roleSetup(auditorRoleName), roleSetup(roleName)].join('\n'),
     baselineChecks: [
       {
         description: 'capture the policy OID before the migration',
@@ -9834,6 +9868,11 @@ const alterPolicyInPlaceScene = (): LiveScene => {
         expected: 't',
       },
       {
+        description: 'the baseline policy carries exactly the reader role',
+        sql: roleNamesSql,
+        expected: roleName,
+      },
+      {
         description: 'the baseline enables RLS without forcing it',
         sql: rowSecurityFlagsOf(tableName),
         expected: 't|f',
@@ -9844,6 +9883,11 @@ const alterPolicyInPlaceScene = (): LiveScene => {
         description: 'capture the target roles, USING, and WITH CHECK from the target database',
         sql: rolesSql,
         captureAs: 'targetRoles',
+      },
+      {
+        description: 'the target policy carries the declared multi-role order',
+        sql: roleNamesSql,
+        expected: `${roleName},${auditorRoleName}`,
       },
       {
         description: 'capture the target USING expression',
@@ -9882,6 +9926,9 @@ const alterPolicyInPlaceScene = (): LiveScene => {
           if (!sql.includes(`ALTER POLICY ${policyName} ON ${relation}`)) {
             return `no in-place ALTER POLICY: ${sql}`;
           }
+          if (!sql.includes(`TO ${roleName}, ${auditorRoleName}`)) {
+            return `the ALTER POLICY does not carry the declared role order: ${sql}`;
+          }
           if (new RegExp(`DROP\\s+POLICY\\s+${policyName}\\b`, 'i').test(sql)) {
             return `DROP POLICY rendered: ${sql}`;
           }
@@ -9904,9 +9951,14 @@ const alterPolicyInPlaceScene = (): LiveScene => {
         expected: policyName,
       },
       {
-        description: 'the migrated policy carries the target roles',
-        sql: publicRolesSql,
+        description: 'the migrated policy carries the target named roles',
+        sql: namedRolesSql,
         expected: 't',
+      },
+      {
+        description: 'the migrated policy carries the declared multi-role order',
+        sql: roleNamesSql,
+        expected: `${roleName},${auditorRoleName}`,
       },
       {
         description: 'the migrated policy carries the exact target role list',
@@ -9939,13 +9991,17 @@ const alterPolicyInPlaceScene = (): LiveScene => {
           const policies = entry.policies;
           if (policies.length !== 1) return `${source}: policies: ${JSON.stringify(policies)}`;
           const found = policies[0];
+          // pg_dump emits a policy's TO list through an unordered pg_roles subselect, so the
+          // imported role order is arbitrary; compare exact membership, not order.
+          const importedRoles = [...(found?.roles ?? [])].sort().join(',');
+          const expectedRoles = [roleName, auditorRoleName].sort().join(',');
           // pg_get_expr deparses the clause with its own parens and pg_dump writes
           // `USING ((id > 1))`; the importer strips exactly one paren pair.
           if (
             found?.name !== policyName ||
             found.command !== 'all' ||
             found.permissive !== true ||
-            found.roles.length !== 0 ||
+            importedRoles !== expectedRoles ||
             found.using !== '(id > 1)' ||
             found.withCheck !== '(id < 100)'
           ) {
@@ -9978,6 +10034,8 @@ const alterPolicyInPlaceScene = (): LiveScene => {
         },
       },
     ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['policy.roleOrder'],
   };
 };
 
