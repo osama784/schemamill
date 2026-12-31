@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
 ### Added
 
 - **RLS policies and enablement introspect from the live catalog** — the catalog read now carries `pg_class.relrowsecurity`/`relforcerowsecurity` onto `Table.rowLevelSecurity` (absent when both false) and reads a `policies` section from `pg_policy` onto `Table.policies` through `canonicalPolicies`, with `command` mapped from `polcmd`, `permissive` from `polpermissive`, roles in `polroles` array order (OID `0` as `PUBLIC`, with `PUBLIC` anywhere collapsing to the empty list and repeated names keeping their first occurrence), and `using`/`withCheck` from `pg_get_expr` normalized with `normalizeSourceText` and no parenthesis rewriting. The SQL reads ordinary, non-partitioned, non-extension relations and non-extension policy rows; unknown or partitioned relations, duplicate policy names, unknown commands, malformed fields, empty roles, and empty or whitespace-only clauses throw as contract drift. The `row-level-security` and `extension-member-filter` scenes assert `matches-import`; `alter-policy-in-place` (a named multi-role target declared against the opposite role-creation order) asserts it with policy role order excluded (`policy.roleOrder`, because `pg_dump` emits the `TO` list from an unordered `pg_roles` subquery) while its raw catalog checks pin the declared `polroles` order; dump import and catalog introspection deep-equal on the modeled shapes except policy role order across a dump. [ADR 0066](docs/adr/0066-rls-catalog-introspection.md) records the decision and resolves ADR 0046's named catalog-introspection residual without editing accepted ADRs ([#355](https://github.com/osama784/schemamill/issues/355)).
