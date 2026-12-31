@@ -513,12 +513,16 @@ export type SceneIntrospection =
 
 /**
  * A fact a scene deliberately excludes from `matches-import`: the catalog reports typed view
- * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)), and routine owners and ACLs that a
- * `--no-owner --no-privileges` dump does not carry. Both sides are normalized before the
- * deep-equality, so no parity is claimed for the named facts.
+ * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)), routine owners and ACLs that a
+ * `--no-owner --no-privileges` dump does not carry, and policy role order that a `pg_dump`
+ * round trip cannot reproduce — the catalog reports `polroles` order while `pg_dump` emits the
+ * `TO` list through an unordered `pg_roles` subquery. Both sides are normalized before the
+ * deep-equality, so no parity is claimed for the named facts; for `policy.roleOrder` both sides'
+ * policy role lists are sorted first, so role membership is still compared and only order is
+ * excluded.
  */
 export type IntrospectionIgnore =
-  'view.columns' | 'view.dependsOn' | 'routine.owner' | 'routine.privileges';
+  'view.columns' | 'view.dependsOn' | 'routine.owner' | 'routine.privileges' | 'policy.roleOrder';
 
 /**
  * A refused source form a scene expects a dump to preserve on both sides of the round trip.
@@ -600,10 +604,14 @@ export interface LiveScene {
    */
   readonly introspection?: SceneIntrospection;
   /**
-   * View facts this scene deliberately excludes from `matches-import` parity. The catalog reports
-   * typed output columns and dependency facts that a dump import cannot reproduce, so the named
-   * fields are normalized out of both models before the deep-equality. A scene that declares an
-   * ignore therefore makes no parity claim for that field; it does not weaken any other check.
+   * Catalog facts this scene deliberately excludes from `matches-import` parity: typed view
+   * output columns and dependency facts a dump import cannot reproduce, routine owners and ACLs
+   * a `--no-owner --no-privileges` dump does not carry, and policy role order a `pg_dump` round
+   * trip cannot reproduce (`polroles` order versus the dump's unordered `pg_roles` subquery). The
+   * named facts are normalized out of both models before the deep-equality; for
+   * `policy.roleOrder` the role lists are sorted so membership is still compared. A scene that
+   * declares an ignore therefore makes no parity claim for that fact; it does not weaken any
+   * other check.
    */
   readonly introspectionIgnore?: readonly IntrospectionIgnore[];
 }
@@ -9788,8 +9796,12 @@ const rowLevelSecurityScene = (): LiveScene => {
  * `pg_get_expr` values match the target build's — so a no-op cannot pass. The target roles are
  * declared `alter_policy_reader, alter_policy_auditor` while `setupSql` creates the auditor role
  * before the reader, so role OID order differs from declared order and an OID-sorted read would
- * fail the `matches-import` introspection assertion and the exact-order import check. The
- * modeled subset has no version floor (PG13+).
+ * fail the raw catalog checks (`roleNamesSql` with `WITH ORDINALITY` and the captured
+ * `polroles::text` pin `alter_policy_reader,alter_policy_auditor` against auditor-first role
+ * creation). `pg_dump` emits the `TO` list through an unordered `pg_roles` subselect, so a dump
+ * import preserves the dump text order rather than `polroles` order; the scene therefore declares
+ * `introspectionIgnore: ['policy.roleOrder']` and its import check compares role membership
+ * order-insensitively. The modeled subset has no version floor (PG13+).
  */
 const alterPolicyInPlaceScene = (): LiveScene => {
   const tableName = 'accounts';
@@ -9979,13 +9991,17 @@ const alterPolicyInPlaceScene = (): LiveScene => {
           const policies = entry.policies;
           if (policies.length !== 1) return `${source}: policies: ${JSON.stringify(policies)}`;
           const found = policies[0];
+          // pg_dump emits a policy's TO list through an unordered pg_roles subselect, so the
+          // imported role order is arbitrary; compare exact membership, not order.
+          const importedRoles = [...(found?.roles ?? [])].sort().join(',');
+          const expectedRoles = [roleName, auditorRoleName].sort().join(',');
           // pg_get_expr deparses the clause with its own parens and pg_dump writes
           // `USING ((id > 1))`; the importer strips exactly one paren pair.
           if (
             found?.name !== policyName ||
             found.command !== 'all' ||
             found.permissive !== true ||
-            found.roles.join(',') !== `${roleName},${auditorRoleName}` ||
+            importedRoles !== expectedRoles ||
             found.using !== '(id > 1)' ||
             found.withCheck !== '(id < 100)'
           ) {
@@ -10019,6 +10035,7 @@ const alterPolicyInPlaceScene = (): LiveScene => {
       },
     ],
     introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['policy.roleOrder'],
   };
 };
 

@@ -280,8 +280,9 @@ test('the row-level-security scene plans same-phase policies and asserts catalog
  * runs on every `pnpm test` run without a live URL: the scene exists with no floor, the rewrite is
  * one in-place step, its SQL is an ALTER POLICY with every modeled clause and the declared
  * multi-role order and no drop or create for the named policy, the catalog checks name the
- * OID/role/expression facts, the scene asserts `matches-import` introspection, and the two dumps
- * carry both per-source and cross-import checks. The catalog values themselves need a live URL.
+ * OID/role/expression facts, the scene asserts `matches-import` introspection with policy role
+ * order excluded, and the two dumps carry both per-source and cross-import checks. The catalog
+ * values themselves need a live URL.
  */
 test('the alter-policy-in-place scene pins the in-place multi-role SQL discriminator', () => {
   const scene = scenes.find((candidate) => candidate.name === 'alter-policy-in-place');
@@ -291,6 +292,11 @@ test('the alter-policy-in-place scene pins the in-place multi-role SQL discrimin
     scene.introspection,
     { assert: 'matches-import' },
     'catalog policy introspection matches the applied dump import',
+  );
+  assert.deepEqual(
+    scene.introspectionIgnore,
+    ['policy.roleOrder'],
+    'pg_dump emits the TO list from an unordered pg_roles subquery, so policy role order is excluded from dump parity',
   );
 
   const planned = plan(scene.baseline, scene.target);
@@ -369,6 +375,48 @@ test('the alter-policy-in-place scene pins the in-place multi-role SQL discrimin
   assert.ok((scene.planChecks ?? []).length > 0, 'the scene pins the plan discriminator');
   assert.ok((scene.importChecks ?? []).length > 0, 'the scene pins each dump import');
   assert.ok((scene.crossImportChecks ?? []).length > 0, 'the scene compares both imports');
+});
+
+/**
+ * The `policy.roleOrder` ignore normalizes only policy role order: two models that differ solely
+ * in role order deep-equal after normalization, a different role membership still differs, and
+ * an empty ignore returns the model unchanged with its original order.
+ */
+test('withoutIgnoredFacts excludes only policy role order for policy.roleOrder', () => {
+  const withRoles = (roles: readonly string[]): Model => ({
+    tables: [
+      {
+        schema: 'public',
+        name: 'accounts',
+        columns: [],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [{ name: 'reader_policy', command: 'all', permissive: true, roles }],
+      },
+    ],
+    sequences: [],
+    views: [],
+    extensions: [],
+  });
+  const declared = withRoles(['alter_policy_reader', 'alter_policy_auditor']);
+  const dumped = withRoles(['alter_policy_auditor', 'alter_policy_reader']);
+  assert.deepEqual(
+    withoutIgnoredFacts(declared, ['policy.roleOrder']),
+    withoutIgnoredFacts(dumped, ['policy.roleOrder']),
+    'role order is excluded when policy.roleOrder is ignored',
+  );
+  assert.notDeepEqual(
+    withoutIgnoredFacts(withRoles(['reader']), ['policy.roleOrder']),
+    withoutIgnoredFacts(withRoles(['auditor', 'reader']), ['policy.roleOrder']),
+    'role membership is still compared when policy.roleOrder is ignored',
+  );
+  assert.equal(
+    withoutIgnoredFacts(declared, []),
+    declared,
+    'no ignore returns the model unchanged with its original role order',
+  );
 });
 
 /**
@@ -1400,10 +1448,12 @@ function withoutExpectedUnsupportedForms(
 
 /**
  * A copy of `model` with the scene's excluded facts removed. The catalog reports typed view
- * output columns and dependency facts that a dump import cannot reproduce, and routine owners
- * and ACLs a `--no-owner --no-privileges` dump does not carry; a scene that declares
- * `introspectionIgnore` makes no `matches-import` parity claim for those named facts, so both
- * sides are normalized before the comparison. Every other field stays byte-identical.
+ * output columns and dependency facts that a dump import cannot reproduce, routine owners and
+ * ACLs a `--no-owner --no-privileges` dump does not carry, and policy role order a `pg_dump`
+ * round trip cannot reproduce; a scene that declares `introspectionIgnore` makes no
+ * `matches-import` parity claim for those named facts, so both sides are normalized before the
+ * comparison. For `policy.roleOrder` the policy role lists are sorted so membership still
+ * compares and only order is excluded. Every other field stays byte-identical.
  */
 function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[]): Model {
   if (ignore.length === 0) return model;
@@ -1419,8 +1469,18 @@ function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[
     if (ignore.includes('routine.privileges')) delete normalized.privileges;
     return normalized;
   });
+  const tables = ignore.includes('policy.roleOrder')
+    ? model.tables.map((table) => ({
+        ...table,
+        policies: table.policies.map((policy) => ({
+          ...policy,
+          roles: [...policy.roles].sort(),
+        })),
+      }))
+    : model.tables;
   return {
     ...model,
+    tables,
     views,
     ...(routines === undefined ? {} : { routines }),
   };
@@ -1431,7 +1491,7 @@ function withoutIgnoredFacts(model: Model, ignore: readonly IntrospectionIgnore[
  * the seam type. The read runs against the migrated database; `matches-import` requires no
  * diagnostics, an empty `diff` against the applied dump's import, and a model deep-equal to
  * that import — the order-significant guard — while `flags` pins the diagnostics list exactly.
- * `ignore` names the view facts the scene excludes from that parity, before either comparison.
+ * `ignore` names the facts the scene excludes from that parity, before either comparison.
  */
 async function assertIntrospection(
   appliedUrl: string,
