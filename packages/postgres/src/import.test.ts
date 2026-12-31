@@ -5830,7 +5830,7 @@ test('skips a materialized view index outside the minimal envelope', async () =>
   ]);
 });
 
-test('leaves a comment on a materialized view index flagged and deferred', async () => {
+test('resolves a comment on a materialized-view index onto Index.comment', async () => {
   const dump = [
     `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
     `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
@@ -5839,7 +5839,8 @@ test('leaves a comment on a materialized view index flagged and deferred', async
 
   const { model, diagnostics } = await importDump(dump);
 
-  // `findCommentedIndex` reaches table drafts only (#146): the index imports, the comment drops.
+  // The comment resolves by the stored name at comment time, then canonicalization strips the
+  // synthesized name and keeps the comment.
   assert.deepEqual(model.views, [
     {
       schema: 'app',
@@ -5847,16 +5848,178 @@ test('leaves a comment on a materialized view index flagged and deferred', async
       materialized: true,
       definition: 'SELECT 1 AS a',
       columns: [{ name: 'a', type: '' }],
+      indexes: [{ unique: false, columns: ['a'], comment: 'note' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), []);
+});
+
+test('resolves a comment on an unnamed materialized-view index by its synthesized name', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'note';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ unique: false, columns: ['a'], comment: 'note' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), []);
+});
+
+test('keeps a custom named materialized-view index name and its comment', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_named_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_named_idx IS 'named';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ name: 'mv_named_idx', unique: false, columns: ['a'], comment: 'named' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), []);
+});
+
+test('takes the last comment on a materialized-view index and clears it on NULL or empty', async () => {
+  const lastWinsDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'first';`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'second';`,
+  ].join('\n');
+
+  const lastWins = await importDump(lastWinsDump);
+  assert.deepEqual(lastWins.diagnostics.map(describeDiagnostic), []);
+  assert.deepEqual(lastWins.model.views[0]?.indexes, [
+    { unique: false, columns: ['a'], comment: 'second' },
+  ]);
+
+  const clearDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'x';`,
+    `COMMENT ON INDEX app.mv_a_idx IS NULL;`,
+  ].join('\n');
+
+  const cleared = await importDump(clearDump);
+  assert.deepEqual(cleared.diagnostics.map(describeDiagnostic), []);
+  const clearedIndex = cleared.model.views[0]?.indexes?.[0];
+  assert.ok(clearedIndex !== undefined, 'the materialized-view index is imported');
+  assert.equal('comment' in clearedIndex, false);
+
+  const emptyClearDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'x';`,
+    `COMMENT ON INDEX app.mv_a_idx IS '';`,
+  ].join('\n');
+
+  const emptyCleared = await importDump(emptyClearDump);
+  assert.deepEqual(emptyCleared.diagnostics.map(describeDiagnostic), []);
+  const emptyClearedIndex = emptyCleared.model.views[0]?.indexes?.[0];
+  assert.ok(emptyClearedIndex !== undefined, 'the materialized-view index is imported');
+  assert.equal('comment' in emptyClearedIndex, false);
+});
+
+test('drops a materialized-view index comment with a repeated CREATE MATERIALIZED VIEW', async () => {
+  const replacedDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'gone';`,
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 2 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+  ].join('\n');
+
+  const replaced = await importDump(replacedDump);
+  assert.deepEqual(replaced.diagnostics.map(describeDiagnostic), []);
+  assert.deepEqual(replaced.model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 2 AS a',
+      columns: [{ name: 'a', type: '' }],
       indexes: [{ unique: false, columns: ['a'] }],
     },
   ]);
-  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+
+  const keptDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 2 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'kept';`,
+  ].join('\n');
+
+  const kept = await importDump(keptDump);
+  assert.deepEqual(kept.diagnostics.map(describeDiagnostic), []);
+  assert.deepEqual(kept.model.views[0]?.indexes, [
+    { unique: false, columns: ['a'], comment: 'kept' },
+  ]);
+});
+
+test('flags unresolved and cross-schema index comments and resolves a shared name to the table index', async () => {
+  const missing = await importDump(`COMMENT ON INDEX app.missing IS 'x';`);
+  assert.deepEqual(missing.diagnostics.map(describeDiagnostic), [
     {
       kind: 'flag',
       code: 'unsupported-attribute',
-      object: 'app.mv_a_idx',
-      message: 'dropped comment from app.mv_a_idx',
+      object: 'app.missing',
+      message: 'dropped comment from app.missing',
     },
+  ]);
+
+  const crossSchema = await importDump(
+    [
+      `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+      `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+      `COMMENT ON INDEX public.mv_a_idx IS 'x';`,
+    ].join('\n'),
+  );
+  assert.deepEqual(crossSchema.diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.mv_a_idx',
+      message: 'dropped comment from public.mv_a_idx',
+    },
+  ]);
+  assert.deepEqual(crossSchema.model.views[0]?.indexes, [{ unique: false, columns: ['a'] }]);
+
+  const sharedName = await importDump(
+    [
+      `CREATE TABLE app.t (a integer);`,
+      `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+      `CREATE INDEX shared_idx ON app.t USING btree (a);`,
+      `CREATE INDEX shared_idx ON app.mv USING btree (a);`,
+      `COMMENT ON INDEX app.shared_idx IS 'table';`,
+    ].join('\n'),
+  );
+  assert.deepEqual(sharedName.diagnostics.map(describeDiagnostic), []);
+  const table = sharedName.model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+  assert.deepEqual(table.indexes, [
+    { name: 'shared_idx', unique: false, columns: ['a'], comment: 'table' },
+  ]);
+  assert.deepEqual(sharedName.model.views[0]?.indexes, [
+    { name: 'shared_idx', unique: false, columns: ['a'] },
   ]);
 });
 

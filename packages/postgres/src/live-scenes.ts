@@ -7148,6 +7148,86 @@ const matviewIndexRoundTripScene = (): LiveScene => {
   };
 };
 
+/**
+ * The materialized-view index comment round trip: both models are empty; `setupSql` creates the
+ * matview, the server-synthesized-named index, and its comment on both databases. The dump
+ * import resolves the comment by stored name and then canonicalizes the synthesized name back
+ * to unnamed while preserving the comment; `matches-import` compares catalog introspection to
+ * the applied dump's import with the view ignores. Red before the #356 fix (the import dropped
+ * the comment with a flag). `pg_dump` always emits explicit index names, so the
+ * synthesized-lookup branch itself is unit-tested only.
+ */
+const matviewIndexCommentRoundTripScene = (): LiveScene => {
+  const setupSql = [
+    'CREATE MATERIALIZED VIEW public.mv_comment AS SELECT 1 AS id WITH NO DATA;',
+    'CREATE INDEX mv_comment_id_idx ON public.mv_comment (id);',
+    "COMMENT ON INDEX public.mv_comment_id_idx IS 'matview index comment';",
+  ].join('\n');
+  const expectedIndexes: readonly Index[] = [
+    { unique: false, columns: ['id'], comment: 'matview index comment' },
+  ];
+  const matviewChecks = (subject: string): readonly SceneCheck[] => [
+    {
+      description: `the ${subject} holds the commented materialized view`,
+      sql: relationExists('mv_comment'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} holds the matview index`,
+      sql: indexesOf('mv_comment'),
+      expected: 'mv_comment_id_idx',
+    },
+    {
+      description: `the ${subject} stored the matview index comment`,
+      sql: "select coalesce(pg_catalog.obj_description('public.mv_comment_id_idx'::regclass, 'pg_class'), '')",
+      expected: 'matview index comment',
+    },
+  ];
+
+  return {
+    name: 'matview-index-comment-round-trip',
+    baseline: model(),
+    target: model(),
+    setupSql,
+    baselineChecks: matviewChecks('baseline database'),
+    checks: matviewChecks('migrated database'),
+    importChecks: [
+      {
+        description:
+          'both imports carry the single materialized view with its index comment and no related diagnostic',
+        failure: (imported, source) => {
+          const views = imported.model.views;
+          if (
+            views.length !== 1 ||
+            views[0]?.name !== 'mv_comment' ||
+            views[0]?.materialized !== true
+          ) {
+            return `${source}: imported views ${JSON.stringify(
+              views.map((view) => ({ name: view.name, materialized: view.materialized })),
+            )}`;
+          }
+          if (!isDeepStrictEqual(views[0].indexes, expectedIndexes)) {
+            return `${source}: indexes ${JSON.stringify(views[0].indexes)}`;
+          }
+          const offending = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'error' ||
+              diagnostic.message.includes('mv_comment') ||
+              diagnostic.message.startsWith('dropped comment'),
+          );
+          return offending.length === 0
+            ? undefined
+            : `${source}: diagnostics: ${offending
+                .map((diagnostic) => `${diagnostic.kind}: ${diagnostic.message}`)
+                .join('; ')}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
 /** The catalog text of a relation comment: a table, sequence, view, matview, or index. */
 const relationComment = (name: string, schema = 'public'): string =>
   `select obj_description('${schema}.${name}'::regclass)`;
@@ -10717,6 +10797,7 @@ export const scenes: readonly LiveScene[] = [
   unnamedFkRoundTripScene(),
   viewRoundTripScene(),
   matviewIndexRoundTripScene(),
+  matviewIndexCommentRoundTripScene(),
   commentIntrospectionScene(),
   commentRoundTripScene(),
   identityViewCommentsScene(),
