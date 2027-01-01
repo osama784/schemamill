@@ -39,6 +39,20 @@
  * - Lexemes left unterminated at end of input (an unclosed string, quoted identifier, block
  *   comment, or dollar quote) are emitted as an ordinary trailing statement and fall through
  *   to the parser.
+ * - `BEGIN ATOMIC` block tracking is a lexical approximation anchored to a routine head: it
+ *   opens only on a statement whose leading keywords are `CREATE [OR REPLACE] FUNCTION` or
+ *   `CREATE [OR REPLACE] PROCEDURE`, at parenthesis depth 0, after no top-level `RETURN`
+ *   keyword. A top-level `RETURN` is excluded when it follows `FUNCTION`, `PROCEDURE`,
+ *   `RETURNS`, `SETOF`, `SUPPORT`, `SET`, `TO`, `=`, `,`, or `.` (so routine names, procedure
+ *   names, return types, `SUPPORT` names, `SET` option names via the `SET` arm such as
+ *   `SET return TO a`, and `SET` option values such as `SET search_path TO return` or
+ *   `SET work_mem = return` do not suppress block opening); `RETURN` inside parentheses is also
+ *   ignored. Those exclusions cover the identifier positions enumerated here, not the full
+ *   grammar: a `return` identifier in some other top-level routine-head position, or malformed
+ *   input, could still be read as the keyword.
+ *   Inside the block it tracks `CASE`/`END` pairs with the `AS`-alias exclusion, ignores nested
+ *   `BEGIN ATOMIC` tokens (a SQL-standard body holds SQL statements only), and does not
+ *   validate SQL grammar.
  *
  * This module is internal to the package and intentionally not re-exported from `index.ts`,
  * whose exports are the dialect seam; the dump importer will import it directly.
@@ -386,6 +400,50 @@ function scanDump(text: string): RawScan {
   let segmentStart = 0;
   let segmentHasSqlContent = false;
 
+  type StatementHead = 'start' | 'create' | 'or' | 'replace' | 'routine' | 'other';
+  let headState: StatementHead = 'start';
+  let parenDepth = 0;
+  let returnSeen = false;
+  let atomicBlock = false;
+  let caseDepth = 0;
+  let lastToken = '';
+
+  const resetStatementState = (): void => {
+    headState = 'start';
+    parenDepth = 0;
+    returnSeen = false;
+    atomicBlock = false;
+    caseDepth = 0;
+    lastToken = '';
+  };
+
+  const isRoutineHead = (): boolean => headState === 'routine';
+
+  const recordHeadWord = (upper: string): void => {
+    switch (headState) {
+      case 'start':
+        headState = upper === 'CREATE' ? 'create' : 'other';
+        break;
+      case 'create':
+        headState =
+          upper === 'OR'
+            ? 'or'
+            : upper === 'FUNCTION' || upper === 'PROCEDURE'
+              ? 'routine'
+              : 'other';
+        break;
+      case 'or':
+        headState = upper === 'REPLACE' ? 'replace' : 'other';
+        break;
+      case 'replace':
+        headState = upper === 'FUNCTION' || upper === 'PROCEDURE' ? 'routine' : 'other';
+        break;
+      case 'routine':
+      case 'other':
+        break;
+    }
+  };
+
   const closeStatement = (endOffset: number): void => {
     if (segmentHasSqlContent) {
       const raw = text.slice(segmentStart, endOffset);
@@ -418,6 +476,7 @@ function scanDump(text: string): RawScan {
     }
     segmentStart = index;
     segmentHasSqlContent = false;
+    resetStatementState();
   };
 
   while (index < text.length) {
@@ -482,11 +541,6 @@ function scanDump(text: string): RawScan {
     }
 
     // SQL context: split on top-level semicolons, strip meta-commands, isolate COPY blocks.
-    if (character === ';') {
-      closeStatement(index + 1);
-      continue;
-    }
-
     if (character === '\\' && !segmentHasSqlContent && startsLine(text, index)) {
       const name = metaCommandName(text, index);
       diagnostics.push({
@@ -498,6 +552,7 @@ function scanDump(text: string): RawScan {
       index = findLineEnd(text, index);
       segmentStart = index;
       segmentHasSqlContent = false;
+      resetStatementState();
       continue;
     }
 
@@ -511,6 +566,69 @@ function scanDump(text: string): RawScan {
       mode = 'block-comment';
       blockCommentDepth = 1;
       index += 2;
+      continue;
+    }
+
+    if (isIdentifierStart(character) && !isIdentifierCharacter(text[index - 1])) {
+      const word = readWord(text, index)!;
+      const upper = word.toUpperCase();
+      const tokenEnd = index + word.length;
+      const previousToken = lastToken;
+      lastToken = upper;
+      recordHeadWord(upper);
+      if (atomicBlock) {
+        if (previousToken !== 'AS') {
+          if (upper === 'CASE') {
+            caseDepth += 1;
+          } else if (upper === 'END') {
+            if (caseDepth > 0) {
+              caseDepth -= 1;
+            } else {
+              atomicBlock = false;
+            }
+          }
+        }
+      } else if (
+        upper === 'RETURN' &&
+        parenDepth === 0 &&
+        previousToken !== 'FUNCTION' &&
+        previousToken !== 'PROCEDURE' &&
+        previousToken !== 'RETURNS' &&
+        previousToken !== 'SETOF' &&
+        previousToken !== 'SUPPORT' &&
+        previousToken !== 'SET' &&
+        previousToken !== 'TO' &&
+        previousToken !== '=' &&
+        previousToken !== ',' &&
+        previousToken !== '.'
+      ) {
+        returnSeen = true;
+      } else if (upper === 'BEGIN' && isRoutineHead() && parenDepth === 0 && !returnSeen) {
+        const nextStart = skipTrivia(text, tokenEnd, text.length);
+        const nextWord = readWord(text, nextStart);
+        if (nextWord !== null && nextWord.toUpperCase() === 'ATOMIC') {
+          atomicBlock = true;
+          caseDepth = 0;
+        }
+      }
+    } else if (character === '(') {
+      parenDepth += 1;
+      lastToken = character;
+    } else if (character === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      lastToken = character;
+    } else if (!isIdentifierCharacter(character) && !isWhitespace(character)) {
+      lastToken = character;
+    }
+
+    if (character === ';') {
+      if (atomicBlock) {
+        lastToken = ';';
+        segmentHasSqlContent = true;
+        index += 1;
+        continue;
+      }
+      closeStatement(index + 1);
       continue;
     }
 
@@ -539,10 +657,12 @@ function scanDump(text: string): RawScan {
         dollarDelimiter = delimiter;
         mode = 'dollar';
         segmentHasSqlContent = true;
+        lastToken = '$';
         index += delimiter.length;
         continue;
       }
       segmentHasSqlContent = true;
+      lastToken = character;
       index += 1;
       continue;
     }

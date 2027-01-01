@@ -8667,6 +8667,117 @@ test('refuses unmodeled routine, trigger, and rule forms by name and keeps them 
   );
 });
 
+test('refuses multi-statement BEGIN ATOMIC function and procedure bodies by name', async () => {
+  const dump = [
+    `CREATE FUNCTION app.multi() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+    `CREATE PROCEDURE app.multi_proc() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+    `CREATE OR REPLACE FUNCTION app.replaced() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+  ].join('\n');
+  const { model, diagnostics } = await importDump(dump);
+
+  const multiDetail =
+    'SQL-standard body on app.multi() is not represented yet; the routine is marked unsupported';
+  const procDetail =
+    'SQL-standard body on app.multi_proc() is not represented yet; the routine is marked unsupported';
+  const replacedDetail =
+    'SQL-standard body on app.replaced() is not represented yet; the routine is marked unsupported';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.multi()',
+      message: multiDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.multi_proc()',
+      message: procDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.replaced()',
+      message: replacedDetail,
+    },
+  ]);
+
+  const routine = (name: string) => {
+    const found = model.routines?.find((candidate) => candidate.name === name);
+    assert.ok(found, `the ${name} routine imports`);
+    return found;
+  };
+  const multi = routine('multi');
+  assert.equal(multi.kind, 'function');
+  assert.equal(multi.body, '');
+  assert.equal(multi.bodyKind, 'as');
+  assert.equal(multi.language, 'sql');
+  assert.equal(multi.returnType, 'integer');
+  assert.deepEqual(
+    multi.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'sql_body', detail: multiDetail }],
+  );
+  const multiProc = routine('multi_proc');
+  assert.equal(multiProc.kind, 'procedure');
+  assert.equal(multiProc.body, '');
+  assert.equal(multiProc.bodyKind, 'as');
+  assert.equal(multiProc.language, 'sql');
+  assert.equal(multiProc.returnType, undefined);
+  assert.deepEqual(
+    multiProc.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'sql_body', detail: procDetail }],
+  );
+  const replaced = routine('replaced');
+  assert.equal(replaced.replace, true);
+  assert.deepEqual(
+    replaced.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'sql_body', detail: replacedDetail }],
+  );
+  assert.equal(
+    diagnostics.some((diagnostic) => diagnostic.kind === 'error'),
+    false,
+    'multi-statement BEGIN ATOMIC must not surface a parse failure',
+  );
+});
+
+test('refuses a CASE expression inside a BEGIN ATOMIC body with the same named refusal', async () => {
+  const dump = [
+    `CREATE FUNCTION app.chooser() RETURNS integer LANGUAGE sql`,
+    `BEGIN ATOMIC SELECT CASE WHEN true THEN 1 ELSE 2 END; SELECT 2; END;`,
+  ].join('\n');
+  const { model, diagnostics } = await importDump(dump);
+
+  const detail =
+    'SQL-standard body on app.chooser() is not represented yet; the routine is marked unsupported';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    { kind: 'flag', code: 'unsupported-attribute', object: 'app.chooser()', message: detail },
+  ]);
+  const routine = model.routines?.[0];
+  assert.ok(routine, 'the refused routine draft imports');
+  assert.equal(routine.body, '');
+  assert.equal(routine.bodyKind, 'as');
+  assert.deepEqual(
+    routine.unsupportedForms?.map(({ form, detail: refused }) => ({ form, refused })),
+    [{ form: 'sql_body', refused: detail }],
+  );
+});
+
+test('imports BEGIN ATOMIC inside an AS dollar-quoted body as an opaque AS body', async () => {
+  const dump = [
+    `CREATE FUNCTION app.opaque() RETURNS integer LANGUAGE sql`,
+    `AS $$BEGIN ATOMIC SELECT 1; SELECT 2; END;$$;`,
+  ].join('\n');
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(diagnostics, []);
+  const routine = model.routines?.[0];
+  assert.ok(routine, 'the routine imports');
+  assert.equal(routine.body, '$$BEGIN ATOMIC SELECT 1; SELECT 2; END;$$');
+  assert.equal(routine.bodyKind, 'as');
+  assert.equal(routine.language, 'sql');
+  assert.equal(routine.unsupportedForms, undefined);
+});
+
 test('refuses a rule whose target relation is not a modeled table', async () => {
   const dump = [
     `CREATE VIEW app.v AS SELECT 1;`,

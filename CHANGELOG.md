@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multi-statement SQL-standard `BEGIN ATOMIC` routines are refused by name on both read paths** — dump import and catalog read now keep the routine draft with the existing `sql_body` unsupported form and a `flag`/`unsupported-attribute` diagnostic instead of failing to parse or being skipped, and the dump preprocessor keeps a `BEGIN ATOMIC … END` block intact so its inner semicolons no longer split the statement; the catalog's SQL-standard skip branch and its now-dead `hasSqlBody` column are removed. No model, render, or diff change; modeling SQL-standard bodies stays deferred ([ADR 0069](docs/adr/0069-sql-standard-body-refusal-agreement.md), [#360](https://github.com/osama784/schemamill/issues/360)).
+
 ## [0.8.0] - 2026-12-31
 
 ### Added

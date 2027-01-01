@@ -40,10 +40,11 @@
  * are flagged and named, an exclusion constraint is
  * skipped whole, and an index outside the importer's envelope or not valid and ready is
  * skipped and named while one on a non-default tablespace is kept and flagged. The programmable
- * sections name and skip aggregates, window functions, SQL-standard bodies, and triggers or
- * rules on partitioned, partition, or foreign targets; a trigger or rule on a view keeps the
- * importer's refusal on its draft, and an action-bearing rule or one refused option is flagged
- * with the importer's own wording. The one soft
+ * sections name and skip aggregates, window functions, and triggers or
+ * rules on partitioned, partition, or foreign targets; SQL-standard bodies (single- and
+ * multi-statement alike) keep the importer's named refusal on the draft in both read paths, a
+ * trigger or rule on a view keeps the importer's refusal on its draft, and an action-bearing
+ * rule or one refused option is flagged with the importer's own wording. The one soft
  * envelope field is `detected_major`: a missing or non-integer value flags that version-sensitive
  * guidance cannot be determined, and a major below the supported floor reports an error, neither
  * failing the one-snapshot read. Every diagnostic keeps the import module's grammar: `object` is `<schema>.<table>` — for an index
@@ -207,9 +208,7 @@ const CHILD_PGOPTIONS = '-c search_path= -c default_transaction_read_only=on';
  * The `routines`, `triggers`, and `rules` sections read the programmable families the model
  * carries (ADR 0061). A routine row is a `pg_proc` entry in the same schema scope carrying its
  * kind, the canonical DDL `pg_get_functiondef` deparses, its owner, its ACL exploded one
- * privilege per row plus whether the ACL is the default (NULL), whether it has a SQL-standard
- * body (read through the row's `jsonb` form, since `prosqlbody` exists only from PostgreSQL 14),
- * and its comment. The read covers all four `pg_proc` kinds so aggregates and window functions
+ * privilege per row plus whether the ACL is the default (NULL), and its comment. The read covers all four `pg_proc` kinds so aggregates and window functions
  * can be named and skipped, never modeled: only functions and procedures enter the model.
  * Trigger rows carry `pg_get_triggerdef`'s DDL and the target relation's kind; rule rows carry
  * `pg_get_ruledef`'s. Both exclude internal triggers (`tgisinternal`) and view `_RETURN` rules
@@ -775,10 +774,6 @@ SELECT json_build_object(
           ) ORDER BY acl.grantee, acl.privilege_type, acl.is_grantable)
           FROM pg_catalog.aclexplode(proc.proacl) AS acl
         ), '[]'::json) END AS privileges,
-        -- prosqlbody exists only from PostgreSQL 14: the jsonb form parses on 13 too.
-        CASE WHEN proc.prokind IN ('f', 'p')
-          THEN COALESCE(to_jsonb(proc) ->> 'prosqlbody', '') <> ''
-        END AS "hasSqlBody",
         CASE WHEN proc.prokind IN ('f', 'p')
           THEN pg_catalog.obj_description(proc.oid, 'pg_proc')
         END AS comment
@@ -1202,8 +1197,8 @@ interface ExtensionRow {
 /**
  * One `routines` row after validation: the routine's identity and `pg_proc` kind, and for a
  * function or procedure the canonical DDL `pg_get_functiondef` deparsed, its owner, its ACL
- * entries exploded one privilege per row, whether the ACL is the default (NULL), whether it
- * carries a SQL-standard body, and its comment. Aggregates and window functions carry only
+ * entries exploded one privilege per row, whether the ACL is the default (NULL), and its
+ * comment. Aggregates and window functions carry only
  * the identity and kind: every modeled field is null for them.
  */
 interface RoutineRow {
@@ -1214,7 +1209,6 @@ interface RoutineRow {
   readonly owner: string | null;
   readonly aclIsNull: boolean | null;
   readonly privileges: readonly RoutineAclEntry[] | null;
-  readonly hasSqlBody: boolean | null;
   readonly comment: string | null;
 }
 
@@ -1852,10 +1846,9 @@ function parseDetectedMajor(document: Record<string, unknown>): {
  * non-default grants, and when `PUBLIC` no longer holds its implicit EXECUTE the explicit
  * revoke marker is recorded so applying the model can reproduce the revocation.
  *
- * Aggregates and window functions are named and skipped, never partially modeled; a
- * single-statement SQL-standard body keeps the dump importer's own named refusal on the draft,
- * while a multi-statement `BEGIN ATOMIC` block is named and skipped because the dump splitter
- * would cut it. A trigger or rule on a view keeps the importer's
+ * Aggregates and window functions are named and skipped, never partially modeled; SQL-standard
+ * bodies (single-statement `RETURN` and multi-statement `BEGIN ATOMIC` alike) keep the dump
+ * importer's own named refusal on the draft in both read paths. A trigger or rule on a view keeps the importer's
  * view-target refusal (the model's identity is table-targeted); one on a partitioned,
  * partition, or foreign relation is named and skipped, since that relation is not modeled
  * either.
@@ -1884,19 +1877,6 @@ async function mapProgrammableObjects(
     }
     if (row.definition === null) {
       throw new Error(`catalog payload: routine "${object}" carries no definition`);
-    }
-    // pg_get_functiondef deparses a multi-statement SQL-standard body as `BEGIN ATOMIC … END`
-    // with one `;` per statement, which the dump splitter cuts; importing it would surface a
-    // parse failure. The single-statement `RETURN …` form still reaches the importer's named
-    // `sql_body` refusal.
-    if (row.hasSqlBody === true && /\bBEGIN ATOMIC\b/.test(row.definition)) {
-      diagnostics.push({
-        kind: 'skip',
-        code: 'unsupported-statement',
-        object,
-        message: `routine ${object} has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet`,
-      });
-      continue;
     }
     const imported = await importProgrammableDefinition(row.definition);
     diagnostics.push(...imported.diagnostics);
@@ -3937,7 +3917,6 @@ function parseRoutineRow(value: unknown, path: string): RoutineRow {
     'owner',
     'aclIsNull',
     'privileges',
-    'hasSqlBody',
     'comment',
   ]);
   const prokind = expectString(row, path, 'prokind');
@@ -3948,7 +3927,6 @@ function parseRoutineRow(value: unknown, path: string): RoutineRow {
   const owner = expectNullableString(row, path, 'owner');
   const aclIsNull = expectNullableBoolean(row, path, 'aclIsNull');
   const privileges = parseRoutineAcl(row, path);
-  const hasSqlBody = expectNullableBoolean(row, path, 'hasSqlBody');
   const comment = expectCommentText(row, path, 'comment');
   if (prokind === 'f' || prokind === 'p') {
     if (definition === null) {
@@ -3963,15 +3941,11 @@ function parseRoutineRow(value: unknown, path: string): RoutineRow {
     if (privileges === null) {
       throw new Error(`${path}.privileges must be an array for a function or procedure`);
     }
-    if (hasSqlBody === null) {
-      throw new Error(`${path}.hasSqlBody must be a boolean for a function or procedure`);
-    }
   } else if (
     definition !== null ||
     owner !== null ||
     aclIsNull !== null ||
     privileges !== null ||
-    hasSqlBody !== null ||
     comment !== null
   ) {
     throw new Error(`${path}: an aggregate or window function carries no modeled fields`);
@@ -3984,7 +3958,6 @@ function parseRoutineRow(value: unknown, path: string): RoutineRow {
     owner,
     aclIsNull,
     privileges,
-    hasSqlBody,
     comment,
   };
 }
