@@ -1423,6 +1423,11 @@ test('DDL export refuses every model-carried declaration with empty stdout and o
       declarationWorkspace(t, [{ name: 'c', type: 'text', notNull: true, notNullName: 't_c_nn' }]),
     ],
     [
+      'NOT NULL comment on public.t column c',
+      '18',
+      declarationWorkspace(t, [{ name: 'c', type: 'text', notNull: true, notNullComment: 'note' }]),
+    ],
+    [
       'COMPRESSION lz4 on public.t column c',
       '14',
       declarationWorkspace(t, [{ name: 'c', type: 'text', notNull: false, compression: 'lz4' }]),
@@ -1515,8 +1520,11 @@ test('model-only DDL export with a colliding comment target fires the earlier tw
   // On model-only export the baseline is empty, so every modeled index is a create claim. Two
   // same-named indexes on different tables therefore trip the earlier two-create guard
   // (`nameCollisionMessage`) before the comment-target loop; the comment on t1's index would
-  // otherwise collide with t2's create. The comment-target guard's export reachability stays
-  // OPEN — this pin records only that the earlier two-create refusal wins the ordering.
+  // otherwise collide with t2's create. For workspace-valid models the comment-target branch is
+  // unreachable through model-only export: every whole-node comment target a model-only plan emits
+  // has its own matching create claim (same key and identity) or a prior guard refuses first (an
+  // unnamed not-null below PG18 hits the declaration floor; a nullable column with notNullComment
+  // is rejected by workspace parsing).
   const root = await fixtureDir(t);
   const collided: Model = {
     tables: [

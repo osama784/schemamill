@@ -6068,6 +6068,25 @@ test('a baseline-supplied plan treats a comment target as existence, not a colli
       '',
     ].join('\n'),
   );
+
+  // A baseline claim is not in the plan's create claims, so a comment target with the same name
+  // as a baseline index on another relation is not refused (behavioral pin, not a mutation kill).
+  assert.equal(
+    renderSql(
+      planOf(
+        commentStep(
+          {
+            kind: 'index',
+            table: identity('t2'),
+            index: tableIndex(['b'], { name: 'shared_idx' }),
+          },
+          'note',
+        ),
+      ),
+      { baseline: model(table('t1', { indexes: [tableIndex(['a'], { name: 'shared_idx' })] })) },
+    ),
+    ['BEGIN;', "COMMENT ON INDEX public.shared_idx IS 'note';", 'COMMIT;', ''].join('\n'),
+  );
 });
 
 test('a drop claim for the same name does not count as a comment-target collision', () => {
@@ -6188,6 +6207,32 @@ test('all seven whole-node comment-target variants use the shared name helper an
       },
       description: 'a unique constraint named "t_a_excl" on (b)',
     },
+    {
+      target: { kind: 'index', table: identity('t'), index: tableIndex(['a']) },
+      stored: 't_a_idx',
+      create: createIndex(
+        identity('t2'),
+        tableIndex(['b'], { name: 't_a_idx', include: ['c', 'd'], where: 'b > 0' }),
+      ),
+      description: 'an index named "t_a_idx" on (b) INCLUDE (c, d) WHERE b > 0',
+    },
+    {
+      target: {
+        kind: 'check-constraint',
+        table: identity('t'),
+        checkConstraint: checkConstraint('a > 0', { name: 't_a_fkey' }),
+      },
+      stored: 't_a_fkey',
+      create: {
+        kind: 'add-foreign-key',
+        table: identity('t'),
+        foreignKey: foreignKey(['a', 'b'], identity('parent'), {
+          name: 't_a_fkey',
+          referencedColumns: ['id', 'x'],
+        }),
+      },
+      description: 'a foreign key named "t_a_fkey" on (a, b)',
+    },
   ];
   for (const { target, stored, create, description } of cases) {
     const scope = target.kind === 'index' ? 'index' : 'constraint';
@@ -6196,10 +6241,61 @@ test('all seven whole-node comment-target variants use the shared name helper an
       `refusing to render: ${scope} creates on public.t would share the name ${JSON.stringify(stored)}: ${description} and a comment on ${scope} ${JSON.stringify(stored)}`,
     );
   }
+
+  // A comment on the same constraint kind the plan itself creates addresses that object, so
+  // the identity detail kinds match and the guard renders unchanged instead of refusing.
+  const sameShape: readonly {
+    create: Step;
+    target: CommentTarget;
+    statements: readonly string[];
+  }[] = [
+    {
+      create: {
+        kind: 'add-primary-key',
+        table: identity('t'),
+        primaryKey: { name: 't_pkey', columns: ['id'] },
+      },
+      target: {
+        kind: 'primary-key',
+        table: identity('t'),
+        primaryKey: { name: 't_pkey', columns: ['id'] },
+      },
+      statements: [
+        'ALTER TABLE public.t ADD CONSTRAINT t_pkey PRIMARY KEY (id);',
+        "COMMENT ON CONSTRAINT t_pkey ON public.t IS 'note';",
+      ],
+    },
+    {
+      create: {
+        kind: 'add-check-constraint',
+        table: identity('t'),
+        checkConstraint: checkConstraint('a > 0', { name: 't_a_check' }),
+      },
+      target: {
+        kind: 'check-constraint',
+        table: identity('t'),
+        checkConstraint: checkConstraint('a > 0', { name: 't_a_check' }),
+      },
+      statements: [
+        'ALTER TABLE public.t ADD CONSTRAINT t_a_check CHECK (a > 0);',
+        "COMMENT ON CONSTRAINT t_a_check ON public.t IS 'note';",
+      ],
+    },
+  ];
+  for (const { create, target, statements } of sameShape) {
+    assert.equal(
+      renderSql(planOf(create, commentStep(target, 'note')), { targetVersion: 18 }),
+      ['BEGIN;', ...statements, 'COMMIT;', ''].join('\n'),
+    );
+  }
 });
 
 test('identity-only comment targets are skipped and still render unchanged', () => {
-  const cases: readonly { target: CommentTarget; statement: string }[] = [
+  const cases: readonly {
+    target: CommentTarget;
+    statement: string;
+    create?: { step: Step; statement: string };
+  }[] = [
     {
       target: { kind: 'table', table: identity('t') },
       statement: "COMMENT ON TABLE public.t IS 'note';",
@@ -6233,11 +6329,52 @@ test('identity-only comment targets are skipped and still render unchanged', () 
       target: { kind: 'extension', extension: { name: 'hstore' } },
       statement: "COMMENT ON EXTENSION hstore IS 'note';",
     },
+    {
+      // A routine has no index-name collision key, so its comment renders unchanged.
+      target: {
+        kind: 'routine',
+        routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+      },
+      statement: "COMMENT ON FUNCTION public.f(integer) IS 'note';",
+    },
+    {
+      // Not refused as a same-named constraint: a misclassified trigger target would either hit
+      // commentTargetServerName's assertNever or share the check create's identity and be skipped.
+      target: { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+      statement: "COMMENT ON TRIGGER tg ON public.t IS 'note';",
+      create: {
+        step: {
+          kind: 'add-check-constraint',
+          table: identity('t'),
+          checkConstraint: checkConstraint('a > 0', { name: 'tg' }),
+        },
+        statement: 'ALTER TABLE public.t ADD CONSTRAINT tg CHECK (a > 0);',
+      },
+    },
+    {
+      // Not refused as a same-named constraint: a misclassified rule target would either hit
+      // commentTargetServerName's assertNever or share the check create's identity and be skipped.
+      target: { kind: 'rule', rule: { table: identity('t'), name: 'r' } },
+      statement: "COMMENT ON RULE r ON public.t IS 'note';",
+      create: {
+        step: {
+          kind: 'add-check-constraint',
+          table: identity('t'),
+          checkConstraint: checkConstraint('a > 0', { name: 'r' }),
+        },
+        statement: 'ALTER TABLE public.t ADD CONSTRAINT r CHECK (a > 0);',
+      },
+    },
   ];
-  for (const { target, statement } of cases) {
+  for (const { target, statement, create } of cases) {
+    const steps =
+      create === undefined
+        ? [commentStep(target, 'note')]
+        : [create.step, commentStep(target, 'note')];
+    const statements = create === undefined ? [statement] : [create.statement, statement];
     assert.equal(
-      renderSql(planOf(commentStep(target, 'note')), { targetVersion: 18 }),
-      ['BEGIN;', statement, 'COMMIT;', ''].join('\n'),
+      renderSql(planOf(...steps), { targetVersion: 18 }),
+      ['BEGIN;', ...statements, 'COMMIT;', ''].join('\n'),
     );
   }
 });

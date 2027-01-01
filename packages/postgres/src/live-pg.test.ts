@@ -512,6 +512,7 @@ test('the partition and refused-form scenes pin their plan and import facts with
     'like-refusal',
     'inherits-refusal',
     'plan-render-refusal',
+    'comment-target-collision-refusal',
   ]) {
     const scene = scenes.find((candidate) => candidate.name === name);
     assert.ok(scene !== undefined, `${name} is part of the live corpus`);
