@@ -826,12 +826,13 @@ const INTROSPECT_HELP = [
   'Print the canonical model of one live PostgreSQL database.',
   '',
   'Arguments:',
-  '  url         libpq connection string (URI or keyword/value) (default:',
-  '              SCHEMAMILL_TEST_PG_URL)',
+  '  url           libpq connection string (URI or keyword/value) (default:',
+  '                SCHEMAMILL_TEST_PG_URL)',
   '',
   'Options:',
-  '  --verbose   list every catalog diagnostic',
-  '  -h, --help  display help for command',
+  '  --verbose     list every catalog diagnostic',
+  '  --out <path>  write the artifact to a file instead of stdout',
+  '  -h, --help    display help for command',
   '',
 ].join('\n');
 
@@ -5152,15 +5153,22 @@ interface IntrospectRun {
   readonly connections: string[];
 }
 
+interface IntrospectRunOptions {
+  /** Working directory the command resolves relative `--out` paths against; restored in `finally`. */
+  readonly cwd?: string;
+}
+
 /**
  * Runs the registered `introspect` command in this process against a fake reader. Commander
- * parses the same `introspect [url] --verbose` surface the spawned CLI exposes; only the reader
- * is swapped, so the URL fallback, stream split, and exit predicate are the real command's own.
+ * parses the same `introspect [url] --verbose --out <path>` surface the spawned CLI exposes; only
+ * the reader is swapped, so the URL fallback, stream split, publish path, and exit predicate are
+ * the real command's own. A temp `cwd` can be supplied for relative-path output cases.
  */
 async function runIntrospectInProcess(
   argv: readonly string[],
   envUrl: string | undefined,
   answer: CatalogAnswer,
+  options: IntrospectRunOptions = {},
 ): Promise<IntrospectRun> {
   const { reader, connections } = fakeCatalogReader(answer);
   const program = new Command();
@@ -5171,6 +5179,7 @@ async function runIntrospectInProcess(
   const originalErr = process.stderr.write.bind(process.stderr);
   const originalExitCode = process.exitCode;
   const originalUrl = process.env.SCHEMAMILL_TEST_PG_URL;
+  const originalCwd = process.cwd();
   let stdout = '';
   let stderr = '';
   process.stdout.write = (chunk: string | Uint8Array): boolean => {
@@ -5183,6 +5192,7 @@ async function runIntrospectInProcess(
   };
   if (envUrl === undefined) delete process.env.SCHEMAMILL_TEST_PG_URL;
   else process.env.SCHEMAMILL_TEST_PG_URL = envUrl;
+  if (options.cwd !== undefined) process.chdir(options.cwd);
   process.exitCode = 0;
   try {
     await program.parseAsync(['node', 'schemamill', 'introspect', ...argv]);
@@ -5193,10 +5203,11 @@ async function runIntrospectInProcess(
     process.exitCode = originalExitCode;
     if (originalUrl === undefined) delete process.env.SCHEMAMILL_TEST_PG_URL;
     else process.env.SCHEMAMILL_TEST_PG_URL = originalUrl;
+    if (options.cwd !== undefined) process.chdir(originalCwd);
   }
 }
 
-test('introspect --help documents the url positional and --verbose, exit 0', async () => {
+test('introspect --help documents the url positional, --verbose, and --out, exit 0', async () => {
   const result = await runCli('introspect', '--help');
 
   assert.equal(result.stdout, INTROSPECT_HELP);
@@ -5327,6 +5338,684 @@ test('introspect exits 1 when a catalog read carries an error diagnostic', async
     'database: 1 failed\ndatabase: [error] catalog payload could not be mapped\n',
   );
   assert.equal(result.exitCode, 1);
+});
+
+// ---------------------------------------------------------------------------
+// introspect --out: reuses the shared exclusive-create publisher, writing exactly the bytes the
+// same invocation would print to stdout, with stdout empty and stderr/exit unchanged. A thrown
+// catalog read or an error finding publishes nothing and leaves any target untouched.
+// ---------------------------------------------------------------------------
+
+/** The checked-in spawn harness that injects a JSON catalog answer into the built command. */
+const INTROSPECT_HARNESS = fileURLToPath(
+  new URL('../test/introspect-harness.mjs', import.meta.url),
+);
+
+type HarnessIntrospectAnswer =
+  | { readonly result: ReadResult<Model, Diagnostic> }
+  | { readonly error: { readonly message: string } };
+
+interface IntrospectSpawnOptions {
+  readonly cwd: string;
+  readonly trace: string;
+  readonly failures?: { readonly link?: string; readonly unlink?: string };
+  readonly envUrl?: string;
+}
+
+/**
+ * Spawns the introspect harness with the publish spy preloaded and a fake catalog answer, so real
+ * fs publication, injected link codes, and relative-path resolution run in a child process.
+ */
+async function runIntrospectSpawn(
+  argv: readonly string[],
+  answer: CatalogAnswer,
+  options: IntrospectSpawnOptions,
+): Promise<CliResult> {
+  const payload: HarnessIntrospectAnswer =
+    'error' in answer ? { error: { message: answer.error.message } } : { result: answer.result };
+  const env: NodeJS.ProcessEnv = {
+    ...spyEnv(options.trace, options.failures),
+    SCHEMAMILL_INTROSPECT_ANSWER: JSON.stringify(payload),
+  };
+  if (options.envUrl !== undefined) env.SCHEMAMILL_TEST_PG_URL = options.envUrl;
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [INTROSPECT_HARNESS, ...argv],
+      {
+        encoding: 'utf8',
+        cwd: options.cwd,
+        env,
+      },
+    );
+    return { stdout, stderr, code: 0 };
+  } catch (error) {
+    const failure = error as { stdout?: string; stderr?: string; code?: number };
+    return { stdout: failure.stdout ?? '', stderr: failure.stderr ?? '', code: failure.code };
+  }
+}
+
+const CATALOG_ERROR: Diagnostic = {
+  kind: 'error',
+  code: 'parse-failure',
+  message: 'catalog payload could not be mapped',
+};
+const CATALOG_ERROR_STDERR =
+  'database: 1 failed\ndatabase: [error] catalog payload could not be mapped\n';
+const CATALOG_VERBOSE_STDERR = [
+  'database: 1 skipped, 1 flagged',
+  'database: [skip] skipped partitioned table public.legacy',
+  'database: [flag] flagged temporary persistence on public.t',
+  '',
+].join('\n');
+
+test('introspect --out writes the exact stdout bytes of the same invocation and leaves only the target', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const printed = await runIntrospectInProcess([], 'postgresql://example/db', answer);
+  const written = await runIntrospectInProcess(
+    ['--out', target],
+    'postgresql://example/db',
+    answer,
+  );
+
+  assert.equal(printed.stdout, EMPTY_MODEL);
+  assert.equal(printed.stderr, '');
+  assert.equal(printed.exitCode, 0);
+  assert.equal(written.stdout, '');
+  assert.equal(written.stderr, printed.stderr);
+  assert.equal(written.exitCode, printed.exitCode);
+  assert.equal(await readFile(target, 'utf8'), printed.stdout);
+  assert.deepEqual(await readdir(outDir), ['model.json'], 'only the target file, no temp');
+});
+
+test('introspect --out keeps skip/flag diagnostics on stderr and file bytes equal stdout bytes', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [CATALOG_SKIP, CATALOG_FLAG] },
+  };
+
+  const printed = await runIntrospectInProcess([], 'postgresql://example/db', answer);
+  const written = await runIntrospectInProcess(
+    ['--out', target],
+    'postgresql://example/db',
+    answer,
+  );
+
+  assert.equal(printed.stderr, 'database: 1 skipped, 1 flagged\n');
+  assert.equal(printed.exitCode, 0);
+  assert.equal(written.stdout, '');
+  assert.equal(written.stderr, printed.stderr);
+  assert.equal(written.exitCode, 0);
+  assert.equal(await readFile(target, 'utf8'), printed.stdout);
+  assert.deepEqual(await readdir(outDir), ['model.json']);
+});
+
+test('introspect --verbose --out keeps verbose diagnostics on stderr and the same file bytes', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [CATALOG_SKIP, CATALOG_FLAG] },
+  };
+
+  const printed = await runIntrospectInProcess(['--verbose'], 'postgresql://example/db', answer);
+  const written = await runIntrospectInProcess(
+    ['--verbose', '--out', target],
+    'postgresql://example/db',
+    answer,
+  );
+
+  assert.equal(printed.stderr, CATALOG_VERBOSE_STDERR);
+  assert.equal(written.stdout, '');
+  assert.equal(written.stderr, CATALOG_VERBOSE_STDERR);
+  assert.equal(written.exitCode, 0);
+  assert.equal(await readFile(target, 'utf8'), printed.stdout);
+  assert.deepEqual(await readdir(outDir), ['model.json']);
+});
+
+test('introspect --out resolves a relative path against cwd', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const printed = await runIntrospectInProcess([], 'postgresql://example/db', answer);
+  const written = await runIntrospectInProcess(
+    ['--out', 'model.json'],
+    'postgresql://example/db',
+    answer,
+    { cwd: outDir },
+  );
+
+  assert.equal(written.stdout, '');
+  assert.equal(written.stderr, '');
+  assert.equal(written.exitCode, 0);
+  assert.equal(await readFile(join(outDir, 'model.json'), 'utf8'), printed.stdout);
+  assert.deepEqual(await readdir(outDir), ['model.json']);
+});
+
+test('introspect --out - is a literal filename', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const printed = await runIntrospectInProcess([], 'postgresql://example/db', answer);
+  const written = await runIntrospectInProcess(['--out', '-'], 'postgresql://example/db', answer, {
+    cwd: outDir,
+  });
+
+  assert.equal(written.stdout, '');
+  assert.equal(written.stderr, '');
+  assert.equal(written.exitCode, 0);
+  assert.equal(await readFile(join(outDir, '-'), 'utf8'), printed.stdout);
+  assert.deepEqual(await readdir(outDir), ['-']);
+});
+
+test('introspect --out does not expand a leading ~', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const tilde = join(outDir, '~');
+  await mkdir(tilde);
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const printed = await runIntrospectInProcess([], 'postgresql://example/db', answer);
+  const written = await runIntrospectInProcess(
+    ['--out', '~/model.json'],
+    'postgresql://example/db',
+    answer,
+    { cwd: outDir },
+  );
+
+  assert.equal(written.stdout, '');
+  assert.equal(written.stderr, '');
+  assert.equal(written.exitCode, 0);
+  assert.equal(await readFile(join(tilde, 'model.json'), 'utf8'), printed.stdout);
+  assert.deepEqual(await readdir(tilde), ['model.json']);
+});
+
+test('introspect --out refuses an existing file without changing its bytes, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'existing.json');
+  await writeFile(target, 'keep me\n', 'utf8');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectInProcess(['--out', target], 'postgresql://example/db', answer);
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+  assert.equal(result.exitCode, 1);
+  assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+  assert.deepEqual(await readdir(outDir), ['existing.json']);
+});
+
+test('introspect --out refuses a directory target, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'directory.json');
+  await mkdir(target);
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectInProcess(['--out', target], 'postgresql://example/db', answer);
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target is a directory: ${target}\n`);
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(await readdir(outDir), ['directory.json']);
+});
+
+test('introspect --out refuses a dangling symlink target, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'link.json');
+  try {
+    await symlink('missing.json', target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('dangling symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectInProcess(['--out', target], 'postgresql://example/db', answer);
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+  assert.equal(result.exitCode, 1);
+  assert.equal((await lstat(target)).isSymbolicLink(), true);
+  assert.deepEqual(await readdir(outDir), ['link.json']);
+});
+
+test('introspect --out refuses a symlink to a file or directory as an existing target, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const realFile = join(outDir, 'real.json');
+  await writeFile(realFile, 'keep me\n', 'utf8');
+  const realDir = join(outDir, 'real');
+  await mkdir(realDir);
+  const fileLink = join(outDir, 'file-link.json');
+  const dirLink = join(outDir, 'dir-link.json');
+  try {
+    await symlink(realFile, fileLink);
+    await symlink(realDir, dirLink);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+      t.skip('symlink creation needs elevated privileges');
+      return;
+    }
+    throw error;
+  }
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  for (const target of [fileLink, dirLink]) {
+    const result = await runIntrospectInProcess(
+      ['--out', target],
+      'postgresql://example/db',
+      answer,
+    );
+
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+    assert.equal(result.exitCode, 1);
+  }
+  assert.equal(await readFile(realFile, 'utf8'), 'keep me\n');
+  assert.deepEqual((await readdir(outDir)).sort(), [
+    'dir-link.json',
+    'file-link.json',
+    'real',
+    'real.json',
+  ]);
+});
+
+test('introspect --out refuses a missing parent directory, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const parent = join(dir, 'absent');
+  const target = join(parent, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectInProcess(['--out', target], 'postgresql://example/db', answer);
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target directory does not exist: ${parent}\n`);
+  assert.equal(result.exitCode, 1);
+  await assert.rejects(lstat(parent));
+});
+
+test('introspect --out treats a non-directory parent as a missing directory, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const parent = join(dir, 'not-a-dir');
+  await writeFile(parent, 'keep me\n', 'utf8');
+  const target = join(parent, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectInProcess(['--out', target], 'postgresql://example/db', answer);
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target directory does not exist: ${parent}\n`);
+  assert.equal(result.exitCode, 1);
+  assert.equal(await readFile(parent, 'utf8'), 'keep me\n');
+  assert.deepEqual(await readdir(dir), ['not-a-dir']);
+});
+
+test('introspect --out maps an injected link EIO to the stable diagnostic, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const trace = join(dir, 'spy.trace');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectSpawn(['postgresql://example/db', '--out', target], answer, {
+    cwd: outDir,
+    trace,
+    failures: { link: 'EIO' },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: cannot write output target ${target}: EIO\n`);
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(target));
+  assert.deepEqual(await readdir(outDir), []);
+  assert.ok((await spyTrace(trace)).includes('link'));
+});
+
+test('introspect --out maps an injected EEXIST link race to output target already exists, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const trace = join(dir, 'spy.trace');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectSpawn(['postgresql://example/db', '--out', target], answer, {
+    cwd: outDir,
+    trace,
+    failures: { link: 'EEXIST' },
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, `schemamill: output target already exists: ${target}\n`);
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(target));
+  assert.deepEqual(await readdir(outDir), []);
+  assert.ok((await spyTrace(trace)).includes('link'));
+});
+
+test('introspect --out publishes with link and never rename, exit 0', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const trace = join(dir, 'spy.trace');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+
+  const result = await runIntrospectSpawn(['postgresql://example/db', '--out', target], answer, {
+    cwd: outDir,
+    trace,
+  });
+
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+  assert.equal(result.code, 0);
+  assert.equal(await readFile(target, 'utf8'), EMPTY_MODEL);
+  const operations = await spyTrace(trace);
+  assert.equal(operations.filter((operation) => operation === 'link').length, 1);
+  assert.equal(operations.filter((operation) => operation === 'rename').length, 0);
+  assert.deepEqual(await readdir(outDir), ['model.json']);
+});
+
+test('introspect --out checks the URL before any output path, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const existing = join(outDir, 'existing.json');
+  await writeFile(existing, 'keep me\n', 'utf8');
+  const missingParent = join(dir, 'absent');
+  const missingTarget = join(missingParent, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [] },
+  };
+  const cases: ReadonlyArray<{ argv: readonly string[]; envUrl?: string; target: string }> = [
+    { argv: ['--out', existing], target: existing },
+    { argv: ['', '--out', existing], target: existing },
+    { argv: ['--out', existing], envUrl: '', target: existing },
+    { argv: ['--out', missingTarget], target: missingTarget },
+  ];
+  let index = 0;
+
+  for (const { argv, envUrl, target } of cases) {
+    const trace = join(dir, `spy-url-${index}.trace`);
+    index += 1;
+    const result = await runIntrospectSpawn(argv, answer, {
+      cwd: outDir,
+      trace,
+      ...(envUrl === undefined ? {} : { envUrl }),
+    });
+
+    assert.equal(result.stdout, '', `${argv.join(' ')}: stdout empty`);
+    assert.equal(
+      result.stderr,
+      'schemamill: SCHEMAMILL_TEST_PG_URL is not set\n',
+      `${argv.join(' ')}: URL error only, no output target diagnostic`,
+    );
+    assert.equal(result.code, 1, `${argv.join(' ')}: exit 1`);
+    if (target === existing) {
+      assert.equal(await readFile(existing, 'utf8'), 'keep me\n', `${argv.join(' ')}: untouched`);
+    } else {
+      await assert.rejects(lstat(target), `${argv.join(' ')}: target not created`);
+    }
+    await assert.rejects(access(trace), `${argv.join(' ')}: no publish operation`);
+  }
+  assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+  await assert.rejects(lstat(missingParent));
+  assert.deepEqual(await readdir(outDir), ['existing.json']);
+});
+
+test('introspect --out maps a thrown catalog read to one stderr line and leaves targets untouched', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const existing = join(outDir, 'existing.json');
+  await writeFile(existing, 'keep me\n', 'utf8');
+  const missingParent = join(dir, 'absent');
+  const missingTarget = join(missingParent, 'model.json');
+  const answer: CatalogAnswer = { error: new Error('psql failed: connection refused') };
+
+  const existingTrace = join(dir, 'spy-read-existing.trace');
+  const existingResult = await runIntrospectSpawn(
+    ['postgresql://example/db', '--out', existing],
+    answer,
+    { cwd: outDir, trace: existingTrace },
+  );
+  assert.equal(existingResult.stdout, '');
+  assert.equal(
+    existingResult.stderr,
+    'schemamill: catalog read failed: psql failed: connection refused\n',
+  );
+  assert.equal(existingResult.code, 1);
+  assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+  await assert.rejects(access(existingTrace), 'no publish operation');
+
+  const missingTrace = join(dir, 'spy-read-missing.trace');
+  const missingResult = await runIntrospectSpawn(
+    ['postgresql://example/db', '--out', missingTarget],
+    answer,
+    { cwd: outDir, trace: missingTrace },
+  );
+  assert.equal(missingResult.stdout, '');
+  assert.equal(
+    missingResult.stderr,
+    'schemamill: catalog read failed: psql failed: connection refused\n',
+    'the read error line, not an output target diagnostic',
+  );
+  assert.equal(missingResult.code, 1);
+  await assert.rejects(lstat(missingParent));
+  await assert.rejects(access(missingTrace), 'no publish operation');
+  assert.deepEqual(await readdir(outDir), ['existing.json']);
+});
+
+test('introspect --out with an error finding publishes no artifact and leaves targets untouched, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const fresh = join(outDir, 'fresh.json');
+  const existing = join(outDir, 'existing.json');
+  await writeFile(existing, 'keep me\n', 'utf8');
+  const missingParent = join(dir, 'absent');
+  const missingTarget = join(missingParent, 'model.json');
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [CATALOG_ERROR] },
+  };
+
+  const freshTrace = join(dir, 'spy-error-fresh.trace');
+  const freshResult = await runIntrospectSpawn(
+    ['postgresql://example/db', '--out', fresh],
+    answer,
+    { cwd: outDir, trace: freshTrace },
+  );
+  assert.equal(freshResult.stdout, '');
+  assert.equal(freshResult.stderr, CATALOG_ERROR_STDERR);
+  assert.equal(freshResult.code, 1);
+  await assert.rejects(lstat(fresh));
+  await assert.rejects(access(freshTrace), 'no publish operation');
+
+  const existingTrace = join(dir, 'spy-error-existing.trace');
+  const existingResult = await runIntrospectSpawn(
+    ['postgresql://example/db', '--out', existing],
+    answer,
+    { cwd: outDir, trace: existingTrace },
+  );
+  assert.equal(existingResult.stdout, '');
+  assert.equal(existingResult.stderr, CATALOG_ERROR_STDERR);
+  assert.equal(existingResult.code, 1);
+  assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+  await assert.rejects(access(existingTrace), 'no publish operation');
+
+  const missingTrace = join(dir, 'spy-error-missing.trace');
+  const missingResult = await runIntrospectSpawn(
+    ['postgresql://example/db', '--out', missingTarget],
+    answer,
+    { cwd: outDir, trace: missingTrace },
+  );
+  assert.equal(missingResult.stdout, '');
+  assert.equal(
+    missingResult.stderr,
+    CATALOG_ERROR_STDERR,
+    'diagnostics only, not output target directory does not exist',
+  );
+  assert.equal(missingResult.code, 1);
+  await assert.rejects(lstat(missingParent));
+  await assert.rejects(access(missingTrace), 'no publish operation');
+  assert.deepEqual(await readdir(outDir), ['existing.json']);
+});
+
+test('introspect --verbose --out with an error finding prints error and verbose skip/flag lines, publishes nothing', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const target = join(outDir, 'model.json');
+  const trace = join(dir, 'spy-error-verbose.trace');
+  const answer: CatalogAnswer = {
+    result: {
+      model: INTROSPECT_EMPTY_MODEL,
+      diagnostics: [CATALOG_ERROR, CATALOG_SKIP, CATALOG_FLAG],
+    },
+  };
+
+  const result = await runIntrospectSpawn(
+    ['postgresql://example/db', '--verbose', '--out', target],
+    answer,
+    { cwd: outDir, trace },
+  );
+
+  assert.equal(result.stdout, '');
+  assert.equal(
+    result.stderr,
+    [
+      'database: 1 skipped, 1 flagged, 1 failed',
+      'database: [error] catalog payload could not be mapped',
+      'database: [skip] skipped partitioned table public.legacy',
+      'database: [flag] flagged temporary persistence on public.t',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(result.code, 1);
+  await assert.rejects(lstat(target));
+  await assert.rejects(access(trace), 'no publish operation');
+  assert.deepEqual(await readdir(outDir), []);
+});
+
+test('introspect --out prints catalog diagnostics before an existing-target failure', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const answer: CatalogAnswer = {
+    result: { model: INTROSPECT_EMPTY_MODEL, diagnostics: [CATALOG_SKIP, CATALOG_FLAG] },
+  };
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly flags: readonly string[];
+    readonly diagnostics: string;
+  }> = [
+    { name: 'quiet.json', flags: [], diagnostics: 'database: 1 skipped, 1 flagged\n' },
+    {
+      name: 'verbose.json',
+      flags: ['--verbose'],
+      diagnostics: CATALOG_VERBOSE_STDERR,
+    },
+  ];
+
+  for (const { name, flags, diagnostics } of cases) {
+    const target = join(outDir, name);
+    await writeFile(target, 'keep me\n', 'utf8');
+    const result = await runIntrospectInProcess(
+      [...flags, '--out', target],
+      'postgresql://example/db',
+      answer,
+    );
+
+    assert.equal(result.stdout, '', `${name}: stdout empty`);
+    assert.equal(
+      result.stderr,
+      `${diagnostics}schemamill: output target already exists: ${target}\n`,
+      `${name}: diagnostics precede the publish diagnostic`,
+    );
+    assert.equal(result.exitCode, 1, `${name}: exit 1`);
+    assert.equal(await readFile(target, 'utf8'), 'keep me\n');
+  }
+  assert.deepEqual((await readdir(outDir)).sort(), ['quiet.json', 'verbose.json']);
+});
+
+test('introspect --out usage errors leave an existing target untouched, exit 1', async (t) => {
+  const dir = await fixtureDir(t);
+  const outDir = join(dir, 'out');
+  await mkdir(outDir);
+  const existing = join(outDir, 'existing.json');
+  await writeFile(existing, 'keep me\n', 'utf8');
+
+  const missingValue = await runCli('introspect', '--out', { cwd: outDir });
+  assert.equal(missingValue.stdout, '');
+  assert.equal(missingValue.stderr, "error: option '--out <path>' argument missing\n");
+  assert.equal(missingValue.code, 1);
+  assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+  assert.deepEqual(await readdir(outDir), ['existing.json']);
+
+  const unknown = await runCli(
+    'introspect',
+    'postgresql://example/db',
+    '--out',
+    existing,
+    '--unknown',
+    { cwd: outDir },
+  );
+  assert.equal(unknown.stdout, '');
+  assert.equal(unknown.stderr, "error: unknown option '--unknown'\n");
+  assert.equal(unknown.code, 1);
+  assert.equal(await readFile(existing, 'utf8'), 'keep me\n');
+  assert.deepEqual(await readdir(outDir), ['existing.json']);
 });
 
 // ---------------------------------------------------------------------------
