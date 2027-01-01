@@ -13,8 +13,9 @@ import { basename, dirname, join, resolve } from 'node:path';
  * failure is a success with a named residual temp file.
  *
  * `targetNoun` parameterizes the one diagnostic template: `export` passes `export target` and
- * `compare`/`plan` pass `output target`, the filesystem destination distinct from the diff's
- * Target side. Returns `undefined` on success, or the single diagnostic line to print on stderr.
+ * `compare`/`plan`/`introspect` pass `output target`, the filesystem destination distinct from
+ * the diff's Target side. Returns `undefined` on success, or the single diagnostic line to print
+ * on stderr.
  */
 export async function publishArtifact(
   out: string,

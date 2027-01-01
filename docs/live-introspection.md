@@ -37,7 +37,7 @@ Catalog findings go to stderr through `formatDiagnostics('database', …)`: a `d
 | `--out`: publish failure (existing target, directory, symlink, missing parent, I/O error) | empty; no artifact published | `schemamill: output target …` | 1 |
 | `--out`: URL unset, catalog read throws, or Commander usage error | empty; no path check or filesystem access, target untouched | same URL/read/usage line as without `--out` | 1 |
 
-Both failure rows are single `schemamill:`-prefixed stderr reports, not promises of one physical line: a thrown read carries the error's own text verbatim under `catalog read failed:`, and that text may itself span lines. A set-but-dead URL is not relabelled: the command prints the thrown error's own text and never asserts that the database is unreachable on its own. The reserved `SCHEMAMILL_TEST_PG_URL is set but PostgreSQL is unreachable` wording belongs to the live harness reachability probe, not to this command.
+The URL/read/publish failure rows are single `schemamill:`-prefixed stderr reports (Commander usage errors print Commander's own `error: …` line instead); none promises one physical line — a thrown read carries the error's own text verbatim under `catalog read failed:`, and that text may itself span lines. A set-but-dead URL is not relabelled: the command prints the thrown error's own text and never asserts that the database is unreachable on its own. The reserved `SCHEMAMILL_TEST_PG_URL is set but PostgreSQL is unreachable` wording belongs to the live harness reachability probe, not to this command.
 
 ## Credentials
 

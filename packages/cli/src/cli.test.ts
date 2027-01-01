@@ -5192,9 +5192,13 @@ async function runIntrospectInProcess(
   };
   if (envUrl === undefined) delete process.env.SCHEMAMILL_TEST_PG_URL;
   else process.env.SCHEMAMILL_TEST_PG_URL = envUrl;
-  if (options.cwd !== undefined) process.chdir(options.cwd);
   process.exitCode = 0;
+  let cwdChanged = false;
   try {
+    if (options.cwd !== undefined) {
+      process.chdir(options.cwd);
+      cwdChanged = true;
+    }
     await program.parseAsync(['node', 'schemamill', 'introspect', ...argv]);
     return { stdout, stderr, exitCode: process.exitCode, connections };
   } finally {
@@ -5203,7 +5207,7 @@ async function runIntrospectInProcess(
     process.exitCode = originalExitCode;
     if (originalUrl === undefined) delete process.env.SCHEMAMILL_TEST_PG_URL;
     else process.env.SCHEMAMILL_TEST_PG_URL = originalUrl;
-    if (options.cwd !== undefined) process.chdir(originalCwd);
+    if (cwdChanged) process.chdir(originalCwd);
   }
 }
 
