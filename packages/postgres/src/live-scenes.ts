@@ -10792,6 +10792,99 @@ const programmableRefusalsScene = (): LiveScene => {
   };
 };
 
+/**
+ * SQL-standard body refusal agreement: setup SQL installs one multi-statement `BEGIN ATOMIC`
+ * function on both databases, so both dumps carry the refused routine draft with the named
+ * `sql_body` marker and a flag diagnostic, and the catalog read must produce the same refusal
+ * instead of skipping the routine. A modeled plain table keeps the models non-empty. The
+ * scene declares `minServerMajor: 14` because SQL-standard bodies arrived in PostgreSQL 14.
+ */
+const sqlBodyRefusalScene = (): LiveScene => {
+  const plain = model(
+    table('refuse_atomic_probe', { columns: [column('id', { type: 'integer' })] }),
+  );
+  const detail =
+    'SQL-standard body on public.refuse_atomic() is not represented yet; the routine is marked unsupported';
+  return {
+    name: 'sql-body-refusal',
+    minServerMajor: 14,
+    setupSql:
+      'CREATE FUNCTION public.refuse_atomic() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;',
+    baseline: plain,
+    target: plain,
+    importChecks: [
+      {
+        description: 'both dumps carry the refused multi-statement SQL-standard routine draft',
+        failure: (imported, source) => {
+          const routine = (imported.model.routines ?? []).find(
+            (candidate) => candidate.name === 'refuse_atomic',
+          );
+          if (routine === undefined) return `${source}: refuse_atomic routine missing`;
+          if (routine.body !== '' || routine.bodyKind !== 'as' || routine.language !== 'sql') {
+            return `${source}: routine body: ${JSON.stringify({
+              body: routine.body,
+              bodyKind: routine.bodyKind,
+              language: routine.language,
+            })}`;
+          }
+          const forms = (routine.unsupportedForms ?? []).map(({ form, detail: refused }) => ({
+            form,
+            detail: refused,
+          }));
+          if (!isDeepStrictEqual(forms, [{ form: 'sql_body', detail }])) {
+            return `${source}: unsupportedForms: ${JSON.stringify(forms)}`;
+          }
+          const flags = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'flag' && diagnostic.code === 'unsupported-attribute',
+          );
+          if (
+            !isDeepStrictEqual(
+              flags.map(({ kind, code, object, message }) => ({ kind, code, object, message })),
+              [
+                {
+                  kind: 'flag',
+                  code: 'unsupported-attribute',
+                  object: 'public.refuse_atomic()',
+                  message: detail,
+                },
+              ],
+            )
+          ) {
+            return `${source}: flag diagnostics: ${JSON.stringify(flags)}`;
+          }
+          const errors = imported.diagnostics.filter((diagnostic) => diagnostic.kind === 'error');
+          return errors.length === 0
+            ? undefined
+            : `${source}: unexpected errors: ${errors
+                .map((diagnostic) => diagnostic.message)
+                .join('; ')}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the refused routine drafts',
+        failure: (applied, target) =>
+          isDeepStrictEqual(applied.model.routines, target.model.routines)
+            ? undefined
+            : 'the refused routine drafts differ between the applied and target imports',
+      },
+    ],
+    introspection: {
+      assert: 'flags',
+      expected: [
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: 'public.refuse_atomic()',
+          message: detail,
+        },
+      ],
+    },
+  };
+};
+
 /** Every scene, in the order the harness runs them. */
 export const scenes: readonly LiveScene[] = [
   createTableScene(),
@@ -10871,4 +10964,5 @@ export const scenes: readonly LiveScene[] = [
   programmablePrivilegesScene(),
   programmableCommentsScene(),
   programmableRefusalsScene(),
+  sqlBodyRefusalScene(),
 ];

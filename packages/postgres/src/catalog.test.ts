@@ -367,7 +367,6 @@ const routineRow = (
   owner: 'postgres',
   aclIsNull: true,
   privileges: [],
-  hasSqlBody: false,
   comment: null,
   ...rest,
 });
@@ -5066,7 +5065,6 @@ test('names and skips aggregates and window functions; a SQL-standard body keeps
           owner: null,
           aclIsNull: null,
           privileges: null,
-          hasSqlBody: null,
         }),
         routineRow(
           'public',
@@ -5078,14 +5076,12 @@ test('names and skips aggregates and window functions; a SQL-standard body keeps
             owner: null,
             aclIsNull: null,
             privileges: null,
-            hasSqlBody: null,
           },
         ),
         routineRow(
           'public',
           'sqlbody',
           'CREATE OR REPLACE FUNCTION public.sqlbody() RETURNS integer LANGUAGE sql RETURN 1',
-          { hasSqlBody: true },
         ),
       ],
     }),
@@ -5136,7 +5132,7 @@ test('names and skips aggregates and window functions; a SQL-standard body keeps
   ]);
 });
 
-test('skips a multi-statement SQL-standard body by name instead of failing the read', async () => {
+test('refuses a multi-statement SQL-standard body on the routine draft like the single-statement form', async () => {
   const read = await mapCatalog(
     payload({
       routines: [
@@ -5144,20 +5140,39 @@ test('skips a multi-statement SQL-standard body by name instead of failing the r
           'public',
           'multi',
           'CREATE OR REPLACE FUNCTION public.multi() RETURNS integer LANGUAGE sql\nBEGIN ATOMIC\n SELECT 1;\n SELECT 2;\nEND',
-          { hasSqlBody: true },
         ),
       ],
     }),
   );
 
-  assert.equal(read.model.routines, undefined);
+  const sqlBodyDetail =
+    'SQL-standard body on public.multi() is not represented yet; the routine is marked unsupported';
+  assert.deepEqual(read.model.routines, [
+    {
+      schema: 'public',
+      name: 'multi',
+      args: [],
+      kind: 'function',
+      body: '',
+      bodyKind: 'as',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      language: 'sql',
+      returnType: 'integer',
+      owner: 'postgres',
+      unsupportedForms: [
+        { form: 'sql_body', detail: sqlBodyDetail, position: { offset: 0, line: 1, column: 1 } },
+      ],
+    },
+  ]);
   assert.deepEqual(read.diagnostics, [
     {
-      kind: 'skip',
-      code: 'unsupported-statement',
-      object: 'public.multi',
-      message:
-        'routine public.multi has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet',
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.multi()',
+      message: sqlBodyDetail,
     },
   ]);
 });

@@ -606,6 +606,8 @@ function assertOnlyLoadBearingSetupSql(): void {
       "CREATE TABLE public.refuse_t (id integer);\nCREATE VIEW public.refuse_v AS SELECT id FROM public.refuse_t;\nCREATE FUNCTION public.refuse_fn() RETURNS trigger LANGUAGE plpgsql\nAS $$ BEGIN RETURN NEW; END $$;\nCREATE TRIGGER refuse_args AFTER INSERT ON public.refuse_t\nFOR EACH ROW EXECUTE FUNCTION public.refuse_fn('one');\nCREATE TRIGGER refuse_instead INSTEAD OF INSERT ON public.refuse_v\nFOR EACH ROW EXECUTE FUNCTION public.refuse_fn();\nCREATE RULE refuse_action AS ON INSERT TO public.refuse_t\nDO ALSO INSERT INTO public.refuse_t VALUES (NEW.id);\nCREATE AGGREGATE public.refuse_agg(integer) (SFUNC = int4pl, STYPE = integer);",
     'partition-child-guards':
       "CREATE TABLE public.part (k integer, payload text) PARTITION BY RANGE (k);\nCREATE TABLE public.part_1 PARTITION OF public.part FOR VALUES FROM (0) TO (10);\nALTER TABLE public.part ADD CONSTRAINT part_payload_check CHECK (payload <> '');\nALTER TABLE public.part_1 ADD CONSTRAINT part_1_payload_check CHECK (payload <> '');\nCREATE INDEX part_1_payload_idx ON public.part_1 (payload);\nALTER TABLE public.part_1 ADD CONSTRAINT part_1_pkey PRIMARY KEY (k);",
+    'sql-body-refusal':
+      'CREATE FUNCTION public.refuse_atomic() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;',
   };
   const modeledSchemaScenes = ['non-public-index-drop', 'introspection-tracer'];
 

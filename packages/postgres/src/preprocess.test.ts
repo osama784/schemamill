@@ -510,3 +510,226 @@ test('classifies COPY heads lexically, not textually', () => {
     assert.deepEqual(result.diagnostics, [], dump);
   }
 });
+
+test('keeps multi-statement BEGIN ATOMIC function and procedure bodies in one slice', () => {
+  const functionDump = [
+    `CREATE FUNCTION public.multi() RETURNS integer LANGUAGE sql`,
+    `BEGIN ATOMIC`,
+    `  SELECT 1;`,
+    `  SELECT 2;`,
+    `END;`,
+    `SELECT 3;`,
+  ].join('\n');
+  const functionResult = preprocessDump(functionDump);
+  assert.deepEqual(
+    functionResult.statements.map((statement) => statement.sql),
+    [functionDump.slice(0, functionDump.indexOf('SELECT 3;')).trimEnd(), 'SELECT 3;'],
+  );
+  const tailOffset = functionDump.indexOf('SELECT 3;');
+  assert.deepEqual(functionResult.statements[1], {
+    sql: 'SELECT 3;',
+    start: { offset: tailOffset, line: 6, column: 1 },
+    end: { offset: tailOffset + 'SELECT 3;'.length, line: 6, column: 10 },
+  });
+  assert.deepEqual(functionResult.diagnostics, []);
+
+  const withoutTrailingSemicolon = [
+    `CREATE OR REPLACE FUNCTION public.multi() RETURNS integer LANGUAGE sql`,
+    `BEGIN ATOMIC`,
+    `  SELECT 1;`,
+    `  SELECT 2;`,
+    `END`,
+  ].join('\n');
+  const catalogResult = preprocessDump(withoutTrailingSemicolon);
+  assert.deepEqual(
+    catalogResult.statements.map((statement) => statement.sql),
+    [withoutTrailingSemicolon],
+  );
+  assert.deepEqual(catalogResult.diagnostics, []);
+
+  const procedureDump = [
+    `CREATE PROCEDURE public.multi() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+    `SELECT 3;`,
+  ].join('\n');
+  const procedureResult = preprocessDump(procedureDump);
+  assert.deepEqual(
+    procedureResult.statements.map((statement) => statement.sql),
+    [
+      `CREATE PROCEDURE public.multi() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+      'SELECT 3;',
+    ],
+  );
+  assert.deepEqual(procedureResult.diagnostics, []);
+});
+
+test('keeps a single-statement BEGIN ATOMIC body in one slice', () => {
+  const dump = [
+    `CREATE FUNCTION public.one() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;`,
+    `SELECT 2;`,
+  ].join('\n');
+  const { statements, diagnostics } = preprocessDump(dump);
+
+  assert.deepEqual(
+    statements.map((statement) => statement.sql),
+    [
+      `CREATE FUNCTION public.one() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; END;`,
+      'SELECT 2;',
+    ],
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('tracks nested CASE ... END inside a BEGIN ATOMIC body', () => {
+  const dump = [
+    `CREATE FUNCTION public.chooser() RETURNS integer LANGUAGE sql`,
+    `BEGIN ATOMIC`,
+    `  SELECT CASE WHEN true THEN CASE WHEN false THEN 1 ELSE 2 END ELSE 3 END;`,
+    `  SELECT 2;`,
+    `END;`,
+    `SELECT 3;`,
+  ].join('\n');
+  const { statements, diagnostics } = preprocessDump(dump);
+
+  assert.deepEqual(
+    statements.map((statement) => statement.sql),
+    [dump.slice(0, dump.indexOf('END;\nSELECT 3;') + 'END;'.length), 'SELECT 3;'],
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('ignores CASE, END, and semicolons inside comments, strings, and dollar quotes in a BEGIN ATOMIC body', () => {
+  const dump = [
+    `CREATE FUNCTION public.lexical() RETURNS integer LANGUAGE sql`,
+    `BEGIN ATOMIC`,
+    `  SELECT 'CASE; END' AS a;`,
+    `  -- CASE; END`,
+    `  /* CASE; END /* nested END; CASE */ */`,
+    `  SELECT $$CASE; END$$ AS b;`,
+    `  SELECT $tag$ END; CASE $tag$ AS c;`,
+    `  SELECT 1;`,
+    `END;`,
+    `SELECT 2;`,
+  ].join('\n');
+  const { statements, diagnostics } = preprocessDump(dump);
+
+  assert.deepEqual(
+    statements.map((statement) => statement.sql),
+    [dump.slice(0, dump.indexOf('END;\nSELECT 2;') + 'END;'.length), 'SELECT 2;'],
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('does not let AS aliases or a nested SELECT begin atomic corrupt BEGIN ATOMIC depth', () => {
+  const dump = [
+    `CREATE FUNCTION public.aliased() RETURNS integer LANGUAGE sql`,
+    `BEGIN ATOMIC`,
+    `  SELECT 1 AS end;`,
+    `  SELECT 1 AS case;`,
+    `  SELECT begin atomic FROM t;`,
+    `  SELECT 2;`,
+    `END;`,
+    `SELECT 3;`,
+  ].join('\n');
+  const { statements, diagnostics } = preprocessDump(dump);
+
+  assert.deepEqual(
+    statements.map((statement) => statement.sql),
+    [dump.slice(0, dump.indexOf('END;\nSELECT 3;') + 'END;'.length), 'SELECT 3;'],
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('leaves BEGIN ATOMIC inside an AS dollar-quoted body untouched', () => {
+  const dump = [
+    `CREATE FUNCTION public.wrapped() RETURNS integer LANGUAGE sql`,
+    `AS $$BEGIN ATOMIC SELECT 1; SELECT 2; END;$$;`,
+    `SELECT 2;`,
+  ].join('\n');
+  const { statements, diagnostics } = preprocessDump(dump);
+
+  assert.deepEqual(
+    statements.map((statement) => statement.sql),
+    [
+      `CREATE FUNCTION public.wrapped() RETURNS integer LANGUAGE sql\nAS $$BEGIN ATOMIC SELECT 1; SELECT 2; END;$$;`,
+      'SELECT 2;',
+    ],
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('splits two BEGIN ATOMIC routines and surrounding transaction statements normally', () => {
+  const dump = [
+    `BEGIN;`,
+    `CREATE FUNCTION public.first() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+    `CREATE OR REPLACE PROCEDURE public.second() LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 ELSE 2 END; END;`,
+    `COMMIT;`,
+    `SELECT 3;`,
+  ].join('\n');
+  const { statements, diagnostics } = preprocessDump(dump);
+
+  assert.deepEqual(
+    statements.map((statement) => statement.sql),
+    [
+      `BEGIN;`,
+      `CREATE FUNCTION public.first() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+      `CREATE OR REPLACE PROCEDURE public.second() LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 ELSE 2 END; END;`,
+      `COMMIT;`,
+      'SELECT 3;',
+    ],
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('does not treat BEGIN ATOMIC in a non-routine statement or transaction as a block', () => {
+  const cases: ReadonlyArray<{ readonly dump: string; readonly statements: readonly string[] }> = [
+    {
+      dump: `SELECT begin atomic FROM t;\nSELECT 2;`,
+      statements: [`SELECT begin atomic FROM t;`, 'SELECT 2;'],
+    },
+    {
+      dump: `BEGIN WORK;\nSELECT 1;\nCOMMIT;`,
+      statements: ['BEGIN WORK;', 'SELECT 1;', 'COMMIT;'],
+    },
+  ];
+
+  for (const { dump, statements } of cases) {
+    const result = preprocessDump(dump);
+    assert.deepEqual(
+      result.statements.map((statement) => statement.sql),
+      statements,
+      dump,
+    );
+    assert.deepEqual(result.diagnostics, [], dump);
+  }
+});
+
+test('does not open an atomic block after a top-level RETURN or inside parentheses', () => {
+  const cases: ReadonlyArray<string> = [
+    `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN (SELECT begin atomic FROM t);`,
+    `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1 BEGIN ATOMIC SELECT 1 END;`,
+  ];
+
+  for (const dump of cases) {
+    const result = preprocessDump(dump);
+    assert.deepEqual(
+      result.statements.map((statement) => statement.sql),
+      [dump],
+      dump,
+    );
+    assert.deepEqual(result.diagnostics, [], dump);
+  }
+
+  const unchanged = [
+    `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1;`,
+    `CREATE FUNCTION g() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;`,
+  ].join('\n');
+  const result = preprocessDump(unchanged);
+  assert.deepEqual(
+    result.statements.map((statement) => statement.sql),
+    [
+      `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1;`,
+      `CREATE FUNCTION g() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;`,
+    ],
+  );
+  assert.deepEqual(result.diagnostics, []);
+});
