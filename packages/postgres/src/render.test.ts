@@ -6069,8 +6069,8 @@ test('a baseline-supplied plan treats a comment target as existence, not a colli
     ].join('\n'),
   );
 
-  // A baseline claim occupies its identity as existence; it is not a plan create, so a comment
-  // naming the same object from another relation is not refused as a collision with it.
+  // A baseline claim is not in the plan's create claims, so a comment target with the same name
+  // as a baseline index on another relation is not refused (behavioral pin, not a mutation kill).
   assert.equal(
     renderSql(
       planOf(
