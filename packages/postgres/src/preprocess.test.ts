@@ -704,16 +704,79 @@ test('does not treat BEGIN ATOMIC in a non-routine statement or transaction as a
 });
 
 test('does not open an atomic block after a top-level RETURN or inside parentheses', () => {
-  const cases: ReadonlyArray<string> = [
-    `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN (SELECT begin atomic FROM t);`,
-    `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1 BEGIN ATOMIC SELECT 1 END;`,
+  const cases: ReadonlyArray<{ readonly dump: string; readonly statements: readonly string[] }> = [
+    {
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN (SELECT begin atomic FROM t);`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN (SELECT begin atomic FROM t);`,
+      ],
+    },
+    {
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1 BEGIN ATOMIC SELECT 1 END;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1 BEGIN ATOMIC SELECT 1 END;`,
+      ],
+    },
+    {
+      // If RETURN did not suppress block opening, BEGIN ATOMIC would swallow the following
+      // statements and produce a single routine slice.
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1 BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1 BEGIN ATOMIC SELECT 1;`,
+        `SELECT 2;`,
+        `END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // A nested `begin atomic` inside parentheses is a plain expression, not a block opener.
+      dump: `CREATE FUNCTION f(a int DEFAULT ((SELECT begin atomic))) RETURNS int LANGUAGE sql RETURN 1; SELECT 2;`,
+      statements: [
+        `CREATE FUNCTION f(a int DEFAULT ((SELECT begin atomic))) RETURNS int LANGUAGE sql RETURN 1;`,
+        `SELECT 2;`,
+      ],
+    },
+    {
+      // A RETURN body suppresses block opening only within its own statement; the next routine
+      // must still open its BEGIN ATOMIC block.
+      dump: `CREATE FUNCTION r() RETURNS int LANGUAGE sql RETURN 1;\nCREATE FUNCTION a() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION r() RETURNS int LANGUAGE sql RETURN 1;`,
+        `CREATE FUNCTION a() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // A comment between BEGIN and ATOMIC is still trivia and still opens the block.
+      dump: `CREATE FUNCTION c() RETURNS int LANGUAGE sql BEGIN /* c */ ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION c() RETURNS int LANGUAGE sql BEGIN /* c */ ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // A newline between BEGIN and ATOMIC is still trivia and still opens the block.
+      dump: `CREATE FUNCTION nl() RETURNS int LANGUAGE sql BEGIN\nATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION nl() RETURNS int LANGUAGE sql BEGIN\nATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // A routine named `return` must not look like a RETURN body and suppress its block opener.
+      dump: `CREATE FUNCTION return() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION return() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
   ];
 
-  for (const dump of cases) {
+  for (const { dump, statements } of cases) {
     const result = preprocessDump(dump);
     assert.deepEqual(
       result.statements.map((statement) => statement.sql),
-      [dump],
+      statements,
       dump,
     );
     assert.deepEqual(result.diagnostics, [], dump);

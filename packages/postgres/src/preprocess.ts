@@ -580,7 +580,16 @@ function scanDump(text: string): RawScan {
             }
           }
         }
-      } else if (upper === 'RETURN' && parenDepth === 0) {
+      } else if (
+        upper === 'RETURN' &&
+        parenDepth === 0 &&
+        previousToken !== 'FUNCTION' &&
+        previousToken !== 'PROCEDURE' &&
+        previousToken !== 'RETURNS' &&
+        previousToken !== 'TO' &&
+        previousToken !== '=' &&
+        previousToken !== ','
+      ) {
         returnSeen = true;
       } else if (upper === 'BEGIN' && isRoutineHead() && parenDepth === 0 && !returnSeen) {
         const nextStart = skipTrivia(text, tokenEnd, text.length);
