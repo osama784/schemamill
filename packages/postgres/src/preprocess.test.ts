@@ -763,10 +763,82 @@ test('does not open an atomic block after a top-level RETURN or inside parenthes
       ],
     },
     {
-      // A routine named `return` must not look like a RETURN body and suppress its block opener.
+      // A routine named `return` must not look like a RETURN body.
       dump: `CREATE FUNCTION return() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
       statements: [
         `CREATE FUNCTION return() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // A schema-qualified routine named `return` must not look like a RETURN body.
+      dump: `CREATE FUNCTION public.return() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION public.return() RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // A procedure named `return` must not look like a RETURN body.
+      dump: `CREATE PROCEDURE return() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE PROCEDURE return() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `return` as a return type must not look like a RETURN body.
+      dump: `CREATE FUNCTION f() RETURNS return LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS return LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `RETURNS SETOF return` puts `return` after SETOF, not RETURNS.
+      dump: `CREATE FUNCTION f() RETURNS SETOF return LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS SETOF return LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `return` as a SET option value after TO must not look like a RETURN body.
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path TO return BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path TO return BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `return` as a SET option value after `=` must not look like a RETURN body.
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET work_mem = return BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET work_mem = return BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `return` after a comma in a SET value list must not look like a RETURN body.
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path TO a, return BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path TO a, return BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `return` as a SUPPORT function name must not look like a RETURN body.
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql SUPPORT return BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql SUPPORT return BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
+      // `return` as a column name inside `RETURNS TABLE (...)` is inside parentheses.
+      dump: `CREATE FUNCTION f() RETURNS TABLE (return int) LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS TABLE (return int) LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
         `SELECT 3;`,
       ],
     },
