@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`introspect --out` file destination** — `schemamill introspect [url] [--verbose] --out <path>` writes the command's bare `serializeModel(model)` bytes to a file through the shared exclusive-create CLI publisher, with `output target` diagnostics; the file receives exactly the bytes the same invocation would write to stdout, stdout is empty on success, and stderr diagnostics and exit codes are unchanged from the same invocation without `--out`. URL resolution, the catalog read, serialization, and diagnostics precede any output-path check or filesystem access; a thrown read, a Commander usage error, or an `error` finding publishes no artifact and leaves the target untouched (an `error` finding reports its diagnostics on stderr and exits 1), while a publish failure prints one `schemamill: output target …` line on stderr with empty stdout and exit 1. The publisher refuses an existing file, directory, or symlink and a missing parent, never overwrites or renames, does not create parents, does not expand `~`, and treats `-` as a literal filename; no-`--out` behavior is unchanged. [ADR 0070](docs/adr/0070-introspect-out-file-destination.md) records the decision and lifts ADR 0063's named `introspect --out` deferral while `report --out` stays deferred ([#384](https://github.com/osama784/schemamill/issues/384)).
+
 ### Fixed
 
 - **Multi-statement SQL-standard `BEGIN ATOMIC` routines are refused by name on both read paths** — dump import and catalog read now keep the routine draft with the existing `sql_body` unsupported form and a `flag`/`unsupported-attribute` diagnostic instead of failing to parse or being skipped, and the dump preprocessor keeps a `BEGIN ATOMIC … END` block intact so its inner semicolons no longer split the statement; the catalog's SQL-standard skip branch and its now-dead `hasSqlBody` column are removed. No model, render, or diff change; modeling SQL-standard bodies stays deferred ([ADR 0069](docs/adr/0069-sql-standard-body-refusal-agreement.md), [#360](https://github.com/osama784/schemamill/issues/360)).

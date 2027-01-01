@@ -4,6 +4,7 @@ import { catalogReader } from '@schemamill/postgres';
 import type { Command } from 'commander';
 
 import { formatDiagnostics, hasErrors } from './diagnostics.ts';
+import { emitOut } from './publish.ts';
 
 /**
  * The `introspect` command: one live PostgreSQL catalog read in, one canonical model on stdout.
@@ -24,6 +25,13 @@ import { formatDiagnostics, hasErrors } from './diagnostics.ts';
  * `--verbose`. Findings carry no source position, so no `line:column` suffix is printed. Exit
  * is 0 unless a read returned an `error` diagnostic.
  *
+ * `--out <path>` routes those same `serializeModel` bytes to a file destination through the shared
+ * exclusive-create publisher (`emitOut` in `publish.ts`), with the `output target` noun; stdout is
+ * empty and stderr diagnostics and exit codes are unchanged from the same invocation without
+ * `--out`. A read with an `error` diagnostic publishes no artifact and leaves any target untouched
+ * (a model carrying errors must not be persisted); that branch and all read/usage failures happen
+ * before any path check or filesystem access.
+ *
  * The optional `reader` parameter is the seam unit tests use to inject a fake read; the command
  * registered on the real program always uses `catalogReader`.
  */
@@ -39,7 +47,8 @@ export function registerIntrospect(
       'libpq connection string (URI or keyword/value) (default: SCHEMAMILL_TEST_PG_URL)',
     )
     .option('--verbose', 'list every catalog diagnostic')
-    .action(async (url: string | undefined, options: { verbose?: boolean }) => {
+    .option('--out <path>', 'write the artifact to a file instead of stdout')
+    .action(async (url: string | undefined, options: { verbose?: boolean; out?: string }) => {
       const connection = url || process.env.SCHEMAMILL_TEST_PG_URL || undefined;
       if (connection === undefined) {
         process.stderr.write('schemamill: SCHEMAMILL_TEST_PG_URL is not set\n');
@@ -57,10 +66,30 @@ export function registerIntrospect(
         return;
       }
 
-      process.stdout.write(serializeModel(result.model));
-      process.stderr.write(
-        formatDiagnostics('database', result.diagnostics, options.verbose === true),
+      const artifact = serializeModel(result.model);
+      const diagnosticsText = formatDiagnostics(
+        'database',
+        result.diagnostics,
+        options.verbose === true,
       );
-      process.exitCode = hasErrors(result.diagnostics) ? 1 : 0;
+
+      if (options.out === undefined) {
+        process.stdout.write(artifact);
+        process.stderr.write(diagnosticsText);
+        process.exitCode = hasErrors(result.diagnostics) ? 1 : 0;
+        return;
+      }
+
+      process.stderr.write(diagnosticsText);
+      if (hasErrors(result.diagnostics)) {
+        process.exitCode = 1;
+        return;
+      }
+      const published = await emitOut(options.out, artifact, 'output target');
+      if (!published) {
+        process.exitCode = 1;
+        return;
+      }
+      process.exitCode = 0;
     });
 }

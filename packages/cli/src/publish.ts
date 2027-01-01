@@ -3,7 +3,7 @@ import { lstat, link, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 
 /**
- * The one exclusive-create publisher shared by `export`, `compare`, and `plan`: `lstat` the
+ * The one exclusive-create publisher shared by `export`, `compare`, `plan`, and `introspect`: `lstat` the
  * target, write a uniquely named sibling temp, `link` temp to target, then `unlink` temp.
  * `rename` never appears: on POSIX it overwrites and would resurrect a silent-overwrite race.
  * `lstat` never follows a symlink, so a dangling symlink still refuses as an existing target.
@@ -13,8 +13,9 @@ import { basename, dirname, join, resolve } from 'node:path';
  * failure is a success with a named residual temp file.
  *
  * `targetNoun` parameterizes the one diagnostic template: `export` passes `export target` and
- * `compare`/`plan` pass `output target`, the filesystem destination distinct from the diff's
- * Target side. Returns `undefined` on success, or the single diagnostic line to print on stderr.
+ * `compare`/`plan`/`introspect` pass `output target`, the filesystem destination distinct from
+ * the diff's Target side. Returns `undefined` on success, or the single diagnostic line to print
+ * on stderr.
  */
 export async function publishArtifact(
   out: string,
