@@ -9722,6 +9722,60 @@ const unnamedNotNullOccupancyScene = (): LiveScene => {
 };
 
 /**
+ * Comment-target collision refusal. The scene itself is two identical simple models, so the live
+ * migration is empty and the pinned refusal is a pure plan fact. A twin plan pairs a comment on
+ * t1's unnamed index — resolved to `t1_a_idx` — with a target-only table t2 whose explicit index
+ * claims `t1_a_idx` on (b). Rendering the twin without a baseline refuses via the comment-target
+ * guard at every supported major; only the claim from t2 exists, so no two-create collision can
+ * win first.
+ */
+const commentTargetCollisionRefusalScene = (): LiveScene => {
+  const plain = model(
+    table('comment_target_probe', { columns: [column('id', { type: 'integer' })] }),
+  );
+  const baselineTwin = model(
+    table('t1', {
+      columns: [column('a', { type: 'integer' })],
+      indexes: [{ unique: false, columns: ['a'] }],
+    }),
+  );
+  const targetTwin = model(
+    table('t1', {
+      columns: [column('a', { type: 'integer' })],
+      indexes: [{ unique: false, columns: ['a'], comment: 'note' }],
+    }),
+    table('t2', {
+      columns: [column('b', { type: 'integer' })],
+      indexes: [{ unique: false, columns: ['b'], name: 't1_a_idx' }],
+    }),
+  );
+
+  return {
+    name: 'comment-target-collision-refusal',
+    baseline: plain,
+    target: plain,
+    planChecks: [
+      {
+        description: 'a comment target colliding with a same-named index create is refused exactly',
+        failure: (_steps, _plan, serverMajor) => {
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(baselineTwin, targetTwin), { targetVersion: serverMajor });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected =
+            'refusing to render: index creates on public.t1 would share the name "t1_a_idx": ' +
+            'an index named "t1_a_idx" on (b) and a comment on index "t1_a_idx"';
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
  * Row-level-security round trip. The baseline has two policies and RLS enabled but not forced;
  * the target changes one policy, removes the other, adds a third, and flips both state bits. All
  * policies are `PUBLIC`, so the scene needs no database roles. Its `introspection` assertion is
@@ -10776,6 +10830,7 @@ export const scenes: readonly LiveScene[] = [
   nonPublicIndexDropScene(),
   baselineIndexOccupancyScene(),
   unnamedNotNullOccupancyScene(),
+  commentTargetCollisionRefusalScene(),
   introspectionTracerScene(),
   introspectionIndexesScene(),
   introspectionIndexFamilyScene(),

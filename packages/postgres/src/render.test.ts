@@ -6199,7 +6199,11 @@ test('all seven whole-node comment-target variants use the shared name helper an
 });
 
 test('identity-only comment targets are skipped and still render unchanged', () => {
-  const cases: readonly { target: CommentTarget; statement: string }[] = [
+  const cases: readonly {
+    target: CommentTarget;
+    statement: string;
+    create?: { step: Step; statement: string };
+  }[] = [
     {
       target: { kind: 'table', table: identity('t') },
       statement: "COMMENT ON TABLE public.t IS 'note';",
@@ -6233,11 +6237,52 @@ test('identity-only comment targets are skipped and still render unchanged', () 
       target: { kind: 'extension', extension: { name: 'hstore' } },
       statement: "COMMENT ON EXTENSION hstore IS 'note';",
     },
+    {
+      // A routine has no index-name collision key, so its comment renders unchanged.
+      target: {
+        kind: 'routine',
+        routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+      },
+      statement: "COMMENT ON FUNCTION public.f(integer) IS 'note';",
+    },
+    {
+      // Not refused as a same-named constraint: a misclassified trigger target would either hit
+      // commentTargetServerName's assertNever or share the check create's identity and be skipped.
+      target: { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+      statement: "COMMENT ON TRIGGER tg ON public.t IS 'note';",
+      create: {
+        step: {
+          kind: 'add-check-constraint',
+          table: identity('t'),
+          checkConstraint: checkConstraint('a > 0', { name: 'tg' }),
+        },
+        statement: 'ALTER TABLE public.t ADD CONSTRAINT tg CHECK (a > 0);',
+      },
+    },
+    {
+      // Not refused as a same-named constraint: a misclassified rule target would either hit
+      // commentTargetServerName's assertNever or share the check create's identity and be skipped.
+      target: { kind: 'rule', rule: { table: identity('t'), name: 'r' } },
+      statement: "COMMENT ON RULE r ON public.t IS 'note';",
+      create: {
+        step: {
+          kind: 'add-check-constraint',
+          table: identity('t'),
+          checkConstraint: checkConstraint('a > 0', { name: 'r' }),
+        },
+        statement: 'ALTER TABLE public.t ADD CONSTRAINT r CHECK (a > 0);',
+      },
+    },
   ];
-  for (const { target, statement } of cases) {
+  for (const { target, statement, create } of cases) {
+    const steps =
+      create === undefined
+        ? [commentStep(target, 'note')]
+        : [create.step, commentStep(target, 'note')];
+    const statements = create === undefined ? [statement] : [create.statement, statement];
     assert.equal(
-      renderSql(planOf(commentStep(target, 'note')), { targetVersion: 18 }),
-      ['BEGIN;', statement, 'COMMIT;', ''].join('\n'),
+      renderSql(planOf(...steps), { targetVersion: 18 }),
+      ['BEGIN;', ...statements, 'COMMIT;', ''].join('\n'),
     );
   }
 });
