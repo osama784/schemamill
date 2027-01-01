@@ -43,12 +43,13 @@
  *   opens only on a statement whose leading keywords are `CREATE [OR REPLACE] FUNCTION` or
  *   `CREATE [OR REPLACE] PROCEDURE`, at parenthesis depth 0, after no top-level `RETURN`
  *   keyword. A top-level `RETURN` is excluded when it follows `FUNCTION`, `PROCEDURE`,
- *   `RETURNS`, `SETOF`, `SUPPORT`, `TO`, `=`, `,`, or `.` (so routine names, procedure names,
- *   return types, `SUPPORT` names, and `SET` option names/values such as
- *   `SET search_path TO return` or `SET work_mem = return` do not suppress block opening);
- *   `RETURN` inside parentheses is also ignored. Those exclusions cover the identifier
- *   positions enumerated here, not the full grammar: a `return` identifier in some other
- *   top-level routine-head position, or malformed input, could still be read as the keyword.
+ *   `RETURNS`, `SETOF`, `SUPPORT`, `SET`, `TO`, `=`, `,`, or `.` (so routine names, procedure
+ *   names, return types, `SUPPORT` names, `SET` option names via the `SET` arm such as
+ *   `SET return TO a`, and `SET` option values such as `SET search_path TO return` or
+ *   `SET work_mem = return` do not suppress block opening); `RETURN` inside parentheses is also
+ *   ignored. Those exclusions cover the identifier positions enumerated here, not the full
+ *   grammar: a `return` identifier in some other top-level routine-head position, or malformed
+ *   input, could still be read as the keyword.
  *   Inside the block it tracks `CASE`/`END` pairs with the `AS`-alias exclusion, ignores nested
  *   `BEGIN ATOMIC` tokens (a SQL-standard body holds SQL statements only), and does not
  *   validate SQL grammar.
@@ -595,6 +596,7 @@ function scanDump(text: string): RawScan {
         previousToken !== 'RETURNS' &&
         previousToken !== 'SETOF' &&
         previousToken !== 'SUPPORT' &&
+        previousToken !== 'SET' &&
         previousToken !== 'TO' &&
         previousToken !== '=' &&
         previousToken !== ',' &&

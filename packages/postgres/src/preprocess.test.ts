@@ -827,6 +827,14 @@ test('does not open an atomic block after a top-level RETURN or inside parenthes
       ],
     },
     {
+      // `return` as a SET option name after SET must not look like a RETURN body.
+      dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET return TO a BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
+      statements: [
+        `CREATE FUNCTION f() RETURNS int LANGUAGE sql SET return TO a BEGIN ATOMIC SELECT 1; SELECT 2; END;`,
+        `SELECT 3;`,
+      ],
+    },
+    {
       // `return` as a SUPPORT function name must not look like a RETURN body.
       dump: `CREATE FUNCTION f() RETURNS int LANGUAGE sql SUPPORT return BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;`,
       statements: [
