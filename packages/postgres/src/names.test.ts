@@ -11,7 +11,9 @@ import type {
 
 import {
   chooseNameAddition,
+  indexElementNames,
   makeObjectName,
+  pg18NotNullName,
   synthesizedCheckConstraintName,
   synthesizedForeignKeyName,
   synthesizedIndexName,
@@ -30,8 +32,13 @@ import {
 /** A table identity named `name` in `public`. */
 const table = (name: string): TableIdentity => ({ schema: 'public', name });
 
-/** An unnamed non-unique index on `columns`. */
-const index = (columns: readonly string[]): Index => ({ unique: false, columns });
+/** An unnamed non-unique index on `columns`, with optional `INCLUDE` and partial `WHERE`. */
+const index = (columns: Index['columns'], include?: readonly string[], where?: string): Index => ({
+  unique: false,
+  columns,
+  ...(include === undefined ? {} : { include }),
+  ...(where === undefined ? {} : { where }),
+});
 
 /** An unnamed unique constraint on `columns`. */
 const unique = (columns: readonly string[]): UniqueConstraint => ({ columns });
@@ -141,4 +148,94 @@ test('synthesized names predict the server form for long inputs', () => {
     `${'t'.repeat(55)}_a_check`,
   );
   assert.equal(synthesizedNotNullName(long, 'a'), `${'t'.repeat(52)}_a_not_null`);
+});
+
+test('the PostgreSQL 18 not-null formula agrees with the import formula under UTF-8', () => {
+  // PostgreSQL 18's ChooseConstraintName joins the unqualified relation name, the column, and
+  // `not_null`, clipping both name parts at UTF-8 boundaries. The import formula mirrors the same
+  // budget, so a name the server generates is the name the importer canonicalizes away.
+  const pairs: readonly (readonly [string, string])[] = [
+    ['t', 'c'],
+    ['Mixed Case', 'café'],
+    ['t'.repeat(70), 'a'],
+    ['t', 'a'.repeat(70)],
+    ['t'.repeat(40), 'a'.repeat(40)],
+    ['é'.repeat(40), 'ß'.repeat(20)],
+    ['t'.repeat(52), '🙂'.repeat(20)],
+  ];
+  for (const [tableName, column] of pairs) {
+    assert.equal(pg18NotNullName(tableName, column), synthesizedNotNullName(tableName, column));
+  }
+});
+
+test('the PostgreSQL 18 not-null name spends 53 bytes on the relation and column, never the label', () => {
+  assert.equal(pg18NotNullName('t', 'c'), 't_c_not_null');
+  assert.equal(pg18NotNullName('t'.repeat(70), 'a'), `${'t'.repeat(52)}_a_not_null`);
+  assert.equal(pg18NotNullName('t', 'a'.repeat(70)), `t_${'a'.repeat(52)}_not_null`);
+  // The longer part shrinks first; a tie alternates, ending one byte shorter on the relation.
+  assert.equal(
+    pg18NotNullName('x'.repeat(30), 'y'.repeat(30)),
+    `${'x'.repeat(27)}_${'y'.repeat(26)}_not_null`,
+  );
+  // A multibyte character is never split: 52 of the 53 available bytes fits 26 two-byte letters.
+  assert.equal(pg18NotNullName('é'.repeat(40), 'z'), `${'é'.repeat(26)}_z_not_null`);
+});
+
+test('indexElementNames labels columns, function calls, nullif, and opaque expressions', () => {
+  assert.deepEqual(indexElementNames(index(['a', 'b'])), ['a', 'b']);
+  const labels: readonly [string, string][] = [
+    ['lower(email)', 'lower'],
+    ['public.upper(name)', 'upper'],
+    ['nullif(a, b)', 'nullif'],
+    ['a + b', 'expr'],
+    ['(lower(x))', 'lower'],
+    ['"MixedCase"(x)', 'MixedCase'],
+    ['lower(x)::text', 'expr'],
+    ["lower(x) || 'y'", 'expr'],
+    ['CASE WHEN a THEN b ELSE c END', 'expr'],
+  ];
+  for (const [expression, label] of labels) {
+    assert.deepEqual(indexElementNames(index([{ expression }])), [label], expression);
+  }
+});
+
+test('indexElementNames appends INCLUDE and dedupes with numeric suffixes', () => {
+  assert.deepEqual(
+    indexElementNames(
+      index(['c', { expression: 'a + b' }, { expression: 'lower(x)' }], ['c', 'd']),
+    ),
+    ['c', 'expr', 'lower', 'c1', 'd'],
+  );
+  assert.deepEqual(indexElementNames(index([{ expression: 'a + b' }, { expression: 'c + d' }])), [
+    'expr',
+    'expr1',
+  ]);
+  // A literal `expr1` column cannot collide with a generated suffix.
+  assert.deepEqual(
+    indexElementNames(index([{ expression: 'a + b' }, { expression: 'c + d' }, 'expr1'])),
+    ['expr', 'expr1', 'expr11'],
+  );
+});
+
+test('indexElementNames truncates each label to fit 63 bytes minus its suffix', () => {
+  const long = 'a'.repeat(70);
+  assert.deepEqual(indexElementNames(index([long, long])), ['a'.repeat(63), `${'a'.repeat(62)}1`]);
+  assert.deepEqual(indexElementNames(index([{ expression: `${'f'.repeat(70)}(x)` }])), [
+    'f'.repeat(63),
+  ]);
+});
+
+test('synthesizedIndexName uses element labels and INCLUDE, never the partial WHERE', () => {
+  assert.equal(
+    synthesizedIndexName(table('t'), index([{ expression: 'lower(email)' }, 'a'], ['c'], 'a > 0')),
+    't_lower_a_c_idx',
+  );
+  assert.equal(synthesizedIndexName(table('t'), index([{ expression: 'a + b' }])), 't_expr_idx');
+  assert.equal(
+    synthesizedIndexName(
+      table('t'),
+      index([{ expression: 'lower(a)' }, { expression: 'upper(b)' }], ['lower_c']),
+    ),
+    't_lower_upper_lower_c_idx',
+  );
 });

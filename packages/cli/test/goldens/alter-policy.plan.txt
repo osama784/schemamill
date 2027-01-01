@@ -1,0 +1,6 @@
+1 step in one transaction:
+ 1. alter-policy  public.accounts: policy read_accounts: all, permissive, roles [writer], using id > 1, with check id < 500
+
+BEGIN;
+ALTER POLICY read_accounts ON public.accounts TO writer USING (id > 1) WITH CHECK (id < 500);
+COMMIT;

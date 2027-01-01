@@ -3,11 +3,17 @@ import { test } from 'node:test';
 
 import {
   assertNever,
+  canonicalDefaultPrivileges,
   canonicalIntType,
+  compareGrants,
   diff,
   effectiveIdentity,
   effectiveSequence,
+  indexElementsKey,
   plan,
+  ProgrammableDependencyError,
+  RoutineReplaceError,
+  SequenceOwnershipError,
   sequenceTypeBounds,
   sequenceTypeChange,
 } from './index.ts';
@@ -26,26 +32,53 @@ import type {
   CheckConstraint,
   Column,
   ColumnAttributes,
+  DefaultPrivilege,
+  ExclusionConstraint,
   Extension,
   ForeignKey,
+  Grant,
   Index,
+  IndexElement,
   Model,
+  Policy,
   PrimaryKey,
+  ProgrammableObjectIdentity,
+  RowLevelSecurity,
+  Routine,
+  RoutinePrivilege,
+  RoutineReference,
+  Rule,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
+  UnsupportedFormTarget,
   View,
+  ViewDependency,
+  ViewOutputColumn,
 } from './model.ts';
-import type { ChangeApplication, CommentTarget, Step, TransactionGroup } from './plan.ts';
-import { applyChange, emptyChangeApplication, groupSteps, TRANSACTIONAL } from './plan.ts';
+import type {
+  ChangeApplication,
+  CommentTarget,
+  ObjectPrivilegeTarget,
+  Step,
+  TransactionGroup,
+} from './plan.ts';
+import {
+  applyChange,
+  emptyChangeApplication,
+  groupSteps,
+  orderProgrammableKeys,
+  TRANSACTIONAL,
+} from './plan.ts';
 
 /**
- * Tests for the migration plan: the thirteen global phases with the eighteen table phases at their
- * center, dependency-ordered table drops, cycle breaking, primary-key changes that set
+ * Tests for the migration plan: the thirteen global phases and their lettered inserts with the
+ * eighteen table phases at their center, dependency-ordered table drops, cycle breaking, primary-key changes that set
  * surviving foreign keys aside, sequence ownership detaches and drop suppression, identity
  * drops, additions, alters and conversions, transaction grouping, determinism, and a
  * dependency-invariant simulator run over hand-built cases and seeded pseudo-random model
@@ -64,6 +97,15 @@ const column = (name: string, fields: Partial<Omit<Column, 'name'>> = {}): Colum
   ...fields,
 });
 
+/** A canonical policy: `FOR ALL`, permissive, `PUBLIC`, and no expressions unless stated. */
+const policy = (name: string, fields: Partial<Omit<Policy, 'name'>> = {}): Policy => ({
+  name,
+  command: 'all',
+  permissive: true,
+  roles: [],
+  ...fields,
+});
+
 interface TableParts {
   schema?: string;
   columns?: readonly Column[];
@@ -71,8 +113,15 @@ interface TableParts {
   foreignKeys?: readonly ForeignKey[];
   uniqueConstraints?: readonly UniqueConstraint[];
   checkConstraints?: readonly CheckConstraint[];
+  exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
+  rowLevelSecurity?: RowLevelSecurity;
   persistence?: TablePersistence;
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
   comment?: string;
 }
 
@@ -85,8 +134,17 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   foreignKeys: parts.foreignKeys ?? [],
   uniqueConstraints: parts.uniqueConstraints ?? [],
   checkConstraints: parts.checkConstraints ?? [],
+  ...(parts.exclusionConstraints === undefined
+    ? {}
+    : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
+  ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
 
@@ -132,6 +190,12 @@ const checkConstraint = (
   expression: string,
   rest: Partial<Omit<CheckConstraint, 'expression'>> = {},
 ): CheckConstraint => ({ expression, ...rest });
+
+/** An exclusion constraint on `elements`: unnamed unless overridden. */
+const exclusionConstraint = (
+  elements: string,
+  rest: Partial<Omit<ExclusionConstraint, 'elements'>> = {},
+): ExclusionConstraint => ({ elements, ...rest });
 
 /** A non-unique index on `columns`: unnamed unless overridden. */
 const index = (columns: readonly string[], rest: Partial<Omit<Index, 'columns'>> = {}): Index => ({
@@ -213,6 +277,10 @@ const view = (
   ...fields,
 });
 
+/** Output columns from `[name, type]` pairs, in order. */
+const viewColumns = (...pairs: readonly (readonly [string, string])[]): ViewOutputColumn[] =>
+  pairs.map(([name, type]) => ({ name, type }));
+
 /** A model of the given views, with no tables or sequences unless they are supplied. */
 const viewModel = (views: readonly View[], ...tables: Table[]): Model => ({
   tables,
@@ -234,6 +302,67 @@ const extensionModel = (extensions: readonly Extension[], ...tables: Table[]): M
   sequences: [],
   views: [],
   extensions,
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+  schema = 'public',
+): Routine => ({
+  schema,
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A table-targeted `AFTER INSERT` trigger on `tableName`, calling routine `f` by default. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Trigger, 'table' | 'name'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: identity('f'),
+  ...fields,
+});
+
+/** A `DO NOTHING` rule on `tableName`, `ON SELECT` unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'select',
+  ...fields,
+});
+
+/** A model of the given programmable families, empty unless supplied. */
+const programmableModel = (parts: {
+  readonly tables?: readonly Table[];
+  readonly routines?: readonly Routine[];
+  readonly triggers?: readonly Trigger[];
+  readonly rules?: readonly Rule[];
+}): Model => ({
+  tables: parts.tables ?? [],
+  sequences: [],
+  views: [],
+  extensions: [],
+  ...(parts.routines === undefined ? {} : { routines: parts.routines }),
+  ...(parts.triggers === undefined ? {} : { triggers: parts.triggers }),
+  ...(parts.rules === undefined ? {} : { rules: parts.rules }),
 });
 
 /**
@@ -291,8 +420,11 @@ interface SimulatedTable {
   readonly foreignKeys: Mutable<ForeignKey>[];
   readonly uniqueConstraints: Mutable<UniqueConstraint>[];
   readonly checkConstraints: Mutable<CheckConstraint>[];
+  readonly exclusionConstraints: Mutable<ExclusionConstraint>[];
   readonly indexes: Mutable<Index>[];
   persistence: TablePersistence | undefined;
+  owner: string | undefined;
+  privileges: readonly Grant[] | undefined;
   comment: string | undefined;
 }
 
@@ -302,7 +434,19 @@ interface SimulatedState {
   readonly sequences: Map<string, Mutable<Sequence>>;
   readonly views: Map<string, Mutable<View>>;
   readonly extensions: Map<string, Mutable<Extension>>;
+  readonly routines: Map<string, Mutable<Routine>>;
+  readonly triggers: Map<string, Mutable<Trigger>>;
+  readonly rules: Map<string, Mutable<Rule>>;
+  readonly defaultPrivileges: Mutable<DefaultPrivilege>[];
 }
+
+/** The map key of a routine identity: schema, name, and canonical argument types. */
+const routineKey = (identity: RoutineReference): string =>
+  JSON.stringify([identity.schema, identity.name, identity.args]);
+
+/** The map key of a table-targeted trigger or rule identity: target table, then name. */
+const programmableKey = (identity: ProgrammableObjectIdentity): string =>
+  JSON.stringify([identity.table.schema, identity.table.name, identity.name]);
 
 /** The map key of a table identity; JSON keeps any characters unambiguous. */
 const keyOf = (identity: TableIdentity): string => JSON.stringify([identity.schema, identity.name]);
@@ -352,6 +496,12 @@ const copyIdentityDescriptor = (identity: Identity): Identity => ({
   ...(identity.sequenceName === undefined ? {} : { sequenceName: { ...identity.sequenceName } }),
 });
 
+/** A copy of a column for the simulated state, with its identity descriptor copied too. */
+const copyColumnState = (entry: Column): Mutable<Column> => ({
+  ...entry,
+  ...(entry.identity === undefined ? {} : { identity: copyIdentityDescriptor(entry.identity) }),
+});
+
 /** A copy of `sequence`, independent of the caller's payload, including its owner. */
 const copySequenceState = (sequence: Sequence): Mutable<Sequence> => ({
   ...sequence,
@@ -392,32 +542,62 @@ const checkConstraintKey = (checkConstraint: CheckConstraint): string =>
     checkConstraint.enforcement ?? null,
   ]);
 
+/** A structural key for an exclusion constraint, comparing every field but the comment. */
+const exclusionConstraintKey = (entry: ExclusionConstraint): string =>
+  JSON.stringify([
+    entry.name ?? null,
+    entry.elements,
+    entry.accessMethod ?? null,
+    entry.where ?? null,
+    entry.deferrable ?? null,
+    entry.initiallyDeferred ?? null,
+  ]);
+
 /** A structural key for an index; `concurrently` is apply metadata and excluded. */
 const indexKey = (entry: Index): string =>
-  JSON.stringify([entry.name ?? null, entry.unique, entry.columns]);
+  JSON.stringify([
+    entry.name ?? null,
+    entry.unique,
+    indexElementsKey(entry.columns),
+    entry.include ?? null,
+    entry.where ?? null,
+  ]);
 
 /** The simulated state of `model`. */
 const stateOf = (model: Model): SimulatedState => {
   const tables = new Map<string, SimulatedTable>();
   for (const source of model.tables) {
     tables.set(keyOf(source), {
-      columns: new Map(source.columns.map((entry) => [entry.name, { ...entry }])),
+      columns: new Map(source.columns.map((entry) => [entry.name, copyColumnState(entry)])),
       primaryKey: source.primaryKey === undefined ? undefined : copyPrimaryKey(source.primaryKey),
       foreignKeys: source.foreignKeys.map(copyForeignKey),
       uniqueConstraints: source.uniqueConstraints.map(copyUniqueConstraint),
       checkConstraints: source.checkConstraints.map(copyCheckConstraint),
+      exclusionConstraints: (source.exclusionConstraints ?? []).map((entry) => ({ ...entry })),
       indexes: source.indexes.map(copyIndex),
       persistence: source.persistence,
+      owner: source.owner,
+      privileges: source.privileges === undefined ? undefined : structuredClone(source.privileges),
       comment: source.comment,
     });
   }
   const sequences = new Map<string, Mutable<Sequence>>();
   for (const source of model.sequences) sequences.set(keyOf(source), copySequenceState(source));
   const views = new Map<string, Mutable<View>>();
-  for (const source of model.views) views.set(keyOf(source), { ...source });
+  for (const source of model.views) views.set(keyOf(source), structuredClone(source));
   const extensions = new Map<string, Mutable<Extension>>();
   for (const source of model.extensions) extensions.set(extensionKey(source), { ...source });
-  return { tables, sequences, views, extensions };
+  const routines = new Map<string, Mutable<Routine>>();
+  for (const source of model.routines ?? [])
+    routines.set(routineKey(source), structuredClone(source));
+  const triggers = new Map<string, Mutable<Trigger>>();
+  for (const source of model.triggers ?? [])
+    triggers.set(programmableKey(source), structuredClone(source));
+  const rules = new Map<string, Mutable<Rule>>();
+  for (const source of model.rules ?? [])
+    rules.set(programmableKey(source), structuredClone(source));
+  const defaultPrivileges = (model.defaultPrivileges ?? []).map((entry) => structuredClone(entry));
+  return { tables, sequences, views, extensions, routines, triggers, rules, defaultPrivileges };
 };
 
 /**
@@ -529,6 +709,53 @@ const commentTargetNode = (
       assert.ok(column !== undefined, `comment on missing column ${target.column} of ${key}`);
       return column;
     }
+    case 'identity-sequence': {
+      const key = keyOf(target.table);
+      const table = state.tables.get(key);
+      assert.ok(table !== undefined, `comment on identity of missing table ${key}`);
+      const column = table.columns.get(target.column);
+      assert.ok(
+        column !== undefined,
+        `comment on identity of missing column ${target.column} of ${key}`,
+      );
+      const identity: Mutable<Identity> | undefined = column.identity;
+      assert.ok(identity !== undefined, `comment on missing identity of ${key}.${target.column}`);
+      if (identity.sequenceName !== undefined && target.sequenceName !== undefined) {
+        assert.deepStrictEqual(
+          identity.sequenceName,
+          target.sequenceName,
+          `comment on identity of ${key}.${target.column} must carry the live sequence name`,
+        );
+      }
+      return {
+        get comment(): string | undefined {
+          return identity.comment;
+        },
+        set comment(value: string | undefined) {
+          if (value === undefined) delete identity.comment;
+          else identity.comment = value;
+        },
+      };
+    }
+    case 'not-null': {
+      const key = keyOf(target.table);
+      const table = state.tables.get(key);
+      assert.ok(table !== undefined, `comment on not-null constraint of missing table ${key}`);
+      const column = table.columns.get(target.column.name);
+      assert.ok(
+        column !== undefined,
+        `comment on missing not-null constraint on ${key}.${target.column.name}`,
+      );
+      return {
+        get comment(): string | undefined {
+          return column.notNullComment;
+        },
+        set comment(value: string | undefined) {
+          if (value === undefined) delete column.notNullComment;
+          else column.notNullComment = value;
+        },
+      };
+    }
     case 'sequence': {
       const key = keyOf(target.sequence);
       const sequence = state.sequences.get(key);
@@ -542,10 +769,45 @@ const commentTargetNode = (
       assert.equal(view.materialized, target.materialized, `comment on ${key} must carry its kind`);
       return view;
     }
+    case 'view-column': {
+      const key = keyOf(target.view);
+      const view = state.views.get(key);
+      assert.ok(view !== undefined, `comment on column of missing view ${key}`);
+      const column = (view.columns ?? []).find((entry) => entry.name === target.column);
+      assert.ok(column !== undefined, `comment on missing column ${target.column} of ${key}`);
+      return {
+        get comment(): string | undefined {
+          return column.comment;
+        },
+        set comment(value: string | undefined) {
+          const mutable = column as Mutable<ViewOutputColumn>;
+          if (value === undefined) delete mutable.comment;
+          else mutable.comment = value;
+        },
+      };
+    }
     case 'extension': {
       const key = extensionKey(target.extension);
       const found = state.extensions.get(key);
       assert.ok(found !== undefined, `comment on missing extension ${key}`);
+      return found;
+    }
+    case 'routine': {
+      const key = routineKey(target.routine);
+      const found = state.routines.get(key);
+      assert.ok(found !== undefined, `comment on missing routine ${key}`);
+      return found;
+    }
+    case 'trigger': {
+      const key = programmableKey(target.trigger);
+      const found = state.triggers.get(key);
+      assert.ok(found !== undefined, `comment on missing trigger ${key}`);
+      return found;
+    }
+    case 'rule': {
+      const key = programmableKey(target.rule);
+      const found = state.rules.get(key);
+      assert.ok(found !== undefined, `comment on missing rule ${key}`);
       return found;
     }
     case 'index': {
@@ -598,8 +860,58 @@ const commentTargetNode = (
       assert.ok(found !== undefined, `comment on missing foreign key of ${key}`);
       return found;
     }
+    case 'exclusion-constraint': {
+      const key = keyOf(target.table);
+      const table = state.tables.get(key);
+      assert.ok(table !== undefined, `comment on constraint of missing table ${key}`);
+      const found = table.exclusionConstraints.find(
+        (entry) =>
+          exclusionConstraintKey(entry) === exclusionConstraintKey(target.exclusionConstraint),
+      );
+      assert.ok(found !== undefined, `comment on missing exclusion constraint of ${key}`);
+      return found;
+    }
   }
 };
+
+/** A live object whose role owner and grants a privilege step can change. */
+interface PrivilegeNode {
+  owner: string | undefined;
+  privileges: readonly Grant[] | undefined;
+}
+
+/** The live table, sequence, or routine a privilege step addresses. */
+const privilegeNode = (state: SimulatedState, object: ObjectPrivilegeTarget): PrivilegeNode => {
+  switch (object.kind) {
+    case 'table': {
+      const node = state.tables.get(keyOf(object.table));
+      assert.ok(node !== undefined, `privilege step on missing table ${keyOf(object.table)}`);
+      return node;
+    }
+    case 'sequence': {
+      const node = state.sequences.get(keyOf(object.sequence));
+      assert.ok(node !== undefined, `privilege step on missing sequence ${keyOf(object.sequence)}`);
+      return node as PrivilegeNode;
+    }
+    case 'routine': {
+      const node = state.routines.get(routineKey(object.routine));
+      assert.ok(
+        node !== undefined,
+        `privilege step on missing routine ${routineKey(object.routine)}`,
+      );
+      return node as PrivilegeNode;
+    }
+  }
+};
+
+/** The scope key of a default-privilege statement, ignoring its grants. */
+const defaultPrivilegeScope = (privilege: DefaultPrivilege): string =>
+  JSON.stringify([
+    privilege.roles ?? null,
+    privilege.schemas ?? null,
+    privilege.objectType,
+    privilege.kind,
+  ]);
 
 /** Applies one step to `state`, failing the test when the step is illegal there. */
 const applyStep = (state: SimulatedState, step: Step): void => {
@@ -611,14 +923,18 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       const key = keyOf(step.table);
       assert.equal(state.tables.has(key), false, `create-table of live table ${key}`);
       state.tables.set(key, {
-        columns: new Map(step.table.columns.map((entry) => [entry.name, { ...entry }])),
+        columns: new Map(step.table.columns.map((entry) => [entry.name, copyColumnState(entry)])),
         primaryKey:
           step.table.primaryKey === undefined ? undefined : copyPrimaryKey(step.table.primaryKey),
         foreignKeys: [],
         uniqueConstraints: [],
         checkConstraints: [],
+        exclusionConstraints: [],
         indexes: [],
         persistence: step.table.persistence,
+        owner: step.table.owner,
+        privileges:
+          step.table.privileges === undefined ? undefined : structuredClone(step.table.privileges),
         comment: step.table.comment,
       });
       return;
@@ -714,7 +1030,7 @@ const applyStep = (state: SimulatedState, step: Step): void => {
         false,
         `add-column of live ${step.column.name} on ${key}`,
       );
-      table.columns.set(step.column.name, { ...step.column });
+      table.columns.set(step.column.name, copyColumnState(step.column));
       return;
     }
     case 'alter-column': {
@@ -740,6 +1056,10 @@ const applyStep = (state: SimulatedState, step: Step): void => {
             if (field.after === undefined) delete altered.default;
             else altered.default = field.after;
             break;
+          case 'generated':
+            if (field.after === undefined) delete altered.generated;
+            else altered.generated = { ...field.after };
+            break;
           case 'collation':
             if (field.after === undefined) delete altered.collation;
             else altered.collation = field.after;
@@ -751,6 +1071,10 @@ const applyStep = (state: SimulatedState, step: Step): void => {
           case 'compression':
             if (field.after === undefined) delete altered.compression;
             else altered.compression = field.after;
+            break;
+          case 'statisticsTarget':
+            if (field.after === undefined) delete altered.statisticsTarget;
+            else altered.statisticsTarget = field.after;
             break;
           default:
             // `case 'default':` above is the column field named 'default'; this `default:` is
@@ -790,6 +1114,10 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       );
       altered.notNull = true;
       if (step.name !== undefined) altered.notNullName = step.name;
+      return;
+    }
+    case 'alter-storage-parameters': {
+      // Storage parameters are not part of the structural state the simulator compares.
       return;
     }
     case 'alter-persistence': {
@@ -928,15 +1256,60 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       table.checkConstraints.splice(found, 1);
       return;
     }
-    case 'create-index':
-    case 'create-index-concurrently': {
+    case 'add-exclusion-constraint': {
       const key = keyOf(step.table);
       const table = state.tables.get(key);
-      assert.ok(table !== undefined, `${step.kind} on missing table ${key}`);
-      for (const name of step.index.columns) {
+      assert.ok(table !== undefined, `add-exclusion-constraint on missing table ${key}`);
+      assert.ok(
+        !table.exclusionConstraints.some(
+          (entry) =>
+            exclusionConstraintKey(entry) === exclusionConstraintKey(step.exclusionConstraint),
+        ),
+        `add-exclusion-constraint of live ${exclusionConstraintKey(step.exclusionConstraint)} on ${key}`,
+      );
+      table.exclusionConstraints.push({ ...step.exclusionConstraint });
+      return;
+    }
+    case 'drop-exclusion-constraint': {
+      const key = keyOf(step.table);
+      const table = state.tables.get(key);
+      assert.ok(table !== undefined, `drop-exclusion-constraint on missing table ${key}`);
+      const found = table.exclusionConstraints.findIndex(
+        (entry) =>
+          exclusionConstraintKey(entry) === exclusionConstraintKey(step.exclusionConstraint),
+      );
+      assert.notEqual(
+        found,
+        -1,
+        `drop-exclusion-constraint of missing ${exclusionConstraintKey(step.exclusionConstraint)} on ${key}`,
+      );
+      table.exclusionConstraints.splice(found, 1);
+      return;
+    }
+    case 'create-index':
+    case 'create-index-concurrently': {
+      if (step.owner.kind === 'materialized-view') {
+        const key = keyOf(step.owner.view);
+        const view = state.views.get(key);
+        assert.ok(view !== undefined, `${step.kind} on missing view ${key}`);
+        assert.equal(view.materialized, true, `${step.kind} on plain view ${key}`);
+        const entryKey = indexKey(step.index);
+        const indexes = view.indexes ?? [];
         assert.ok(
-          table.columns.has(name),
-          `${step.kind} on ${key} covering missing column ${name}`,
+          !indexes.some((entry) => indexKey(entry) === entryKey),
+          `${step.kind} of live ${entryKey} on ${key}`,
+        );
+        view.indexes = [...indexes, copyIndex(step.index)];
+        return;
+      }
+      const key = keyOf(step.owner.table);
+      const table = state.tables.get(key);
+      assert.ok(table !== undefined, `${step.kind} on missing table ${key}`);
+      for (const element of step.index.columns) {
+        if (typeof element !== 'string') continue;
+        assert.ok(
+          table.columns.has(element),
+          `${step.kind} on ${key} covering missing column ${element}`,
         );
       }
       const entryKey = indexKey(step.index);
@@ -949,7 +1322,19 @@ const applyStep = (state: SimulatedState, step: Step): void => {
     }
     case 'drop-index':
     case 'drop-index-concurrently': {
-      const key = keyOf(step.table);
+      if (step.owner.kind === 'materialized-view') {
+        const key = keyOf(step.owner.view);
+        const view = state.views.get(key);
+        assert.ok(view !== undefined, `${step.kind} on missing view ${key}`);
+        const indexes = [...(view.indexes ?? [])];
+        const found = indexes.findIndex((entry) => indexKey(entry) === indexKey(step.index));
+        assert.notEqual(found, -1, `${step.kind} of missing ${indexKey(step.index)} on ${key}`);
+        indexes.splice(found, 1);
+        if (indexes.length === 0) delete view.indexes;
+        else view.indexes = indexes;
+        return;
+      }
+      const key = keyOf(step.owner.table);
       const table = state.tables.get(key);
       assert.ok(table !== undefined, `${step.kind} on missing table ${key}`);
       const found = table.indexes.findIndex((entry) => indexKey(entry) === indexKey(step.index));
@@ -1016,6 +1401,19 @@ const applyStep = (state: SimulatedState, step: Step): void => {
           case 'cycle':
             altered.cycle = field.after;
             break;
+          case 'owner':
+            assert.equal(altered.owner, field.before, `owner of ${keyOf(step.sequence)}`);
+            altered.owner = field.after;
+            break;
+          case 'privileges':
+            assert.deepStrictEqual(
+              altered.privileges ?? [],
+              field.before ?? [],
+              `privileges of ${keyOf(step.sequence)}`,
+            );
+            altered.privileges =
+              field.after === undefined ? undefined : structuredClone(field.after);
+            break;
           default:
             assertNever(field, 'sequence field');
         }
@@ -1032,7 +1430,12 @@ const applyStep = (state: SimulatedState, step: Step): void => {
         assert.ok(live !== undefined, `replace-view of missing view ${key}`);
         assert.equal(live.materialized, step.view.materialized, `replace-view of ${key} kind`);
       }
-      state.views.set(key, { ...step.view });
+      // CREATE MATERIALIZED VIEW never creates its indexes; separate index steps populate
+      // the simulated array so a view's final state matches the target model.
+      state.views.set(key, {
+        ...structuredClone(step.view),
+        ...(step.view.indexes === undefined ? {} : { indexes: [] }),
+      });
       return;
     }
     case 'drop-view': {
@@ -1070,12 +1473,148 @@ const applyStep = (state: SimulatedState, step: Step): void => {
       state.extensions.delete(key);
       return;
     }
-    case 'comment': {
-      const node = commentTargetNode(state, step.target);
-      if (step.text === undefined) delete node.comment;
-      else node.comment = step.text;
+    case 'alter-owner': {
+      privilegeNode(state, step.object).owner = step.owner;
       return;
     }
+    case 'grant': {
+      const node = privilegeNode(state, step.object);
+      const grants = node.privileges === undefined ? [] : [...node.privileges];
+      assert.equal(
+        grants.some((grant) => JSON.stringify(grant) === JSON.stringify(step.grant)),
+        false,
+        `grant of an already-held privilege on ${JSON.stringify(step.object)}`,
+      );
+      grants.push(step.grant);
+      node.privileges = grants;
+      return;
+    }
+    case 'revoke': {
+      const node = privilegeNode(state, step.object);
+      const grants = (node.privileges ?? []).filter(
+        (grant) => JSON.stringify(grant) !== JSON.stringify(step.grant),
+      );
+      assert.equal(grants.length, (node.privileges ?? []).length - 1, `revoke of a missing grant`);
+      node.privileges = grants;
+      return;
+    }
+    case 'alter-default-privileges': {
+      const scope = defaultPrivilegeScope(step.privilege);
+      const index = state.defaultPrivileges.findIndex(
+        (candidate) => defaultPrivilegeScope(candidate) === scope,
+      );
+      const grants = structuredClone(step.privilege.grants);
+      if (step.privilege.kind === 'grant' || index !== -1) {
+        if (index === -1) {
+          state.defaultPrivileges.push(structuredClone(step.privilege));
+        } else {
+          const found = state.defaultPrivileges[index]!;
+          found.grants = [...found.grants, ...grants];
+        }
+        return;
+      }
+      // A REVOKE step with no matching revoke scope undoes grants of the baseline grant scope.
+      const grantScope = defaultPrivilegeScope({ ...step.privilege, kind: 'grant' });
+      const grantIndex = state.defaultPrivileges.findIndex(
+        (candidate) => defaultPrivilegeScope(candidate) === grantScope,
+      );
+      if (grantIndex === -1) {
+        state.defaultPrivileges.push(structuredClone(step.privilege));
+        return;
+      }
+      const held = state.defaultPrivileges[grantIndex]!;
+      held.grants = held.grants.filter(
+        (grant) => !grants.some((other) => JSON.stringify(grant) === JSON.stringify(other)),
+      );
+      if (held.grants.length === 0) state.defaultPrivileges.splice(grantIndex, 1);
+      return;
+    }
+    case 'comment': {
+      const node = commentTargetNode(state, step.target);
+      node.comment = step.text;
+      if (step.text === undefined) delete node.comment;
+      return;
+    }
+    case 'create-routine': {
+      const key = routineKey(step.routine);
+      if (step.replace === true) {
+        assert.ok(state.routines.has(key), `create-routine replace of missing routine ${key}`);
+      } else {
+        assert.equal(state.routines.has(key), false, `create-routine of live routine ${key}`);
+      }
+      state.routines.set(key, structuredClone(step.routine));
+      return;
+    }
+    case 'drop-routine': {
+      const key = routineKey(step.routine);
+      assert.ok(state.routines.has(key), `drop-routine of missing routine ${key}`);
+      for (const trigger of state.triggers.values()) {
+        assert.ok(
+          !(
+            trigger.function.schema === step.routine.schema &&
+            trigger.function.name === step.routine.name
+          ),
+          `drop-routine ${key} while live trigger ${programmableKey(trigger)} calls it`,
+        );
+      }
+      state.routines.delete(key);
+      return;
+    }
+    case 'create-trigger': {
+      const key = programmableKey(step.trigger);
+      assert.equal(state.triggers.has(key), false, `create-trigger of live trigger ${key}`);
+      assert.ok(
+        state.tables.has(keyOf(step.trigger.table)),
+        `create-trigger on missing table ${keyOf(step.trigger.table)}`,
+      );
+      assert.ok(
+        [...state.routines.values()].some(
+          (routine) =>
+            routine.schema === step.trigger.function.schema &&
+            routine.name === step.trigger.function.name,
+        ),
+        `create-trigger ${key} calls missing routine ${step.trigger.function.schema}.${step.trigger.function.name}`,
+      );
+      state.triggers.set(key, structuredClone(step.trigger));
+      return;
+    }
+    case 'drop-trigger': {
+      const key = programmableKey(step.trigger);
+      assert.ok(state.triggers.has(key), `drop-trigger of missing trigger ${key}`);
+      state.triggers.delete(key);
+      return;
+    }
+    case 'create-rule': {
+      const key = programmableKey(step.rule);
+      if (step.replace === true) {
+        assert.ok(state.rules.has(key), `create-rule replace of missing rule ${key}`);
+      } else {
+        assert.equal(state.rules.has(key), false, `create-rule of live rule ${key}`);
+      }
+      assert.ok(
+        state.tables.has(keyOf(step.rule.table)),
+        `create-rule on missing table ${keyOf(step.rule.table)}`,
+      );
+      state.rules.set(key, structuredClone(step.rule));
+      return;
+    }
+    case 'drop-rule': {
+      const key = programmableKey(step.rule);
+      assert.ok(state.rules.has(key), `drop-rule of missing rule ${key}`);
+      state.rules.delete(key);
+      return;
+    }
+    case 'create-policy':
+    case 'drop-policy':
+    case 'alter-policy':
+    case 'alter-row-level-security':
+    case 'attach-partition':
+    case 'detach-partition':
+    case 'alter-partitioning':
+    case 'refuse-unsupported-form':
+      // The dependency simulator models structural state only; policies, RLS flags, partition
+      // membership, and refusal markers are tracked by their own tests.
+      return;
     default:
       // Exhaustiveness guard: deleting a case or this clause must fail typecheck/tests (#36).
       assertNever(step, 'step kind');
@@ -1107,6 +1646,12 @@ const assertSameState = (state: SimulatedState, target: Model): void => {
     }
     assert.deepStrictEqual(actual.primaryKey, expected.primaryKey, `primary key of ${key}`);
     assert.deepStrictEqual(actual.persistence, expected.persistence, `persistence of ${key}`);
+    assert.equal(actual.owner, expected.owner, `owner of ${key}`);
+    assert.deepStrictEqual(
+      actual.privileges ?? [],
+      expected.privileges ?? [],
+      `privileges of ${key}`,
+    );
     assert.equal(actual.comment, expected.comment, `comment of ${key}`);
     assert.deepStrictEqual(
       actual.foreignKeys.map(foreignKeyKey).sort(),
@@ -1122,6 +1667,11 @@ const assertSameState = (state: SimulatedState, target: Model): void => {
       actual.checkConstraints.map(checkConstraintKey).sort(),
       expected.checkConstraints.map(checkConstraintKey).sort(),
       `check constraints of ${key}`,
+    );
+    assert.deepStrictEqual(
+      actual.exclusionConstraints.map(exclusionConstraintKey).sort(),
+      (expected.exclusionConstraints ?? []).map(exclusionConstraintKey).sort(),
+      `exclusion constraints of ${key}`,
     );
     assert.deepStrictEqual(
       actual.indexes.map(indexKey).sort(),
@@ -1142,6 +1692,11 @@ const assertSameState = (state: SimulatedState, target: Model): void => {
       commentPairs(actual.checkConstraints, checkConstraintKey),
       commentPairs(expected.checkConstraints, checkConstraintKey),
       `check-constraint comments of ${key}`,
+    );
+    assert.deepStrictEqual(
+      commentPairs(actual.exclusionConstraints, exclusionConstraintKey),
+      commentPairs(expected.exclusionConstraints ?? [], exclusionConstraintKey),
+      `exclusion-constraint comments of ${key}`,
     );
     assert.deepStrictEqual(
       commentPairs(actual.indexes, indexKey),
@@ -1181,6 +1736,11 @@ const assertSameState = (state: SimulatedState, target: Model): void => {
       `extension ${extensionKey(expected)}`,
     );
   }
+  assert.deepStrictEqual(
+    canonicalDefaultPrivileges(state.defaultPrivileges),
+    target.defaultPrivileges ?? [],
+    'default privileges',
+  );
 };
 
 /**
@@ -1981,8 +2541,9 @@ const generatePair = (random: Random): { baseline: Model; target: Model } => {
     );
     retainDistinct(
       generated.indexes,
-      (member) => member.columns.every((name) => columnNames.has(name)),
-      (member) => JSON.stringify([member.name]),
+      (member) =>
+        member.columns.every((element) => typeof element !== 'string' || columnNames.has(element)),
+      (member) => JSON.stringify([member.name, indexElementsKey(member.columns)]),
     );
     for (const entry of generated.columns) {
       if (entry.identity !== undefined && canonicalIntType(entry.type) === undefined) {
@@ -2121,7 +2682,7 @@ test('an empty step list has no transaction groups', () => {
   );
 });
 
-test('every current step kind is classified, and only the concurrent kinds stand alone', () => {
+test('every current step kind is classified, and only the concurrent index kinds stand alone', () => {
   const kinds: readonly Step['kind'][] = [
     'create-schema',
     'create-table',
@@ -2131,7 +2692,12 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'alter-column',
     'drop-not-null',
     'add-not-null',
+    'alter-storage-parameters',
     'alter-persistence',
+    'attach-partition',
+    'detach-partition',
+    'alter-partitioning',
+    'refuse-unsupported-form',
     'add-identity',
     'drop-identity',
     'alter-identity',
@@ -2143,10 +2709,16 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'drop-unique-constraint',
     'add-check-constraint',
     'drop-check-constraint',
+    'add-exclusion-constraint',
+    'drop-exclusion-constraint',
     'create-index',
     'drop-index',
     'create-index-concurrently',
     'drop-index-concurrently',
+    'create-policy',
+    'drop-policy',
+    'alter-policy',
+    'alter-row-level-security',
     'create-sequence',
     'drop-sequence',
     'alter-sequence',
@@ -2156,11 +2728,31 @@ test('every current step kind is classified, and only the concurrent kinds stand
     'create-extension',
     'alter-extension',
     'drop-extension',
+    'create-routine',
+    'drop-routine',
+    'create-trigger',
+    'drop-trigger',
+    'create-rule',
+    'drop-rule',
+    'alter-owner',
+    'grant',
+    'revoke',
+    'alter-default-privileges',
     'comment',
   ];
 
-  assert.equal(kinds.length, 34);
+  assert.equal(kinds.length, 55);
   assert.deepStrictEqual(Object.keys(TRANSACTIONAL).sort(), [...kinds].sort());
+  assert.equal(
+    kinds.filter((kind) => TRANSACTIONAL[kind]).length,
+    53,
+    '53 kinds are transactional at the kind level',
+  );
+  assert.equal(TRANSACTIONAL['create-policy'], true);
+  assert.equal(TRANSACTIONAL['drop-policy'], true);
+  assert.equal(TRANSACTIONAL['alter-policy'], true);
+  assert.equal(TRANSACTIONAL['alter-row-level-security'], true);
+  assert.equal(TRANSACTIONAL['detach-partition'], true, 'a plain detach is transactional');
   for (const kind of kinds) {
     const standalone = kind === 'create-index-concurrently' || kind === 'drop-index-concurrently';
     assert.equal(TRANSACTIONAL[kind], !standalone, kind);
@@ -2291,6 +2883,7 @@ test('an added table becomes a create-table step and trailing foreign-key steps'
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -2304,6 +2897,7 @@ test('an added table becomes a create-table step and trailing foreign-key steps'
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     { kind: 'add-foreign-key', table: identity('orders'), foreignKey: ordersForeignKey },
@@ -3447,6 +4041,7 @@ test('a mixed migration pins the exact step sequence across the nine original ta
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     { kind: 'add-column', table: identity('users'), column: column('email') },
@@ -3499,11 +4094,12 @@ test('an added table attaches its constraints and indexes in phase order', () =>
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     { kind: 'add-unique-constraint', table: identity('users'), uniqueConstraint: unique },
     { kind: 'add-check-constraint', table: identity('users'), checkConstraint: check },
-    { kind: 'create-index', table: identity('users'), index: entry },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('users') }, index: entry },
   ]);
   simulate(model(), model(users));
 });
@@ -3600,6 +4196,103 @@ test('a check constraint add, change, or drop becomes its own step', () => {
   simulate(model(strict), model(loose));
 });
 
+test('an exclusion constraint add, change, or drop becomes its own step', () => {
+  const columns = [column('a')];
+  const before = table('t', {
+    columns,
+    exclusionConstraints: [exclusionConstraint('a WITH =', { name: 't_excl' })],
+  });
+  const after = table('t', {
+    columns,
+    exclusionConstraints: [exclusionConstraint('a WITH =', { name: 't_excl', where: 'a > 0' })],
+  });
+  const without = table('t', { columns });
+
+  assertPlan(model(without), model(before), [
+    {
+      kind: 'add-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: exclusionConstraint('a WITH =', { name: 't_excl' }),
+    },
+  ]);
+  assertPlan(model(before), model(without), [
+    {
+      kind: 'drop-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: exclusionConstraint('a WITH =', { name: 't_excl' }),
+    },
+  ]);
+  assertPlan(model(before), model(after), [
+    {
+      kind: 'drop-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: exclusionConstraint('a WITH =', { name: 't_excl' }),
+    },
+    {
+      kind: 'add-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: exclusionConstraint('a WITH =', { name: 't_excl', where: 'a > 0' }),
+    },
+  ]);
+});
+
+test('exclusion drops follow check drops and exclusion adds follow check adds', () => {
+  const columns = [column('a')];
+  const baseline = table('t', {
+    columns,
+    checkConstraints: [checkConstraint('a > 0')],
+    exclusionConstraints: [exclusionConstraint('a WITH =')],
+  });
+  const target = table('t', {
+    columns,
+    checkConstraints: [checkConstraint('a > 1')],
+    exclusionConstraints: [exclusionConstraint('a WITH <>')],
+  });
+
+  assert.deepStrictEqual(plan(model(baseline), model(target)).steps, [
+    {
+      kind: 'drop-check-constraint',
+      table: identity('t'),
+      checkConstraint: checkConstraint('a > 0'),
+    },
+    {
+      kind: 'drop-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: exclusionConstraint('a WITH ='),
+    },
+    {
+      kind: 'add-check-constraint',
+      table: identity('t'),
+      checkConstraint: checkConstraint('a > 1'),
+    },
+    {
+      kind: 'add-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: exclusionConstraint('a WITH <>'),
+    },
+  ]);
+});
+
+test('an added table attaches its exclusion constraints with their own steps', () => {
+  const entry = exclusionConstraint('a WITH =', { name: 't_excl' });
+  const added = table('t', { columns: [column('a')], exclusionConstraints: [entry] });
+
+  const withoutExclusions: Mutable<Table> = { ...added };
+  delete (withoutExclusions as { exclusionConstraints?: readonly ExclusionConstraint[] })
+    .exclusionConstraints;
+  assert.deepStrictEqual(plan(model(), model(added)).steps, [
+    {
+      kind: 'create-table',
+      table: withoutExclusions,
+    },
+    {
+      kind: 'add-exclusion-constraint',
+      table: identity('t'),
+      exclusionConstraint: entry,
+    },
+  ]);
+});
+
 test('an index add or drop becomes its own step', () => {
   const columns = [column('email')];
   const entry = index(['email'], { name: 'users_email_idx', unique: true });
@@ -3607,10 +4300,10 @@ test('an index add or drop becomes its own step', () => {
   const withIndex = table('users', { columns, indexes: [entry] });
 
   assertPlan(model(without), model(withIndex), [
-    { kind: 'create-index', table: identity('users'), index: entry },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('users') }, index: entry },
   ]);
   assertPlan(model(withIndex), model(without), [
-    { kind: 'drop-index', table: identity('users'), index: entry },
+    { kind: 'drop-index', owner: { kind: 'table', table: identity('users') }, index: entry },
   ]);
   simulate(model(without), model(withIndex));
   simulate(model(withIndex), model(without));
@@ -3624,8 +4317,8 @@ test('a changed index decomposes into a drop and a create', () => {
   const target = table('t', { columns, indexes: [after] });
 
   assertPlan(model(baseline), model(target), [
-    { kind: 'drop-index', table: identity('t'), index: before },
-    { kind: 'create-index', table: identity('t'), index: after },
+    { kind: 'drop-index', owner: { kind: 'table', table: identity('t') }, index: before },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('t') }, index: after },
   ]);
   simulate(model(baseline), model(target));
 });
@@ -3647,9 +4340,14 @@ test('an added concurrent index stands alone after the transactional steps', () 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
-    { kind: 'create-index-concurrently', table: identity('users'), index: entry },
+    {
+      kind: 'create-index-concurrently',
+      owner: { kind: 'table', table: identity('users') },
+      index: entry,
+    },
   ]);
   assert.deepStrictEqual(groups, [
     { start: 0, end: 1, transactional: true },
@@ -3665,7 +4363,11 @@ test('a dropped concurrent index is a standalone step', () => {
 
   const { steps, groups } = plan(model(users), model(table('users', { columns })));
   assert.deepStrictEqual(steps, [
-    { kind: 'drop-index-concurrently', table: identity('users'), index: entry },
+    {
+      kind: 'drop-index-concurrently',
+      owner: { kind: 'table', table: identity('users') },
+      index: entry,
+    },
   ]);
   assert.deepStrictEqual(groups, [{ start: 0, end: 1, transactional: false }]);
   simulate(model(users), model(table('users', { columns })));
@@ -3685,8 +4387,12 @@ test('a changed index takes each flag from its own side', () => {
   // The baseline's flag drives the drop; the target's flag drives the create.
   const escalating = plan(model(lazySource), model(concurrentTarget));
   assert.deepStrictEqual(escalating.steps, [
-    { kind: 'drop-index', table: identity('t'), index: source },
-    { kind: 'create-index-concurrently', table: identity('t'), index: targetConcurrent },
+    { kind: 'drop-index', owner: { kind: 'table', table: identity('t') }, index: source },
+    {
+      kind: 'create-index-concurrently',
+      owner: { kind: 'table', table: identity('t') },
+      index: targetConcurrent,
+    },
   ]);
   assert.deepStrictEqual(escalating.groups, [
     { start: 0, end: 1, transactional: true },
@@ -3695,8 +4401,12 @@ test('a changed index takes each flag from its own side', () => {
 
   const settling = plan(model(concurrentSource), model(lazyTarget));
   assert.deepStrictEqual(settling.steps, [
-    { kind: 'drop-index-concurrently', table: identity('t'), index: sourceConcurrent },
-    { kind: 'create-index', table: identity('t'), index: target },
+    {
+      kind: 'drop-index-concurrently',
+      owner: { kind: 'table', table: identity('t') },
+      index: sourceConcurrent,
+    },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('t') }, index: target },
   ]);
   assert.deepStrictEqual(settling.groups, [
     { start: 0, end: 1, transactional: false },
@@ -3805,7 +4515,7 @@ test('a mixed migration pins the exact step sequence across all eighteen table p
     // Phase 1: drop-foreign-key.
     { kind: 'drop-foreign-key', table: identity('kept'), foreignKey: obsoleteForeignKey },
     // Phase 2: drop-index.
-    { kind: 'drop-index', table: identity('kept'), index: obsoleteIndex },
+    { kind: 'drop-index', owner: { kind: 'table', table: identity('kept') }, index: obsoleteIndex },
     // Phase 3: drop-check-constraint.
     { kind: 'drop-check-constraint', table: identity('kept'), checkConstraint: obsoleteCheck },
     // Phase 4: drop-unique-constraint.
@@ -3839,6 +4549,7 @@ test('a mixed migration pins the exact step sequence across all eighteen table p
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     // Phase 9: add-column.
@@ -3866,8 +4577,8 @@ test('a mixed migration pins the exact step sequence across all eighteen table p
     { kind: 'add-check-constraint', table: identity('fresh'), checkConstraint: freshCheck },
     { kind: 'add-check-constraint', table: identity('kept'), checkConstraint: liveCheck },
     // Phase 17: create-index.
-    { kind: 'create-index', table: identity('fresh'), index: freshIndex },
-    { kind: 'create-index', table: identity('kept'), index: liveIndex },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('fresh') }, index: freshIndex },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('kept') }, index: liveIndex },
     // Phase 18: add-foreign-key.
     { kind: 'add-foreign-key', table: identity('fresh'), foreignKey: freshForeignKey },
     { kind: 'add-foreign-key', table: identity('kept'), foreignKey: liveForeignKey },
@@ -3959,6 +4670,38 @@ test('an alter-column step keeps the diff order and carries the target attribute
   simulate(baseline, target);
 });
 
+test('an alter-column step carries a statistics-target field and the target carrier value', () => {
+  const baseline = model(table('t', { columns: [column('c', { statisticsTarget: 100 })] }));
+  const target = model(table('t', { columns: [column('c', { statisticsTarget: 500 })] }));
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'alter-column',
+      table: identity('t'),
+      name: 'c',
+      fields: [{ field: 'statisticsTarget', before: 100, after: 500 }],
+      attributes: { type: 'text', statisticsTarget: 500 },
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an alter-column step carries a statistics-target reset with no carrier value', () => {
+  const baseline = model(table('t', { columns: [column('c', { statisticsTarget: 500 })] }));
+  const target = model(table('t', { columns: [column('c')] }));
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'alter-column',
+      table: identity('t'),
+      name: 'c',
+      fields: [{ field: 'statisticsTarget', before: 500 }],
+      attributes: { type: 'text' },
+    },
+  ]);
+  simulate(baseline, target);
+});
+
 test('a create-table step carries the added table persistence as a copy', () => {
   const source = table('t', {
     columns: [
@@ -4014,7 +4757,11 @@ test('a deep-frozen model with constraints and indexes can be planned, and steps
   assert.deepStrictEqual(steps, [
     { kind: 'add-unique-constraint', table: identity('users'), uniqueConstraint: sourceUnique },
     { kind: 'add-check-constraint', table: identity('users'), checkConstraint: sourceCheck },
-    { kind: 'create-index', table: identity('users'), index: sourceIndex },
+    {
+      kind: 'create-index',
+      owner: { kind: 'table', table: identity('users') },
+      index: sourceIndex,
+    },
   ]);
 
   const uniqueStep = steps[0];
@@ -4176,6 +4923,7 @@ test('a removed identity drops in the first phase, before the rest of the plan',
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
   ]);
@@ -4501,6 +5249,7 @@ test('identity steps pin the exact phase order across a mixed migration', () => 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -4926,6 +5675,163 @@ test('a removed sequence whose owner survives is dropped explicitly, in identity
   );
 });
 
+/**
+ * Plans `baseline` to `target` and returns the `SequenceOwnershipError` it must throw, failing
+ * when planning succeeds or throws any other error.
+ */
+const ownershipError = (baseline: Model, target: Model): SequenceOwnershipError => {
+  try {
+    plan(baseline, target);
+  } catch (error) {
+    if (error instanceof SequenceOwnershipError) return error;
+    throw error;
+  }
+  assert.fail('plan must refuse the dangling target owner');
+};
+
+test('a target sequence owned by a missing table is refused', () => {
+  const error = ownershipError(
+    model(),
+    sequenceModel([sequence('s', { ownedBy: owner('absent', 'id') })]),
+  );
+
+  assert.equal(error.name, 'SequenceOwnershipError');
+  assert.equal(
+    error.message,
+    'sequence public.s is owned by public.absent.id, but the target model has no table public.absent',
+  );
+  assert.deepStrictEqual(error.sequence, identity('s'));
+  assert.deepStrictEqual(error.owner, owner('absent', 'id'));
+  assert.equal(error.missing, 'table');
+});
+
+test('a target sequence owned by a missing column is refused', () => {
+  const t = table('t', { columns: [column('a')] });
+  const error = ownershipError(
+    model(t),
+    sequenceModel([sequence('s', { ownedBy: owner('t', 'id') })], t),
+  );
+
+  assert.equal(
+    error.message,
+    'sequence public.s is owned by public.t.id, but the target model has no column id on table public.t',
+  );
+  assert.deepStrictEqual(error.sequence, identity('s'));
+  assert.deepStrictEqual(error.owner, owner('t', 'id'));
+  assert.equal(error.missing, 'column');
+});
+
+test('a target with no sequences, or only unowned sequences and no tables, still plans', () => {
+  assertPlan(model(), model(), []);
+  assertPlan(model(), sequenceModel([sequence('s')]), [
+    { kind: 'create-sequence', sequence: sequence('s') },
+  ]);
+});
+
+test('a dangling baseline owner with a valid target owner plans one attach, not a detach', () => {
+  const t = table('t', { columns: [column('id', { type: 'bigint', notNull: true })] });
+
+  // The baseline owner table is absent too, but only target owners are validated. The sole
+  // ownership step attaches the target owner over the dangling baseline one; no detach runs.
+  assertPlan(
+    sequenceModel([sequence('s', { ownedBy: owner('gone', 'id') })], t),
+    sequenceModel([sequence('s', { ownedBy: owner('t', 'id') })], t),
+    [
+      {
+        kind: 'alter-sequence',
+        sequence: identity('s'),
+        fields: [{ field: 'ownedBy', before: owner('gone', 'id'), after: owner('t', 'id') }],
+      },
+    ],
+  );
+});
+
+test('SequenceOwnershipError is exported from the core barrel as a named Error subclass', () => {
+  const error = ownershipError(
+    model(),
+    sequenceModel([sequence('s', { ownedBy: owner('absent', 'id') })]),
+  );
+
+  assert.ok(error instanceof Error);
+  assert.ok(error instanceof SequenceOwnershipError);
+  assert.equal(error.name, 'SequenceOwnershipError');
+});
+
+test('owner lookup is schema-sensitive: a same-named table in another schema does not resolve', () => {
+  const publicT = table('t', { columns: [column('id', { type: 'bigint' })] });
+  const error = ownershipError(
+    model(publicT),
+    sequenceModel([sequence('s', { ownedBy: owner('t', 'id', 'other') })], publicT),
+  );
+
+  assert.equal(error.missing, 'table');
+  assert.deepStrictEqual(error.owner.table, identity('t', 'other'));
+  assert.equal(
+    error.message,
+    'sequence public.s is owned by other.t.id, but the target model has no table other.t',
+  );
+});
+
+test('an identical dangling owner on baseline and target is refused before the diff runs', () => {
+  const dangling = sequenceModel([sequence('s', { ownedBy: owner('absent', 'id') })]);
+  assert.deepStrictEqual(diff(dangling, dangling), []);
+
+  const error = ownershipError(dangling, dangling);
+
+  assert.equal(error.missing, 'table');
+  assert.deepStrictEqual(error.sequence, identity('s'));
+});
+
+test('an owner whose table and column are both missing reports the missing table', () => {
+  const error = ownershipError(
+    model(),
+    sequenceModel([sequence('s', { ownedBy: owner('t', 'id') })]),
+  );
+
+  assert.equal(error.missing, 'table');
+  assert.equal(
+    error.message,
+    'sequence public.s is owned by public.t.id, but the target model has no table public.t',
+  );
+});
+
+test('a baseline owner column the baseline lacks emits the explicit drop', () => {
+  const baselineTable = table('t', { columns: [column('a')] });
+
+  // The baseline is malformed: column `b` does not exist. Only target owners are validated, so
+  // planning still succeeds, but an owner that does not resolve in the baseline model can no
+  // longer suppress the explicit drop and leak the sequence.
+  assertPlan(sequenceModel([sequence('s', { ownedBy: owner('t', 'b') })], baselineTable), model(), [
+    { kind: 'drop-table', table: identity('t') },
+    { kind: 'drop-sequence', sequence: identity('s') },
+  ]);
+});
+
+test('a baseline owner that resolves in the baseline model still suppresses the explicit drop', () => {
+  const baselineTable = table('t', { columns: [column('a')] });
+
+  assertPlan(sequenceModel([sequence('s', { ownedBy: owner('t', 'a') })], baselineTable), model(), [
+    { kind: 'drop-table', table: identity('t') },
+  ]);
+});
+
+test('two dangling target sequences report the smaller identity whichever order they arrive in', () => {
+  const sequences = [
+    sequence('z_seq', { ownedBy: owner('absent_z', 'id') }),
+    sequence('a_seq', { ownedBy: owner('absent_a', 'id') }),
+  ];
+
+  const forward = ownershipError(model(), sequenceModel(sequences));
+  const reversed = ownershipError(model(), sequenceModel([...sequences].reverse()));
+
+  for (const error of [forward, reversed]) {
+    assert.deepStrictEqual(error.sequence, identity('a_seq'));
+    assert.deepStrictEqual(error.owner, owner('absent_a', 'id'));
+    assert.equal(error.missing, 'table');
+  }
+  assert.equal(reversed.message, forward.message);
+});
+
 test('ownership attaches, then option alters, then sequence drops', () => {
   const t = table('t', {
     columns: [column('id', { type: 'bigint', notNull: true }), column('x', { type: 'bigint' })],
@@ -5007,7 +5913,9 @@ test('a deep-frozen model with sequences can be planned, and steps are independe
 });
 
 test('a deep-frozen model with a changed sequence can be planned without mutation', () => {
-  const t = table('t', { columns: [column('id', { type: 'bigint', notNull: true })] });
+  const t = table('t', {
+    columns: [column('id', { type: 'bigint', notNull: true }), column('other', { type: 'bigint' })],
+  });
   const baseline = deepFreeze(sequenceModel([sequence('s', { ownedBy: owner('t', 'id') })], t));
   const target = deepFreeze(sequenceModel([sequence('s', { ownedBy: owner('t', 'other') })], t));
 
@@ -5141,7 +6049,13 @@ test('applyChange writes each outer change kind into its buckets', () => {
         checkConstraintAdds: [
           { kind: 'add-check-constraint', table: identity('fresh'), checkConstraint: addedCheck },
         ],
-        indexCreates: [{ kind: 'create-index', table: identity('fresh'), index: addedIndex }],
+        indexCreates: [
+          {
+            kind: 'create-index',
+            owner: { kind: 'table', table: identity('fresh') },
+            index: addedIndex,
+          },
+        ],
         identityAdds: [
           {
             kind: 'add-identity',
@@ -5193,6 +6107,66 @@ test('applyChange writes each outer change kind into its buckets', () => {
             kind: 'alter-sequence',
             sequence: identity('s'),
             fields: [{ field: 'increment', before: '1', after: '5' }],
+          },
+        ],
+      },
+    },
+    {
+      name: 'default-privileges-changed',
+      change: {
+        kind: 'default-privileges-changed',
+        before: [],
+        after: [
+          {
+            objectType: 'table',
+            kind: 'grant',
+            grants: [{ grantee: 'app', privileges: ['SELECT'] }],
+          },
+        ],
+      },
+      buckets: {
+        defaultPrivilegeSteps: [
+          {
+            kind: 'alter-default-privileges',
+            privilege: {
+              objectType: 'table',
+              kind: 'grant',
+              grants: [{ grantee: 'app', privileges: ['SELECT'] }],
+            },
+          },
+        ],
+      },
+    },
+    {
+      name: 'sequence-changed (role owner and grants)',
+      change: sequenceChanged([
+        { field: 'owner', before: 'postgres', after: 'app' },
+        {
+          field: 'privileges',
+          before: [{ grantee: 'reader', privileges: 'ALL' }],
+          after: [{ grantee: 'reader', privileges: ['USAGE'] }],
+        },
+      ]),
+      buckets: {
+        ownerAlters: [
+          {
+            kind: 'alter-owner',
+            object: { kind: 'sequence', sequence: identity('s') },
+            owner: 'app',
+          },
+        ],
+        revokeSteps: [
+          {
+            kind: 'revoke',
+            object: { kind: 'sequence', sequence: identity('s') },
+            grant: { grantee: 'reader', privileges: 'ALL' },
+          },
+        ],
+        grantSteps: [
+          {
+            kind: 'grant',
+            object: { kind: 'sequence', sequence: identity('s') },
+            grant: { grantee: 'reader', privileges: ['USAGE'] },
           },
         ],
       },
@@ -5284,6 +6258,44 @@ test('applyChange writes each table change kind into its buckets', () => {
       change: tableChanged({ kind: 'persistence-changed', before: 'unlogged' }),
       buckets: {
         persistenceAlters: [{ kind: 'alter-persistence', table: identity('t') }],
+      },
+    },
+    {
+      name: 'owner-changed',
+      change: tableChanged({ kind: 'owner-changed', before: 'postgres', after: 'app' }),
+      buckets: {
+        ownerAlters: [
+          { kind: 'alter-owner', object: { kind: 'table', table: identity('t') }, owner: 'app' },
+        ],
+      },
+    },
+    {
+      name: 'owner-changed (removal emits nothing)',
+      change: tableChanged({ kind: 'owner-changed', before: 'postgres' }),
+      buckets: {},
+    },
+    {
+      name: 'privileges-changed',
+      change: tableChanged({
+        kind: 'privileges-changed',
+        before: [{ grantee: 'reader', privileges: 'ALL' }],
+        after: [{ grantee: 'reader', privileges: ['SELECT'] }],
+      }),
+      buckets: {
+        revokeSteps: [
+          {
+            kind: 'revoke',
+            object: { kind: 'table', table: identity('t') },
+            grant: { grantee: 'reader', privileges: 'ALL' },
+          },
+        ],
+        grantSteps: [
+          {
+            kind: 'grant',
+            object: { kind: 'table', table: identity('t') },
+            grant: { grantee: 'reader', privileges: ['SELECT'] },
+          },
+        ],
       },
     },
     {
@@ -5426,22 +6438,46 @@ test('applyChange writes each table change kind into its buckets', () => {
       name: 'index-added',
       change: tableChanged({ kind: 'index-added', index: afterIndex }),
       buckets: {
-        indexCreates: [{ kind: 'create-index', table: identity('t'), index: afterIndex }],
+        indexCreates: [
+          {
+            kind: 'create-index',
+            owner: { kind: 'table', table: identity('t') },
+            index: afterIndex,
+          },
+        ],
       },
     },
     {
       name: 'index-removed',
       change: tableChanged({ kind: 'index-removed', index: beforeIndex }),
       buckets: {
-        indexDrops: [{ kind: 'drop-index', table: identity('t'), index: beforeIndex }],
+        indexDrops: [
+          {
+            kind: 'drop-index',
+            owner: { kind: 'table', table: identity('t') },
+            index: beforeIndex,
+          },
+        ],
       },
     },
     {
       name: 'index-changed',
       change: tableChanged({ kind: 'index-changed', before: beforeIndex, after: afterIndex }),
       buckets: {
-        indexDrops: [{ kind: 'drop-index', table: identity('t'), index: beforeIndex }],
-        indexCreates: [{ kind: 'create-index', table: identity('t'), index: afterIndex }],
+        indexDrops: [
+          {
+            kind: 'drop-index',
+            owner: { kind: 'table', table: identity('t') },
+            index: beforeIndex,
+          },
+        ],
+        indexCreates: [
+          {
+            kind: 'create-index',
+            owner: { kind: 'table', table: identity('t') },
+            index: afterIndex,
+          },
+        ],
       },
     },
   ];
@@ -5832,7 +6868,7 @@ test('seeded pairs keep diff and plan deterministic and order-independent', () =
   }
 });
 
-/** The 27 array buckets of a `ChangeApplication`, in interface order. */
+/** The array buckets of a `ChangeApplication`, in interface order. */
 const applicationArrays = [
   'foreignKeyDrops',
   'primaryKeyDrops',
@@ -5841,13 +6877,20 @@ const applicationArrays = [
   'tableCreates',
   'columnAdds',
   'columnAlters',
+  'storageParameterAlters',
   'persistenceAlters',
+  'partitionDetaches',
+  'partitionAlters',
+  'partitionAttaches',
+  'refusals',
   'primaryKeyAdds',
   'foreignKeyAdds',
   'uniqueConstraintDrops',
   'uniqueConstraintAdds',
   'checkConstraintDrops',
   'checkConstraintAdds',
+  'exclusionConstraintDrops',
+  'exclusionConstraintAdds',
   'indexDrops',
   'indexCreates',
   'identityDrops',
@@ -5858,9 +6901,19 @@ const applicationArrays = [
   'extensionCreates',
   'extensionAlters',
   'extensionDrops',
+  'viewIndexDrops',
   'viewDrops',
   'viewCreates',
+  'viewIndexCreates',
   'viewReplaces',
+  'routineCreates',
+  'routineDrops',
+  'triggerRuleDrops',
+  'triggerRuleCreates',
+  'revokeSteps',
+  'grantSteps',
+  'ownerAlters',
+  'defaultPrivilegeSteps',
   'comments',
   'ownershipChanges',
   'removedSequences',
@@ -5891,13 +6944,20 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
     tableCreates: 0,
     columnAdds: 0,
     columnAlters: 0,
+    storageParameterAlters: 0,
     persistenceAlters: 0,
+    partitionDetaches: 0,
+    partitionAlters: 0,
+    partitionAttaches: 0,
+    refusals: 0,
     primaryKeyAdds: 0,
     foreignKeyAdds: 0,
     uniqueConstraintDrops: 0,
     uniqueConstraintAdds: 0,
     checkConstraintDrops: 0,
     checkConstraintAdds: 0,
+    exclusionConstraintDrops: 0,
+    exclusionConstraintAdds: 0,
     indexDrops: 0,
     indexCreates: 0,
     identityDrops: 0,
@@ -5908,9 +6968,19 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
     extensionCreates: 0,
     extensionAlters: 0,
     extensionDrops: 0,
+    viewIndexDrops: 0,
     viewDrops: 0,
     viewCreates: 0,
+    viewIndexCreates: 0,
     viewReplaces: 0,
+    routineCreates: 0,
+    routineDrops: 0,
+    triggerRuleDrops: 0,
+    triggerRuleCreates: 0,
+    revokeSteps: 0,
+    grantSteps: 0,
+    ownerAlters: 0,
+    defaultPrivilegeSteps: 0,
     comments: 0,
     ownershipChanges: 0,
     removedSequences: 0,
@@ -5931,10 +7001,13 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
         counts.foreignKeyAdds += change.table.foreignKeys.length;
         counts.uniqueConstraintAdds += change.table.uniqueConstraints.length;
         counts.checkConstraintAdds += change.table.checkConstraints.length;
+        counts.exclusionConstraintAdds += change.table.exclusionConstraints?.length ?? 0;
         counts.indexCreates += change.table.indexes.length;
         counts.identityAdds += change.table.columns.filter(
           (column) => column.identity !== undefined,
         ).length;
+        if (change.table.partitionOf !== undefined) count('partitionAttaches');
+        counts.refusals += change.table.unsupportedForms?.length ?? 0;
         break;
       case 'table-changed':
         for (const tableChange of change.changes) {
@@ -6013,6 +7086,17 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
               count('checkConstraintAdds');
               if (tableChange.after.comment !== undefined) count('comments');
               break;
+            case 'exclusion-constraint-added':
+              count('exclusionConstraintAdds');
+              break;
+            case 'exclusion-constraint-removed':
+              count('exclusionConstraintDrops');
+              break;
+            case 'exclusion-constraint-changed':
+              count('exclusionConstraintDrops');
+              count('exclusionConstraintAdds');
+              if (tableChange.after.comment !== undefined) count('comments');
+              break;
             case 'index-added':
               count('indexCreates');
               break;
@@ -6024,8 +7108,52 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
               count('indexCreates');
               if (tableChange.after.comment !== undefined) count('comments');
               break;
+            case 'storage-parameters-changed': {
+              const setChanged = Object.keys(tableChange.after).some(
+                (key) => tableChange.before[key] !== tableChange.after[key],
+              );
+              const resetChanged = Object.keys(tableChange.before).some(
+                (key) => !(key in tableChange.after),
+              );
+              if (setChanged || resetChanged) count('storageParameterAlters');
+              break;
+            }
             case 'persistence-changed':
               count('persistenceAlters');
+              break;
+            case 'partition-changed':
+              count('partitionAlters');
+              break;
+            case 'partition-membership-changed':
+              if (tableChange.before !== undefined) count('partitionDetaches');
+              if (tableChange.after !== undefined) count('partitionAttaches');
+              break;
+            case 'partition-detach':
+              count('partitionDetaches');
+              break;
+            case 'unsupported-form':
+              count('refusals');
+              break;
+            case 'owner-changed':
+              if (tableChange.after !== undefined) count('ownerAlters');
+              break;
+            case 'privileges-changed': {
+              const before = tableChange.before ?? [];
+              const after = tableChange.after ?? [];
+              const key = (grant: Grant): string => JSON.stringify(grant);
+              counts.revokeSteps += before.filter(
+                (grant) => !after.some((candidate) => key(candidate) === key(grant)),
+              ).length;
+              counts.grantSteps += after.filter(
+                (grant) => !before.some((candidate) => key(candidate) === key(grant)),
+              ).length;
+              break;
+            }
+            case 'policy-added':
+            case 'policy-removed':
+            case 'policy-changed':
+            case 'row-level-security-changed':
+              // Policy bits have their own bucket counts, outside this structural seam.
               break;
             default:
               assertNever(tableChange, 'table change kind');
@@ -6039,14 +7167,35 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
       case 'sequence-removed':
         count('removedSequences');
         break;
-      case 'sequence-changed':
-        if (change.changes.some((field) => field.field !== 'ownedBy')) count('optionAlters');
+      case 'sequence-changed': {
+        const optionFields = change.changes.filter(
+          (field) =>
+            field.field !== 'ownedBy' && field.field !== 'owner' && field.field !== 'privileges',
+        );
+        if (optionFields.length > 0) count('optionAlters');
         counts.ownershipChanges += change.changes.filter(
           (field) => field.field === 'ownedBy',
         ).length;
+        counts.ownerAlters += change.changes.filter(
+          (field) => field.field === 'owner' && field.after !== undefined,
+        ).length;
+        const key = (grant: Grant): string => JSON.stringify(grant);
+        for (const field of change.changes) {
+          if (field.field !== 'privileges') continue;
+          const before = field.before ?? [];
+          const after = field.after ?? [];
+          counts.revokeSteps += before.filter(
+            (grant) => !after.some((candidate) => key(candidate) === key(grant)),
+          ).length;
+          counts.grantSteps += after.filter(
+            (grant) => !before.some((candidate) => key(candidate) === key(grant)),
+          ).length;
+        }
         break;
+      }
       case 'view-added':
         count('viewCreates');
+        counts.viewIndexCreates += change.view.indexes?.length ?? 0;
         break;
       case 'view-removed':
         count('viewDrops');
@@ -6057,8 +7206,20 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
         } else {
           count('viewDrops');
           count('viewCreates');
+          counts.viewIndexDrops += change.before.indexes?.length ?? 0;
+          counts.viewIndexCreates += change.after.indexes?.length ?? 0;
           if (change.after.comment !== undefined) count('comments');
         }
+        break;
+      case 'view-index-removed':
+        count('viewIndexDrops');
+        break;
+      case 'view-index-added':
+        count('viewIndexCreates');
+        break;
+      case 'view-index-changed':
+        count('viewIndexDrops');
+        count('viewIndexCreates');
         break;
       case 'extension-added':
         count('extensionCreates');
@@ -6069,6 +7230,97 @@ const expectedWrites = (changes: readonly Change[]): ExpectedWrites => {
       case 'extension-changed':
         if (change.changes.length > 0) count('extensionAlters');
         break;
+      case 'routine-added': {
+        count('routineCreates');
+        counts.ownerAlters += change.routine.owner === undefined ? 0 : 1;
+        for (const privilege of change.routine.privileges ?? []) {
+          if (privilege.action === 'revoke') count('revokeSteps');
+          else count('grantSteps');
+        }
+        break;
+      }
+      case 'routine-removed':
+        count('routineDrops');
+        break;
+      case 'routine-changed': {
+        const structural = change.changes.filter(
+          (field) => field.field !== 'owner' && field.field !== 'privileges',
+        );
+        if (structural.length > 0) count('routineCreates');
+        for (const field of change.changes) {
+          if (field.field === 'owner' && field.after !== undefined) count('ownerAlters');
+          if (field.field !== 'privileges') continue;
+          const before = field.before ?? [];
+          const after = field.after ?? [];
+          const key = (privilege: RoutinePrivilege): string => JSON.stringify(privilege);
+          counts.revokeSteps += before.filter(
+            (privilege) =>
+              !after.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'grant',
+          ).length;
+          counts.grantSteps += before.filter(
+            (privilege) =>
+              !after.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'revoke',
+          ).length;
+          counts.grantSteps += after.filter(
+            (privilege) =>
+              !before.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'grant',
+          ).length;
+          counts.revokeSteps += after.filter(
+            (privilege) =>
+              !before.some((candidate) => key(candidate) === key(privilege)) &&
+              privilege.action === 'revoke',
+          ).length;
+        }
+        break;
+      }
+      case 'trigger-added':
+        count('triggerRuleCreates');
+        break;
+      case 'trigger-removed':
+        count('triggerRuleDrops');
+        break;
+      case 'trigger-changed':
+        count('triggerRuleDrops');
+        count('triggerRuleCreates');
+        if (change.after.comment !== undefined) count('comments');
+        break;
+      case 'rule-added':
+        count('triggerRuleCreates');
+        break;
+      case 'rule-removed':
+        count('triggerRuleDrops');
+        break;
+      case 'rule-changed':
+        count('triggerRuleCreates');
+        break;
+      case 'default-privileges-changed': {
+        const before = new Map(
+          change.before.map((scope) => [defaultPrivilegeScope(scope), scope] as const),
+        );
+        const after = new Map(
+          change.after.map((scope) => [defaultPrivilegeScope(scope), scope] as const),
+        );
+        for (const key of new Set([...before.keys(), ...after.keys()])) {
+          const initial = before.get(key);
+          const final = after.get(key);
+          if (initial === undefined) {
+            counts.defaultPrivilegeSteps += final!.grants.length;
+          } else if (final === undefined) {
+            counts.defaultPrivilegeSteps += initial.grants.length;
+          } else {
+            counts.defaultPrivilegeSteps += initial.grants.filter(
+              (grant) => !final.grants.some((other) => compareGrants(grant, other) === 0),
+            ).length;
+            counts.defaultPrivilegeSteps += final.grants.filter(
+              (grant) => !initial.grants.some((other) => compareGrants(grant, other) === 0),
+            ).length;
+          }
+        }
+        break;
+      }
       case 'comment-changed':
         count('comments');
         break;
@@ -6092,6 +7344,7 @@ const appendApplication = (target: ChangeApplication, source: ChangeApplication)
   target.tableCreates.push(...source.tableCreates);
   target.columnAdds.push(...source.columnAdds);
   target.columnAlters.push(...source.columnAlters);
+  target.storageParameterAlters.push(...source.storageParameterAlters);
   target.persistenceAlters.push(...source.persistenceAlters);
   target.primaryKeyAdds.push(...source.primaryKeyAdds);
   target.foreignKeyAdds.push(...source.foreignKeyAdds);
@@ -6099,6 +7352,8 @@ const appendApplication = (target: ChangeApplication, source: ChangeApplication)
   target.uniqueConstraintAdds.push(...source.uniqueConstraintAdds);
   target.checkConstraintDrops.push(...source.checkConstraintDrops);
   target.checkConstraintAdds.push(...source.checkConstraintAdds);
+  target.exclusionConstraintDrops.push(...source.exclusionConstraintDrops);
+  target.exclusionConstraintAdds.push(...source.exclusionConstraintAdds);
   target.indexDrops.push(...source.indexDrops);
   target.indexCreates.push(...source.indexCreates);
   target.identityDrops.push(...source.identityDrops);
@@ -6109,9 +7364,15 @@ const appendApplication = (target: ChangeApplication, source: ChangeApplication)
   target.extensionCreates.push(...source.extensionCreates);
   target.extensionAlters.push(...source.extensionAlters);
   target.extensionDrops.push(...source.extensionDrops);
+  target.viewIndexDrops.push(...source.viewIndexDrops);
   target.viewDrops.push(...source.viewDrops);
   target.viewCreates.push(...source.viewCreates);
+  target.viewIndexCreates.push(...source.viewIndexCreates);
   target.viewReplaces.push(...source.viewReplaces);
+  target.routineCreates.push(...source.routineCreates);
+  target.routineDrops.push(...source.routineDrops);
+  target.triggerRuleDrops.push(...source.triggerRuleDrops);
+  target.triggerRuleCreates.push(...source.triggerRuleCreates);
   target.comments.push(...source.comments);
   target.ownershipChanges.push(...source.ownershipChanges);
   target.removedSequences.push(...source.removedSequences);
@@ -6167,14 +7428,20 @@ test('seeded diffs are consumed exactly once by the change application', () => {
 test('randomized step-kind sequences partition into transaction groups', () => {
   const random = randomOf(GROUP_SEED);
   const kinds = Object.keys(TRANSACTIONAL) as Step['kind'][];
-  assert.equal(kinds.length, 34, 'every step kind must be classified');
+  assert.equal(kinds.length, 55, 'every step kind must be classified');
   const seen = new Set<Step['kind']>();
   for (let round = 0; round < PROPERTY_ROUNDS; round += 1) {
     const length = round === 0 ? 0 : Math.floor(random.next() * 13);
     const sequence: Step['kind'][] = [];
     for (let index = 0; index < length; index += 1) sequence.push(random.pick(kinds));
     for (const kind of sequence) seen.add(kind);
-    const steps = sequence.map((kind) => ({ kind }) as unknown as Step);
+    // A detach step's transaction flag depends on its mode; the kind-level map classifies the
+    // plain form, so fabricated steps state it explicitly. Non-plain modes are covered by the
+    // dedicated detach-mode test.
+    const steps = sequence.map(
+      (kind) =>
+        (kind === 'detach-partition' ? { kind, mode: 'plain' } : { kind }) as unknown as Step,
+    );
     try {
       const groups = groupSteps(steps);
       let cursor = 0;
@@ -6249,14 +7516,15 @@ const generateTwinShape = (random: Random): TwinShape => {
     }
     return picked;
   };
-  const conventionalName = (columns: readonly string[]): string => `t_${columns.join('_')}_idx`;
+  const conventionalName = (columns: readonly IndexElement[]): string =>
+    `t_${columns.map((element) => (typeof element === 'string' ? element : element.expression)).join('_')}_idx`;
   const sigma: Mutable<Index> = {
     unique: random.chance(0.4),
     columns: pickColumns(),
     ...(random.chance(0.35) ? { concurrently: true } : {}),
   };
   const mode = random.pick(['same', 'different', 'replace'] as const);
-  let twinColumns = pickColumns();
+  let twinColumns: readonly IndexElement[] = pickColumns();
   if (mode === 'different') {
     for (let attempt = 0; attempt < 10; attempt += 1) {
       if (JSON.stringify(twinColumns) !== JSON.stringify(sigma.columns)) break;
@@ -6866,6 +8134,79 @@ test('a changed plain view carries the target check option into its replace', ()
   simulate(baseline, target);
 });
 
+test('a renamed view output column drops and recreates the plain view', () => {
+  const before = view('v', { columns: viewColumns(['a', 'integer']) });
+  const after = view('v', { columns: viewColumns(['x', 'integer']) });
+
+  assertPlan(viewModel([before]), viewModel([after]), [
+    { kind: 'drop-view', view: identity('v'), materialized: false },
+    { kind: 'create-view', view: after },
+  ]);
+  simulate(viewModel([before]), viewModel([after]));
+});
+
+test('a retyped, dropped, or reordered view output column drops and recreates the plain view', () => {
+  const cases: readonly (readonly [View, View])[] = [
+    [
+      view('v', { columns: viewColumns(['a', 'integer']) }),
+      view('v', { columns: viewColumns(['a', 'text']) }),
+    ],
+    [
+      view('v', { columns: viewColumns(['a', 'integer'], ['b', 'text']) }),
+      view('v', { columns: viewColumns(['a', 'integer']) }),
+    ],
+    [
+      view('v', { columns: viewColumns(['a', 'integer'], ['b', 'text']) }),
+      view('v', { columns: viewColumns(['b', 'text'], ['a', 'integer']) }),
+    ],
+  ];
+  for (const [before, after] of cases) {
+    assertPlan(viewModel([before]), viewModel([after]), [
+      { kind: 'drop-view', view: identity('v'), materialized: false },
+      { kind: 'create-view', view: after },
+    ]);
+    simulate(viewModel([before]), viewModel([after]));
+  }
+});
+
+test('an appended view output column keeps the plain view replace', () => {
+  const before = view('v', { columns: viewColumns(['a', 'integer']) });
+  const after = view('v', { columns: viewColumns(['a', 'integer'], ['b', 'text']) });
+
+  assertPlan(viewModel([before]), viewModel([after]), [{ kind: 'replace-view', view: after }]);
+  simulate(viewModel([before]), viewModel([after]));
+});
+
+test('an unverifiable or absent view output column list keeps the plain view replace', () => {
+  const dumpBefore = view('v', { columns: viewColumns(['a', ''], ['b', '']) });
+  const dumpAfter = view('v', { columns: viewColumns(['x', ''], ['b', '']) });
+  assertPlan(viewModel([dumpBefore]), viewModel([dumpAfter]), [
+    { kind: 'replace-view', view: dumpAfter },
+  ]);
+
+  const catalog = view('v', { columns: viewColumns(['a', 'integer']) });
+  assertPlan(viewModel([view('v')]), viewModel([catalog]), [
+    { kind: 'replace-view', view: catalog },
+  ]);
+  assertPlan(viewModel([catalog]), viewModel([view('v')]), [
+    { kind: 'replace-view', view: view('v') },
+  ]);
+});
+
+test('the change application routes an incompatible view change into drop and create buckets', () => {
+  const before = view('v', { columns: viewColumns(['a', 'integer']) });
+  const after = view('v', { columns: viewColumns(['x', 'integer']) });
+  const changes = diff(viewModel([before]), viewModel([after]));
+  const application = emptyChangeApplication();
+  for (const change of changes) applyChange(application, change);
+
+  assert.deepStrictEqual(application.viewDrops, [
+    { kind: 'drop-view', view: identity('v'), materialized: false },
+  ]);
+  assert.deepStrictEqual(application.viewCreates, [{ kind: 'create-view', view: after }]);
+  assert.deepStrictEqual(application.viewReplaces, []);
+});
+
 test('a changed materialized view is dropped before the table phases and recreated after', () => {
   const t = table('t', { columns: [column('id', { type: 'integer' })] });
   const baseline = viewModel([view('m', { materialized: true })], t);
@@ -6930,6 +8271,99 @@ test('the change application routes view changes into the view buckets', () => {
       view: view('a', { definition: 'SELECT 2', checkOption: 'cascaded' }),
     },
   ]);
+});
+
+const matviewOwner = { kind: 'materialized-view' as const, view: identity('m') };
+
+test('a new materialized view emits its index creates after the create-view', () => {
+  const entry = index(['a'], { name: 'm_a_idx' });
+  const matview = view('m', { materialized: true, indexes: [entry] });
+  const target = viewModel([matview]);
+
+  assertPlan(model(), target, [
+    { kind: 'create-view', view: matview },
+    { kind: 'create-index', owner: matviewOwner, index: entry },
+  ]);
+  assertPlan(target, model(), [{ kind: 'drop-view', view: identity('m'), materialized: true }]);
+  simulate(model(), target);
+});
+
+test('matview index creates follow view creates, not the table index phase', () => {
+  const tableEntry = index(['x'], { name: 't_x_idx' });
+  const t = table('t', { columns: [column('x')], indexes: [tableEntry] });
+  const target = viewModel(
+    [view('m', { materialized: true, indexes: [index(['a'], { name: 'm_a_idx' })] })],
+    t,
+  );
+  const viewEntry = target.views[0]!.indexes![0]!;
+
+  assertPlan(model(), target, [
+    { kind: 'create-table', table: { ...t, indexes: [] } },
+    { kind: 'create-index', owner: { kind: 'table', table: identity('t') }, index: tableEntry },
+    { kind: 'create-view', view: target.views[0]! },
+    { kind: 'create-index', owner: matviewOwner, index: viewEntry },
+  ]);
+
+  const application = emptyChangeApplication();
+  for (const change of diff(model(), target)) applyChange(application, change);
+  assert.deepStrictEqual(application.indexCreates, [
+    { kind: 'create-index', owner: { kind: 'table', table: identity('t') }, index: tableEntry },
+  ]);
+  assert.deepStrictEqual(application.viewIndexCreates, [
+    { kind: 'create-index', owner: matviewOwner, index: viewEntry },
+  ]);
+});
+
+test('a recreated materialized view drops its old indexes and creates every target index', () => {
+  const oldEntry = index(['a'], { name: 'm_a_idx' });
+  const newEntry = index(['b'], { name: 'm_b_idx' });
+  const before = view('m', {
+    materialized: true,
+    definition: 'SELECT 1',
+    indexes: [oldEntry],
+  });
+  const after = view('m', {
+    materialized: true,
+    definition: 'SELECT 2',
+    indexes: [newEntry],
+  });
+
+  assertPlan(viewModel([before]), viewModel([after]), [
+    { kind: 'drop-index', owner: matviewOwner, index: oldEntry },
+    { kind: 'drop-view', view: identity('m'), materialized: true },
+    { kind: 'create-view', view: after },
+    { kind: 'create-index', owner: matviewOwner, index: newEntry },
+  ]);
+  simulate(viewModel([before]), viewModel([after]));
+});
+
+test('a concurrent materialized-view index stands alone after the view create', () => {
+  const entry = index(['a'], { name: 'm_a_idx', concurrently: true });
+  const matview = view('m', { materialized: true, indexes: [entry] });
+  const target = viewModel([matview]);
+  const planned = plan(model(), target);
+
+  assert.deepStrictEqual(planned.steps, [
+    { kind: 'create-view', view: matview },
+    { kind: 'create-index-concurrently', owner: matviewOwner, index: entry },
+  ]);
+  assert.deepStrictEqual(planned.groups, [
+    { start: 0, end: 1, transactional: true },
+    { start: 1, end: 2, transactional: false },
+  ]);
+  simulate(model(), target);
+});
+
+test('a kept materialized view index removal drops before the table phases', () => {
+  const kept = index(['a'], { name: 'm_a_idx' });
+  const gone = index(['b'], { name: 'm_b_idx' });
+  const before = view('m', { materialized: true, indexes: [kept, gone] });
+  const after = view('m', { materialized: true, indexes: [kept] });
+
+  assertPlan(viewModel([before]), viewModel([after]), [
+    { kind: 'drop-index', owner: matviewOwner, index: gone },
+  ]);
+  simulate(viewModel([before]), viewModel([after]));
 });
 
 test('view steps are classified transactional', () => {
@@ -7041,12 +8475,12 @@ test('an index recreate re-asserts an unchanged comment after the create', () =>
   assertPlan(baseline, target, [
     {
       kind: 'drop-index',
-      table: identity('t'),
+      owner: { kind: 'table', table: identity('t') },
       index: index(['a'], { name: 't_idx', comment: 'keep' }),
     },
     {
       kind: 'create-index',
-      table: identity('t'),
+      owner: { kind: 'table', table: identity('t') },
       index: index(['b'], { name: 't_idx', comment: 'keep' }),
     },
     {
@@ -7477,6 +8911,393 @@ test('two commented constraints of each kind keep one terminal step each', () =>
   simulate(build('old'), build('new'));
 });
 
+test('an identity comment change is one terminal comment step after structural steps', () => {
+  const identified = (comment: string) =>
+    column('id', {
+      type: 'integer',
+      notNull: true,
+      identity: { ...identityColumn({ sequenceName: identity('t_id_seq') }), comment },
+    });
+  const baseline = model(table('t', { columns: [identified('old')] }));
+  const target = model(table('t', { columns: [identified('new'), column('extra')] }));
+
+  assertPlan(baseline, target, [
+    { kind: 'add-column', table: identity('t'), column: column('extra') },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a recreated identity re-asserts an unchanged comment', () => {
+  const baseline = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('old_seq') }), comment: 'keep' },
+        }),
+      ],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'keep' },
+        }),
+      ],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-identity', table: identity('t'), name: 'id' },
+    {
+      kind: 'add-identity',
+      table: identity('t'),
+      name: 'id',
+      identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'keep' },
+    },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('new_seq'),
+      },
+      text: 'keep',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a recreated identity with a changed comment keeps exactly one comment step', () => {
+  const baseline = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('old_seq') }), comment: 'old' },
+        }),
+      ],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'new' },
+        }),
+      ],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-identity', table: identity('t'), name: 'id' },
+    {
+      kind: 'add-identity',
+      table: identity('t'),
+      name: 'id',
+      identity: { ...identityColumn({ sequenceName: identity('new_seq') }), comment: 'new' },
+    },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('new_seq'),
+      },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an alter-identity comment change emits one step and no duplicate', () => {
+  const identified = (generated: IdentityInput['generated'], comment: string) =>
+    column('id', {
+      type: 'integer',
+      notNull: true,
+      identity: {
+        ...identityColumn({ sequenceName: identity('t_id_seq'), generated }),
+        comment,
+      },
+    });
+  const baseline = model(table('t', { columns: [identified('always', 'old')] }));
+  const target = model(table('t', { columns: [identified('by default', 'new')] }));
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'alter-identity',
+      table: identity('t'),
+      name: 'id',
+      fields: [{ field: 'generated', before: 'always', after: 'by default' }],
+    },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a view drop and create re-asserts the view comment and each commented target column', () => {
+  const baseline = viewModel([
+    view('v', {
+      definition: 'SELECT 1',
+      comment: 'keep',
+      columns: [
+        { name: 'a', type: 'integer', comment: 'a-note' },
+        { name: 'b', type: 'integer' },
+      ],
+    }),
+  ]);
+  const targetView = view('v', {
+    definition: 'SELECT 2',
+    comment: 'keep',
+    columns: [
+      { name: 'a', type: 'integer', comment: 'a-note' },
+      { name: 'x', type: 'integer', comment: 'x-note' },
+    ],
+  });
+  const target = viewModel([targetView]);
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-view', view: identity('v'), materialized: false },
+    { kind: 'create-view', view: targetView },
+    {
+      kind: 'comment',
+      target: { kind: 'view', view: identity('v'), materialized: false },
+      text: 'keep',
+    },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'a-note',
+    },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'x' },
+      text: 'x-note',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('a replace-view does not re-assert unchanged output-column comments', () => {
+  const columns = () => [{ name: 'a', type: 'integer', comment: 'a-note' }];
+  const baseline = viewModel([
+    view('v', { definition: 'SELECT 1', comment: 'keep', columns: columns() }),
+  ]);
+  const targetView = view('v', { definition: 'SELECT 2', comment: 'keep', columns: columns() });
+  const target = viewModel([targetView]);
+
+  assertPlan(baseline, target, [{ kind: 'replace-view', view: targetView }]);
+  simulate(baseline, target);
+
+  const [step] = plan(baseline, target).steps;
+  assert.equal(step?.kind, 'replace-view');
+  if (step?.kind === 'replace-view') {
+    assert.equal(step.view.columns?.[0]?.comment, 'a-note');
+    assert.notEqual(step.view.columns, targetView.columns);
+    assert.notEqual(step.view.columns?.[0], targetView.columns?.[0]);
+  }
+});
+
+test('an added commented identity relies on the diff comment step', () => {
+  const addedIdentity = {
+    ...identityColumn({ sequenceName: identity('t_id_seq') }),
+    comment: 'note',
+  };
+  const baseline = model(
+    table('t', { columns: [column('id', { type: 'integer', notNull: true })] }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id', { type: 'integer', notNull: true, identity: addedIdentity })],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'add-identity', table: identity('t'), name: 'id', identity: addedIdentity },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'note',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an appended commented view column relies on the diff comment step', () => {
+  const baseline = viewModel([
+    view('v', { definition: 'SELECT 1', columns: [{ name: 'a', type: 'integer' }] }),
+  ]);
+  const targetView = view('v', {
+    definition: 'SELECT 1',
+    columns: [
+      { name: 'a', type: 'integer' },
+      { name: 'x', type: 'integer', comment: 'x-note' },
+    ],
+  });
+  const target = viewModel([targetView]);
+
+  assertPlan(baseline, target, [
+    { kind: 'replace-view', view: targetView },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'x' },
+      text: 'x-note',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an added commented view relies on the diff comment step and keeps the payload comment', () => {
+  const added = view('v', { columns: [{ name: 'a', type: 'integer', comment: 'note' }] });
+  const baseline = viewModel([]);
+  const target = viewModel([added]);
+
+  const { steps } = plan(baseline, target);
+  assert.deepStrictEqual(steps, [
+    { kind: 'create-view', view: added },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'note',
+    },
+  ]);
+  const create = steps[0];
+  assert.equal(create?.kind, 'create-view');
+  if (create?.kind === 'create-view') {
+    assert.equal(create.view.columns?.[0]?.comment, 'note');
+    assert.notEqual(create.view.columns, added.columns);
+    assert.notEqual(create.view.columns?.[0], added.columns?.[0]);
+  }
+  simulate(baseline, target);
+});
+
+test('a comment-only view output-column change is one terminal comment step', () => {
+  const columns = (comment: string) => [
+    { name: 'a', type: 'integer', comment },
+    { name: 'b', type: 'text' },
+  ];
+  const baseline = viewModel([view('v', { columns: columns('old') })]);
+  const target = viewModel([view('v', { columns: columns('new') })]);
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'new',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('identity and view-column comment targets are copies without comment text', () => {
+  const baseline = deepFreeze({
+    tables: [
+      table('t', {
+        columns: [
+          column('id', {
+            type: 'integer',
+            notNull: true,
+            identity: { ...identityColumn({ sequenceName: identity('t_id_seq') }), comment: 'old' },
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [
+      view('v', {
+        columns: [{ name: 'a', type: 'integer', comment: 'old' }],
+      }),
+    ],
+    extensions: [],
+  });
+  const target = deepFreeze({
+    tables: [
+      table('t', {
+        columns: [
+          column('id', {
+            type: 'integer',
+            notNull: true,
+            identity: { ...identityColumn({ sequenceName: identity('t_id_seq') }), comment: 'new' },
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [
+      view('v', {
+        columns: [{ name: 'a', type: 'integer', comment: 'new' }],
+      }),
+    ],
+    extensions: [],
+  });
+
+  const { steps } = plan(baseline, target);
+  assert.deepStrictEqual(steps, [
+    {
+      kind: 'comment',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      text: 'new',
+    },
+    {
+      kind: 'comment',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      text: 'new',
+    },
+  ]);
+
+  const [identityStep, viewColumnStep] = steps;
+  if (identityStep?.kind === 'comment' && identityStep.target.kind === 'identity-sequence') {
+    assert.notEqual(identityStep.target.table, target.tables[0]);
+    assert.notEqual(
+      identityStep.target.sequenceName,
+      target.tables[0]?.columns[0]?.identity?.sequenceName,
+    );
+    assert.equal(Object.hasOwn(identityStep.target, 'comment'), false);
+  }
+  if (viewColumnStep?.kind === 'comment' && viewColumnStep.target.kind === 'view-column') {
+    assert.notEqual(viewColumnStep.target.view, target.views[0]);
+    assert.equal(Object.hasOwn(viewColumnStep.target, 'comment'), false);
+  }
+});
+
 test('the terminal phase sorts diff changes and recreate re-assertions together', () => {
   const baseline = model(
     table('a', { columns: [column('id')], comment: 'old' }),
@@ -7496,12 +9317,12 @@ test('the terminal phase sorts diff changes and recreate re-assertions together'
   assertPlan(baseline, target, [
     {
       kind: 'drop-index',
-      table: identity('b'),
+      owner: { kind: 'table', table: identity('b') },
       index: index(['x'], { name: 'b_idx', comment: 'keep' }),
     },
     {
       kind: 'create-index',
-      table: identity('b'),
+      owner: { kind: 'table', table: identity('b') },
       index: index(['y'], { name: 'b_idx', comment: 'keep' }),
     },
     { kind: 'comment', target: { kind: 'table', table: identity('a') }, text: 'new' },
@@ -7550,9 +9371,15 @@ test('every comment step follows every structural step', () => {
   simulate(baseline, target);
 });
 
-test('the simulator applies comment steps to all nine target kinds', () => {
+test('the simulator applies comment steps to all eleven target kinds', () => {
   const live = table('t', {
-    columns: [column('id', { type: 'integer', notNull: true })],
+    columns: [
+      column('id', {
+        type: 'integer',
+        notNull: true,
+        identity: identityColumn({ sequenceName: identity('t_id_seq') }),
+      }),
+    ],
     primaryKey: { name: 't_pkey', columns: ['id'] },
     foreignKeys: [foreignKey(['id'], identity('p'), { referencedColumns: ['id'], name: 't_fkey' })],
     uniqueConstraints: [uniqueConstraint(['id'], { name: 't_key' })],
@@ -7562,14 +9389,21 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   const state = stateOf({
     tables: [table('p', { columns: [column('id', { type: 'integer' })] }), live],
     sequences: [sequence('s')],
-    views: [view('v')],
+    views: [view('v', { columns: viewColumns(['a', 'integer']) })],
     extensions: [],
   });
   const targets: readonly CommentTarget[] = [
     { kind: 'table', table: identity('t') },
     { kind: 'column', table: identity('t'), column: 'id' },
+    {
+      kind: 'identity-sequence',
+      table: identity('t'),
+      column: 'id',
+      sequenceName: identity('t_id_seq'),
+    },
     { kind: 'sequence', sequence: identity('s') },
     { kind: 'view', view: identity('v'), materialized: false },
+    { kind: 'view-column', view: identity('v'), column: 'a' },
     { kind: 'index', table: identity('t'), index: index(['id'], { name: 't_idx' }) },
     {
       kind: 'primary-key',
@@ -7602,6 +9436,7 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   assert.ok(liveTable !== undefined);
   assert.equal(liveTable.comment, 'note');
   assert.equal(liveTable.columns.get('id')?.comment, 'note');
+  assert.equal(liveTable.columns.get('id')?.identity?.comment, 'note');
   assert.equal(liveTable.primaryKey?.comment, 'note');
   assert.equal(liveTable.uniqueConstraints[0]?.comment, 'note');
   assert.equal(liveTable.checkConstraints[0]?.comment, 'note');
@@ -7609,11 +9444,13 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   assert.equal(liveTable.indexes[0]?.comment, 'note');
   assert.equal(state.sequences.get(keyOf(identity('s')))?.comment, 'note');
   assert.equal(state.views.get(keyOf(identity('v')))?.comment, 'note');
+  assert.equal(state.views.get(keyOf(identity('v')))?.columns?.[0]?.comment, 'note');
 
   for (const target of targets) applyStep(state, { kind: 'comment', target });
 
   assert.equal(liveTable.comment, undefined);
   assert.equal(liveTable.columns.get('id')?.comment, undefined);
+  assert.equal(liveTable.columns.get('id')?.identity?.comment, undefined);
   assert.equal(liveTable.primaryKey?.comment, undefined);
   assert.equal(liveTable.uniqueConstraints[0]?.comment, undefined);
   assert.equal(liveTable.checkConstraints[0]?.comment, undefined);
@@ -7621,6 +9458,7 @@ test('the simulator applies comment steps to all nine target kinds', () => {
   assert.equal(liveTable.indexes[0]?.comment, undefined);
   assert.equal(state.sequences.get(keyOf(identity('s')))?.comment, undefined);
   assert.equal(state.views.get(keyOf(identity('v')))?.comment, undefined);
+  assert.equal(state.views.get(keyOf(identity('v')))?.columns?.[0]?.comment, undefined);
 });
 
 test('a comment step strips the target node so its text is the only source', () => {
@@ -7932,4 +9770,1468 @@ test('an identity sequence name counts as a schema use', () => {
     { kind: 'add-identity', table: identity('t'), name: 'id', identity: descriptor },
   ]);
   simulate(model(), target);
+});
+
+test('a notNullComment-only change is one terminal comment step with the not-null target', () => {
+  const baseline = model(table('t', { columns: [column('c', { notNull: true })] }));
+  const target = model(
+    table('t', { columns: [column('c', { notNull: true, notNullComment: 'nn' })] }),
+  );
+
+  assertPlan(baseline, target, [
+    {
+      kind: 'comment',
+      target: {
+        kind: 'not-null',
+        table: identity('t'),
+        column: { name: 'c', type: 'text', notNull: true },
+      },
+      text: 'nn',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('column and not-null comment steps keep distinct keys in column-then-not-null order', () => {
+  const baseline = model(table('t', { columns: [column('c', { notNull: true })] }));
+  const target = model(
+    table('t', {
+      columns: [column('c', { notNull: true, comment: 'column', notNullComment: 'not-null' })],
+    }),
+  );
+
+  assert.deepStrictEqual(
+    plan(baseline, target).steps.filter((step) => step.kind === 'comment'),
+    [
+      {
+        kind: 'comment',
+        target: { kind: 'column', table: identity('t'), column: 'c' },
+        text: 'column',
+      },
+      {
+        kind: 'comment',
+        target: {
+          kind: 'not-null',
+          table: identity('t'),
+          column: { name: 'c', type: 'text', notNull: true },
+        },
+        text: 'not-null',
+      },
+    ],
+  );
+  simulate(baseline, target);
+});
+
+test('a name-involved not-null change re-asserts an unchanged notNullComment', () => {
+  const baseline = model(
+    table('t', { columns: [column('c', { notNull: true, notNullComment: 'nn' })] }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('c', { notNull: true, notNullName: 'c_not_null', notNullComment: 'nn' })],
+    }),
+  );
+
+  assertPlan(baseline, target, [
+    { kind: 'drop-not-null', table: identity('t'), column: 'c' },
+    { kind: 'add-not-null', table: identity('t'), column: 'c', name: 'c_not_null' },
+    {
+      kind: 'comment',
+      target: {
+        kind: 'not-null',
+        table: identity('t'),
+        column: { name: 'c', type: 'text', notNull: true, notNullName: 'c_not_null' },
+      },
+      text: 'nn',
+    },
+  ]);
+  simulate(baseline, target);
+});
+
+test('an added or removed expression, partial, covering index carries every field into steps', () => {
+  const columns = [column('a'), column('b'), column('c')];
+  const entry: Index = {
+    name: 't_expr_idx',
+    unique: true,
+    columns: ['a', { expression: 'lower(b)' }],
+    include: ['c'],
+    where: 'a > 0',
+  };
+  const empty = model(table('t', { columns }));
+  const full = model(table('t', { columns, indexes: [entry] }));
+  const owner = { kind: 'table' as const, table: identity('t') };
+
+  assertPlan(empty, full, [{ kind: 'create-index', owner, index: entry }]);
+  assertPlan(full, empty, [{ kind: 'drop-index', owner, index: entry }]);
+});
+
+test('a changed expression index decomposes into a drop and a create with both shapes', () => {
+  const columns = [column('a'), column('b')];
+  const before: Index = {
+    name: 't_idx',
+    unique: false,
+    columns: [{ expression: 'lower(a)' }, 'b'],
+    where: 'a > 0',
+  };
+  const after: Index = {
+    name: 't_idx',
+    unique: false,
+    columns: ['b', { expression: 'lower(a)' }],
+    include: ['a'],
+  };
+  const owner = { kind: 'table' as const, table: identity('t') };
+
+  assertPlan(
+    model(table('t', { columns, indexes: [before] })),
+    model(table('t', { columns, indexes: [after] })),
+    [
+      { kind: 'drop-index', owner, index: before },
+      { kind: 'create-index', owner, index: after },
+    ],
+  );
+});
+
+test('a concurrently-only difference on an expression index produces no plan', () => {
+  const columns = [column('a')];
+  const before: Index = { columns: [{ expression: 'lower(a)' }], unique: false };
+  const baseline = model(table('t', { columns, indexes: [before] }));
+  const target = model(table('t', { columns, indexes: [{ ...before, concurrently: true }] }));
+
+  assertPlan(baseline, target, []);
+});
+
+/** A grant on `grantee` with the given privilege spelling. */
+const grant = (grantee: string, privileges: readonly string[] | 'ALL') => ({ grantee, privileges });
+
+/** A table carrying a role owner and an optional canonical grant list. */
+const privilegeTable = (
+  fields: {
+    readonly owner?: string;
+    readonly privileges?: readonly ReturnType<typeof grant>[];
+    readonly exclusionConstraints?: readonly ExclusionConstraint[];
+    readonly uniqueConstraints?: readonly UniqueConstraint[];
+  } = {},
+): Table => ({
+  ...table('t', { columns: [column('id', { type: 'integer' })] }),
+  ...(fields.exclusionConstraints === undefined
+    ? {}
+    : { exclusionConstraints: fields.exclusionConstraints }),
+  ...(fields.uniqueConstraints === undefined
+    ? {}
+    : { uniqueConstraints: fields.uniqueConstraints }),
+  ...(fields.owner === undefined ? {} : { owner: fields.owner }),
+  ...(fields.privileges === undefined ? {} : { privileges: fields.privileges }),
+});
+
+/** The kinds of a plan's steps, in order. */
+const kindsOf = (steps: readonly Step[]): readonly string[] => steps.map((step) => step.kind);
+
+test('revokes land in phase 3b and grants and owners in phase 18b', () => {
+  const exclusion: ExclusionConstraint = { name: 't_excl', elements: 'id WITH =' };
+  const unique: UniqueConstraint = { name: 't_id_key', columns: ['id'] };
+  const baseline = model(
+    privilegeTable({
+      owner: 'postgres',
+      privileges: [grant('reader', 'ALL')],
+      exclusionConstraints: [exclusion],
+      uniqueConstraints: [unique],
+    }),
+  );
+  const target = model(
+    privilegeTable({
+      owner: 'app',
+      privileges: [grant('reader', ['SELECT'])],
+    }),
+  );
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), [
+    'drop-exclusion-constraint',
+    'revoke',
+    'drop-unique-constraint',
+    'grant',
+    'alter-owner',
+  ]);
+  assert.deepStrictEqual(steps[1], {
+    kind: 'revoke',
+    object: { kind: 'table', table: identity('t') },
+    grant: grant('reader', 'ALL'),
+  });
+  assert.deepStrictEqual(steps[3], {
+    kind: 'grant',
+    object: { kind: 'table', table: identity('t') },
+    grant: grant('reader', ['SELECT']),
+  });
+  assert.deepStrictEqual(steps[4], {
+    kind: 'alter-owner',
+    object: { kind: 'table', table: identity('t') },
+    owner: 'app',
+  });
+});
+
+test('a removed table carries its grants away without a revoke step', () => {
+  const baseline = model(
+    privilegeTable({ owner: 'postgres', privileges: [grant('reader', 'ALL')] }),
+  );
+  const steps = plan(baseline, model()).steps;
+  assert.deepStrictEqual(kindsOf(steps), ['drop-table']);
+});
+
+/** One routine privilege assignment with its explicit action. */
+const routinePrivilege = (
+  grantee: string,
+  action: 'grant' | 'revoke',
+  privileges: Grant['privileges'] = ['EXECUTE'],
+): RoutinePrivilege => ({ grantee, privileges, action });
+
+/** The reference a step or comment carries for routine `name`. */
+const routineRef = (
+  name: string,
+  args: readonly string[] = [],
+  kind: Routine['kind'] = 'function',
+): RoutineReference => ({ schema: 'public', name, args, kind });
+
+test('programmable steps land in their exact global slots', () => {
+  const baseline = deepFreeze(
+    programmableModel({
+      tables: [table('t')],
+      routines: [
+        routine('keep', {
+          privileges: [routinePrivilege('reader', 'grant')],
+          owner: 'old',
+          comment: 'before',
+        }),
+        routine('gone'),
+      ],
+      triggers: [trigger('t', 'tg', { function: identity('keep') })],
+      rules: [rule('t', 'r')],
+    }),
+  );
+  const target = deepFreeze(
+    programmableModel({
+      tables: [table('t')],
+      routines: [
+        routine('fresh'),
+        routine('keep', {
+          body: '$$ SELECT 2 $$',
+          privileges: [routinePrivilege('app', 'grant')],
+          owner: 'new',
+          comment: 'after',
+        }),
+      ],
+      triggers: [trigger('t', 'tg', { function: identity('keep'), when: 'true' })],
+      rules: [rule('t', 'r', { where: 'true' })],
+    }),
+  );
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), [
+    // 1c: routine creates (and the replace) after create-extension, before every table phase.
+    'create-routine',
+    'create-routine',
+    // 3b: the baseline-only grant is revoked with the table revokes.
+    'revoke',
+    // 4a: trigger drops, dependents-first, before the table drops.
+    'drop-trigger',
+    // 8b: rule and trigger creates, after the table creates and foreign-key adds.
+    'create-rule',
+    'create-trigger',
+    // 18b: grants then role owners.
+    'grant',
+    'alter-owner',
+    // 12a: routine drops immediately before the comment phase.
+    'drop-routine',
+    'comment',
+  ]);
+  assert.deepStrictEqual(steps[0], { kind: 'create-routine', routine: routine('fresh') });
+  assert.equal((steps[1] as Extract<Step, { kind: 'create-routine' }>).replace, true);
+  assert.deepStrictEqual(steps[2], {
+    kind: 'revoke',
+    object: { kind: 'routine', routine: routineRef('keep') },
+    grant: { grantee: 'reader', privileges: ['execute'] },
+  });
+  assert.deepStrictEqual(steps[4], {
+    kind: 'create-rule',
+    rule: rule('t', 'r', { where: 'true' }),
+    replace: true,
+  });
+  assert.deepStrictEqual(steps[5], {
+    kind: 'create-trigger',
+    trigger: trigger('t', 'tg', { function: identity('keep'), when: 'true' }),
+  });
+  assert.deepStrictEqual(steps[6], {
+    kind: 'grant',
+    object: { kind: 'routine', routine: routineRef('keep') },
+    grant: { grantee: 'app', privileges: ['execute'] },
+  });
+  assert.deepStrictEqual(steps[7], {
+    kind: 'alter-owner',
+    object: { kind: 'routine', routine: routineRef('keep') },
+    owner: 'new',
+  });
+  assert.deepStrictEqual(steps[8], { kind: 'drop-routine', routine: routineRef('gone') });
+  assert.deepStrictEqual(steps[9], {
+    kind: 'comment',
+    target: { kind: 'routine', routine: routineRef('keep') },
+    text: 'after',
+  });
+});
+
+test('a target trigger on an unmodeled table refuses the plan', () => {
+  const target = programmableModel({
+    routines: [routine('f')],
+    triggers: [trigger('missing', 'tg')],
+  });
+  assert.throws(
+    () => plan(model(), target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-table');
+      assert.match(error.message, /trigger public\.missing\.tg targets table public\.missing/);
+      assert.deepStrictEqual(error.identities, ['public.missing', 'trigger public.missing.tg']);
+      return true;
+    },
+  );
+});
+
+test('a target trigger calling an unmodeled routine refuses the plan', () => {
+  const target = programmableModel({ tables: [table('t')], triggers: [trigger('t', 'tg')] });
+  assert.throws(
+    () => plan(model(), target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      assert.match(error.message, /trigger public\.t\.tg calls routine public\.f/);
+      return true;
+    },
+  );
+});
+
+test('an unchanged trigger calling an unmodeled routine is not re-validated', () => {
+  // The routine may be an extension function the model never carries. Only scheduled creates
+  // must resolve, mirroring the view pass's scheduled-only scope.
+  const unchanged = programmableModel({ tables: [table('t')], triggers: [trigger('t', 'tg')] });
+  assert.deepStrictEqual(plan(unchanged, unchanged), { steps: [], groups: [] });
+});
+
+test('a surviving trigger whose routine is dropped refuses the plan', () => {
+  const baseline = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f')],
+    triggers: [trigger('t', 'tg')],
+  });
+  const target = programmableModel({ tables: [table('t')], triggers: [trigger('t', 'tg')] });
+  assert.throws(
+    () => plan(baseline, target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      return true;
+    },
+  );
+});
+
+test('a trigger resolves its routine as the zero-argument overload', () => {
+  // PostgreSQL looks a trigger function up with zero arguments (LookupFuncName(..., 0, ...)),
+  // so dropping f() while f(int) survives must refuse: the trigger calls f().
+  const baseline = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f'), routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  const target = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  assert.throws(
+    () => plan(baseline, target),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      return true;
+    },
+  );
+
+  // A scheduled trigger create cannot pass on a non-zero-argument overload.
+  const noZeroArg = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  assert.throws(
+    () => plan(model(), noZeroArg),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'dangling-routine');
+      return true;
+    },
+  );
+
+  // With the zero-argument overload present, other overloads do not block the plan.
+  const resolved = programmableModel({
+    tables: [table('t')],
+    routines: [routine('f'), routine('f', { args: ['pg_catalog.int4'] })],
+    triggers: [trigger('t', 'tg')],
+  });
+  assert.equal(
+    plan(model(), resolved).steps.filter((step) => step.kind === 'create-trigger').length,
+    1,
+  );
+});
+
+test('the programmable ordering pass is stable and dependencies-first', () => {
+  const creates = orderProgrammableKeys(
+    ['trigger', 'routine', 'rule'],
+    new Map([['trigger', ['routine']]]),
+  );
+  assert.deepStrictEqual(creates, { ordered: ['routine', 'rule', 'trigger'], cyclic: [] });
+});
+
+test('the programmable ordering pass refuses a dependency cycle', () => {
+  const result = orderProgrammableKeys(
+    ['a', 'b', 'c'],
+    new Map([
+      ['a', ['b']],
+      ['b', ['a']],
+    ]),
+  );
+  assert.deepStrictEqual(result, { ordered: ['c'], cyclic: ['a', 'b'] });
+});
+
+test('a refused form on a routine, trigger, or rule rides the terminal refusal phase', () => {
+  const marker = {
+    form: 'sql-body',
+    detail: 'SQL-standard bodies are not represented yet',
+    position: { offset: 0, line: 1, column: 1 },
+  };
+  const baseline = programmableModel({ tables: [table('t')], routines: [routine('f')] });
+  const target = programmableModel({
+    tables: [table('t')],
+    // `f` is otherwise unchanged: the marker alone must still refuse the plan.
+    routines: [routine('f', { unsupportedForms: [marker] })],
+    triggers: [trigger('t', 'tg', { unsupportedForms: [marker] })],
+    rules: [rule('t', 'r', { unsupportedForms: [marker] })],
+  });
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), [
+    'create-rule',
+    'create-trigger',
+    'refuse-unsupported-form',
+    'refuse-unsupported-form',
+    'refuse-unsupported-form',
+  ]);
+  const identities = steps
+    .filter((step) => step.kind === 'refuse-unsupported-form')
+    .map((step) => step.identity);
+  assert.deepStrictEqual(identities, [
+    { kind: 'routine', routine: identity('f') },
+    { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+    { kind: 'rule', rule: { table: identity('t'), name: 'r' } },
+  ]);
+});
+
+test('a changed trigger split by a concurrent index refuses the plan', () => {
+  const baseline = programmableModel({
+    tables: [
+      table('t', { columns: [column('a'), column('b')], indexes: [index(['a'], { name: 'i' })] }),
+    ],
+    routines: [routine('f')],
+    triggers: [trigger('t', 'tg', { function: identity('f') })],
+  });
+  const target = (concurrently: boolean): Model =>
+    programmableModel({
+      tables: [
+        table('t', {
+          columns: [column('a'), column('b')],
+          indexes: [
+            index(['a', 'b'], { name: 'i', ...(concurrently ? { concurrently: true } : {}) }),
+          ],
+        }),
+      ],
+      routines: [routine('f')],
+      triggers: [trigger('t', 'tg', { function: identity('f'), when: 'true' })],
+    });
+
+  assert.throws(
+    () => plan(baseline, target(true)),
+    (error: unknown) => {
+      assert.ok(error instanceof ProgrammableDependencyError);
+      assert.equal(error.reason, 'split-replacement');
+      assert.match(error.message, /trigger public\.t\.tg is dropped and re-created/);
+      return true;
+    },
+  );
+
+  const transactional = plan(baseline, target(false));
+  assert.deepStrictEqual(kindsOf(transactional.steps), [
+    'drop-index',
+    'drop-trigger',
+    'create-index',
+    'create-trigger',
+  ]);
+  assert.deepStrictEqual(transactional.groups, [{ start: 0, end: 4, transactional: true }]);
+});
+
+test('a routine body change re-creates with CREATE OR REPLACE', () => {
+  const steps = plan(
+    programmableModel({ routines: [routine('f')] }),
+    programmableModel({ routines: [routine('f', { body: '$$ SELECT 2 $$' })] }),
+  ).steps;
+  assert.deepStrictEqual(steps, [
+    { kind: 'create-routine', routine: routine('f', { body: '$$ SELECT 2 $$' }), replace: true },
+  ]);
+});
+
+test('an in-place routine change PostgreSQL cannot replace refuses the plan', () => {
+  const cases: readonly (readonly [
+    Partial<Omit<Routine, 'schema' | 'name'>>,
+    Partial<Omit<Routine, 'schema' | 'name'>>,
+    readonly string[],
+  ])[] = [
+    [{}, { returnType: 'integer' }, ['returnType']],
+    [{ returnType: 'integer' }, { returnType: 'SETOF integer' }, ['returnType']],
+    [{}, { parameters: [{ mode: 'out', name: 'x', type: 'integer' }] }, ['parameters']],
+    [
+      { parameters: [{ mode: 'in', name: 'a', type: 'text' }] },
+      { parameters: [{ mode: 'in', name: 'b', type: 'text' }] },
+      ['parameters'],
+    ],
+    [
+      { parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }] },
+      { parameters: [{ mode: 'in', name: 'a', type: 'text' }] },
+      ['parameters'],
+    ],
+    [
+      {
+        parameters: [
+          { mode: 'out', name: 'a', type: 'integer' },
+          { mode: 'out', name: 'b', type: 'text' },
+        ],
+      },
+      {
+        parameters: [
+          { mode: 'out', name: 'x', type: 'integer' },
+          { mode: 'out', name: 'b', type: 'text' },
+        ],
+      },
+      ['parameters'],
+    ],
+    [{}, { kind: 'procedure' }, ['kind']],
+  ];
+  for (const [before, after, fields] of cases) {
+    assert.throws(
+      () =>
+        plan(
+          programmableModel({ routines: [routine('f', before)] }),
+          programmableModel({ routines: [routine('f', after)] }),
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof RoutineReplaceError);
+        assert.match(error.message, /^routine public\.f\(\) cannot be replaced in place:/);
+        assert.deepStrictEqual(error.fields, fields);
+        return true;
+      },
+    );
+  }
+});
+
+test('a routine parameter default change still replaces in place', () => {
+  const steps = plan(
+    programmableModel({
+      routines: [routine('f', { parameters: [{ mode: 'in', name: 'a', type: 'text' }] })],
+    }),
+    programmableModel({
+      routines: [
+        routine('f', { parameters: [{ mode: 'in', name: 'a', type: 'text', default: "'x'" }] }),
+      ],
+    }),
+  ).steps;
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0]!.kind, 'create-routine');
+});
+
+test('a routine revoke marker is honoured in both directions', () => {
+  // A baseline revoke marker that the target drops is re-granted: it replaced the default ACL.
+  const restored = plan(
+    programmableModel({
+      routines: [routine('f', { privileges: [routinePrivilege('PUBLIC', 'revoke')] })],
+    }),
+    programmableModel({ routines: [routine('f')] }),
+  ).steps;
+  assert.deepStrictEqual(restored, [
+    {
+      kind: 'grant',
+      object: { kind: 'routine', routine: routineRef('f') },
+      grant: { grantee: 'PUBLIC', privileges: ['execute'] },
+    },
+  ]);
+
+  // A target-only revoke marker becomes a REVOKE.
+  const revoked = plan(
+    programmableModel({ routines: [routine('f')] }),
+    programmableModel({
+      routines: [routine('f', { privileges: [routinePrivilege('PUBLIC', 'revoke')] })],
+    }),
+  ).steps;
+  assert.deepStrictEqual(revoked, [
+    {
+      kind: 'revoke',
+      object: { kind: 'routine', routine: routineRef('f') },
+      grant: { grantee: 'PUBLIC', privileges: ['execute'] },
+    },
+  ]);
+});
+
+test('an action flip on one routine privilege emits one step', () => {
+  const grant = routinePrivilege('reader', 'grant');
+  const revoke = routinePrivilege('reader', 'revoke');
+  const grantToRevoke = plan(
+    programmableModel({ routines: [routine('f', { privileges: [grant] })] }),
+    programmableModel({ routines: [routine('f', { privileges: [revoke] })] }),
+  ).steps;
+  assert.deepStrictEqual(
+    grantToRevoke.map((step) => step.kind),
+    ['revoke'],
+  );
+  const revokeToGrant = plan(
+    programmableModel({ routines: [routine('f', { privileges: [revoke] })] }),
+    programmableModel({ routines: [routine('f', { privileges: [grant] })] }),
+  ).steps;
+  assert.deepStrictEqual(
+    revokeToGrant.map((step) => step.kind),
+    ['grant'],
+  );
+});
+
+test('a rule identity change is a drop and create; a same-identity change replaces', () => {
+  const dropped = plan(
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'old')] }),
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'new')] }),
+  ).steps;
+  assert.deepStrictEqual(kindsOf(dropped), ['drop-rule', 'create-rule']);
+  assert.equal((dropped[1] as Extract<Step, { kind: 'create-rule' }>).replace, undefined);
+
+  const replaced = plan(
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'r')] }),
+    programmableModel({ tables: [table('t')], rules: [rule('t', 'r', { where: 'true' })] }),
+  ).steps;
+  assert.deepStrictEqual(replaced, [
+    { kind: 'create-rule', rule: rule('t', 'r', { where: 'true' }), replace: true },
+  ]);
+});
+
+test('a re-created trigger re-asserts its comment', () => {
+  const steps = plan(
+    programmableModel({
+      tables: [table('t')],
+      routines: [routine('f')],
+      triggers: [trigger('t', 'tg', { function: identity('f') })],
+    }),
+    programmableModel({
+      tables: [table('t')],
+      routines: [routine('f')],
+      triggers: [trigger('t', 'tg', { function: identity('f'), when: 'true', comment: 'note' })],
+    }),
+  ).steps;
+  assert.deepStrictEqual(kindsOf(steps), ['drop-trigger', 'create-trigger', 'comment']);
+  assert.deepStrictEqual(steps[2], {
+    kind: 'comment',
+    target: { kind: 'trigger', trigger: { table: identity('t'), name: 'tg' } },
+    text: 'note',
+  });
+});
+
+test('default privileges land in phase 8a, after ownership attaches and before option alters', () => {
+  const withTable = (owned: boolean, increment: string): Model => ({
+    ...model(table('t', { columns: [column('id', { type: 'integer' })] })),
+    sequences: [sequence('s', { increment, ...(owned ? { ownedBy: owner('t', 'id') } : {}) })],
+  });
+  const baseline = withTable(false, '1');
+  const target = {
+    ...withTable(true, '5'),
+    defaultPrivileges: [
+      {
+        roles: ['postgres'],
+        schemas: ['app'],
+        objectType: 'table' as const,
+        kind: 'revoke' as const,
+        grants: [grant('reader', 'ALL')],
+      },
+      {
+        roles: ['postgres'],
+        schemas: ['app'],
+        objectType: 'table' as const,
+        kind: 'grant' as const,
+        grants: [grant('reader', ['SELECT'])],
+      },
+    ],
+  };
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), [
+    'alter-sequence',
+    'alter-default-privileges',
+    'alter-default-privileges',
+    'alter-sequence',
+  ]);
+  assert.deepStrictEqual(steps[0], {
+    kind: 'alter-sequence',
+    sequence: identity('s'),
+    fields: [{ field: 'ownedBy', after: owner('t', 'id') }],
+  });
+  assert.deepStrictEqual(
+    steps[1]!.kind === 'alter-default-privileges' && steps[1].privilege.kind,
+    'revoke',
+  );
+  assert.deepStrictEqual(
+    steps[2]!.kind === 'alter-default-privileges' && steps[2].privilege.kind,
+    'grant',
+  );
+  assert.deepStrictEqual(steps[3], {
+    kind: 'alter-sequence',
+    sequence: identity('s'),
+    fields: [{ field: 'increment', before: '1', after: '5' }],
+  });
+});
+
+test('removing a default-privilege grant scope emits a converging revoke step', () => {
+  const baseline: Model = {
+    ...model(),
+    defaultPrivileges: [
+      {
+        roles: ['postgres'],
+        schemas: ['app'],
+        objectType: 'table',
+        kind: 'grant',
+        grants: [grant('app_user', ['SELECT'])],
+      },
+    ],
+  };
+
+  const steps = plan(baseline, model()).steps;
+  assert.equal(steps.length, 1);
+  assert.deepStrictEqual(steps[0], {
+    kind: 'alter-default-privileges',
+    privilege: {
+      roles: ['postgres'],
+      schemas: ['app'],
+      objectType: 'table',
+      kind: 'revoke',
+      grants: [grant('app_user', ['SELECT'])],
+    },
+  });
+});
+
+test('a changed default-privilege scope revokes removed grants and grants additions', () => {
+  const scope = (kind: 'grant' | 'revoke', privileges: readonly Grant[]): DefaultPrivilege => ({
+    roles: ['postgres'],
+    schemas: ['app'],
+    objectType: 'table',
+    kind,
+    grants: privileges,
+  });
+  const baseline: Model = {
+    ...model(),
+    defaultPrivileges: [scope('grant', [grant('app_user', ['SELECT'])])],
+  };
+  const target: Model = {
+    ...model(),
+    defaultPrivileges: [scope('grant', [grant('app_user', ['INSERT'])])],
+  };
+
+  const steps = plan(baseline, target).steps;
+  assert.equal(steps.length, 2);
+  assert.deepStrictEqual(steps[0], {
+    kind: 'alter-default-privileges',
+    privilege: scope('revoke', [grant('app_user', ['SELECT'])]),
+  });
+  assert.deepStrictEqual(steps[1], {
+    kind: 'alter-default-privileges',
+    privilege: scope('grant', [grant('app_user', ['INSERT'])]),
+  });
+});
+
+test('a removed default-privilege revoke scope is a no-op', () => {
+  const baseline: Model = {
+    ...model(),
+    defaultPrivileges: [
+      {
+        roles: ['postgres'],
+        schemas: ['app'],
+        objectType: 'table',
+        kind: 'revoke',
+        grants: [grant('app_user', 'ALL')],
+      },
+    ],
+  };
+
+  const steps = plan(baseline, model()).steps;
+  assert.deepStrictEqual(steps, []);
+});
+
+test('a narrowed default-privilege revoke scope emits no step for the dropped grants', () => {
+  const scope = (grants: readonly Grant[]): DefaultPrivilege => ({
+    roles: ['postgres'],
+    schemas: ['app'],
+    objectType: 'table',
+    kind: 'revoke',
+    grants,
+  });
+  const baseline: Model = {
+    ...model(),
+    defaultPrivileges: [scope([grant('app_user', 'ALL'), grant('reader', ['SELECT'])])],
+  };
+  const target: Model = { ...model(), defaultPrivileges: [scope([grant('app_user', 'ALL')])] };
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(steps, []);
+});
+
+test('a dump-shaped default-privilege removal emits the grant scope converging revoke', () => {
+  const scope = (kind: 'grant' | 'revoke', grants: readonly Grant[]): DefaultPrivilege => ({
+    roles: ['postgres'],
+    schemas: ['app'],
+    objectType: 'table',
+    kind,
+    grants,
+  });
+  const baseline: Model = {
+    ...model(),
+    defaultPrivileges: [
+      scope('revoke', [grant('PUBLIC', 'ALL')]),
+      scope('grant', [grant('app_user', ['SELECT'])]),
+    ],
+  };
+
+  // The pg_dump-shaped REVOKE needs no undo: PostgreSQL's default is no grant. The GRANT scope is
+  // still live in the database, so this step renders as
+  // `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA app REVOKE SELECT ON TABLES FROM app_user;`.
+  const steps = plan(baseline, model()).steps;
+  assert.ok(steps.length > 0, 'the plan converges instead of throwing');
+  assert.deepStrictEqual(steps, [
+    {
+      kind: 'alter-default-privileges',
+      privilege: scope('revoke', [grant('app_user', ['SELECT'])]),
+    },
+  ]);
+});
+
+test('a revoke and a grant of different spellings are both emitted', () => {
+  const baseline = model(privilegeTable({ privileges: [grant('reader', 'ALL')] }));
+  const target = model(
+    privilegeTable({ privileges: [grant('reader', ['SELECT', 'INSERT', 'UPDATE', 'DELETE'])] }),
+  );
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(kindsOf(steps), ['revoke', 'grant']);
+});
+
+test('a new table carries its owner and grants in the create payload', () => {
+  const target = model(privilegeTable({ owner: 'app', privileges: [grant('reader', ['SELECT'])] }));
+  const steps = plan(model(), target).steps;
+  assert.deepStrictEqual(kindsOf(steps), ['create-table']);
+  const created = steps[0]!;
+  assert.equal(created.kind, 'create-table');
+  if (created.kind !== 'create-table') throw new Error('expected a create-table step');
+  assert.equal(created.table.owner, 'app');
+  assert.deepStrictEqual(created.table.privileges, [grant('reader', ['SELECT'])]);
+});
+
+test('privilege step payloads are independent copies of the target', () => {
+  const privileges = [grant('reader', ['SELECT'])];
+  const target = model(privilegeTable({ privileges }));
+  const steps = plan(model(), target).steps;
+  const created = steps[0]!;
+  assert.equal(created.kind, 'create-table');
+  if (created.kind !== 'create-table') throw new Error('expected a create-table step');
+  (created.table.privileges![0] as { grantee: string }).grantee = 'mutated';
+  assert.equal(privileges[0]!.grantee, 'reader');
+});
+
+/**
+ * View dependency facts drive a pure plan-time pass: drops run dependents-first on the baseline
+ * graph, creates and replaces run dependencies-first on the target graph, and an unsafe graph is
+ * refused before any step is emitted. A dependency's `kind` disambiguates a view from any other
+ * relation, so a table or sequence fact never triggers a refusal.
+ */
+const viewDep = (
+  kind: ViewDependency['kind'],
+  name: string,
+  schema = 'public',
+): ViewDependency => ({ kind, schema, name });
+
+/** The names of the view steps of one kind, in emitted order. */
+const viewStepNames = (
+  steps: readonly Step[],
+  kind: 'drop-view' | 'create-view' | 'replace-view',
+): string[] =>
+  steps.flatMap((step) => {
+    if (step.kind === 'drop-view' && kind === 'drop-view') return [step.view.name];
+    if ((step.kind === 'create-view' || step.kind === 'replace-view') && kind === step.kind) {
+      return [step.view.name];
+    }
+    return [];
+  });
+
+test('view drops are ordered dependents-first on the baseline graph, stable by identity', () => {
+  const baseline = viewModel([
+    view('base'),
+    view('dep', { dependsOn: [viewDep('view', 'base')] }),
+    view('zz'),
+  ]);
+
+  // Once `dep` is emitted, `base` becomes ready and wins the tie against the unrelated `zz`.
+  assert.deepStrictEqual(viewStepNames(plan(baseline, viewModel([])).steps, 'drop-view'), [
+    'dep',
+    'base',
+    'zz',
+  ]);
+});
+
+test('view creates are ordered dependencies-first on the target graph, stable by identity', () => {
+  const target = viewModel([
+    view('zz'),
+    view('dep', { dependsOn: [viewDep('view', 'base')] }),
+    view('base'),
+  ]);
+
+  // Once `base` is emitted, `dep` becomes ready and wins the tie against the unrelated `zz`.
+  assert.deepStrictEqual(viewStepNames(plan(viewModel([]), target).steps, 'create-view'), [
+    'base',
+    'dep',
+    'zz',
+  ]);
+});
+
+test('view replaces are ordered dependencies-first on the target graph', () => {
+  const baseline = viewModel([
+    view('base'),
+    view('dep', { dependsOn: [viewDep('view', 'base')] }),
+    view('zz'),
+  ]);
+  const target = viewModel([
+    view('base', { definition: 'SELECT 2' }),
+    view('dep', { definition: 'SELECT 3', dependsOn: [viewDep('view', 'base')] }),
+    view('zz', { definition: 'SELECT 4' }),
+  ]);
+
+  assert.deepStrictEqual(viewStepNames(plan(baseline, target).steps, 'replace-view'), [
+    'base',
+    'dep',
+    'zz',
+  ]);
+});
+
+test('a target-only dependent does not block a view recreation and is created after its base', () => {
+  const baseline = viewModel([view('base', { columns: viewColumns(['a', 'integer']) })]);
+  const target = viewModel([
+    view('base', { columns: viewColumns(['x', 'integer']) }),
+    view('dep', { dependsOn: [viewDep('view', 'base')] }),
+  ]);
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(viewStepNames(steps, 'drop-view'), ['base']);
+  assert.deepStrictEqual(viewStepNames(steps, 'create-view'), ['base', 'dep']);
+});
+
+test('a baseline dependent whose target drops the fact blocks a view recreation', () => {
+  const baseline = viewModel([
+    view('base', { columns: viewColumns(['a', 'integer']) }),
+    view('dep', { dependsOn: [viewDep('view', 'base')] }),
+  ]);
+  const target = viewModel([view('base', { columns: viewColumns(['x', 'integer']) }), view('dep')]);
+
+  assert.throws(() => plan(baseline, target), {
+    name: 'ViewDependencyError',
+    message:
+      'view dependency: view public.base cannot be recreated while dependent views public.dep are not scheduled for drop',
+  });
+});
+
+test('an unchanged dependent blocks a view recreation and every blocker is named', () => {
+  const dependsOn = [viewDep('view', 'base')];
+  const baseline = viewModel([
+    view('base', { columns: viewColumns(['a', 'integer']) }),
+    view('zdep', { dependsOn }),
+    view('adep', { dependsOn }),
+  ]);
+  const target = viewModel([
+    view('base', { columns: viewColumns(['x', 'integer']) }),
+    view('zdep', { dependsOn }),
+    view('adep', { dependsOn }),
+  ]);
+
+  assert.throws(() => plan(baseline, target), {
+    name: 'ViewDependencyError',
+    message:
+      'view dependency: view public.base cannot be recreated while dependent views public.adep, public.zdep are not scheduled for drop',
+  });
+});
+
+test('dependents scheduled as replaces are converted to drop and create ahead of the base', () => {
+  const baseline = viewModel([
+    view('base', { columns: viewColumns(['a', 'integer']) }),
+    view('dep', { dependsOn: [viewDep('view', 'base')] }),
+  ]);
+  const target = viewModel([
+    view('base', { columns: viewColumns(['x', 'integer']) }),
+    view('dep', { definition: 'SELECT 2', dependsOn: [viewDep('view', 'base')] }),
+  ]);
+
+  const steps = plan(baseline, target).steps;
+  assert.deepStrictEqual(viewStepNames(steps, 'drop-view'), ['dep', 'base']);
+  assert.deepStrictEqual(viewStepNames(steps, 'create-view'), ['base', 'dep']);
+  assert.deepStrictEqual(viewStepNames(steps, 'replace-view'), []);
+});
+
+test('a relation dependency never blocks or refuses a view recreation', () => {
+  const baseline = viewModel([
+    view('base', { columns: viewColumns(['a', 'integer']) }),
+    view('dep', { dependsOn: [viewDep('relation', 'base')] }),
+  ]);
+  const target = viewModel([
+    view('base', { columns: viewColumns(['x', 'integer']) }),
+    view('dep', { dependsOn: [viewDep('relation', 'base')] }),
+  ]);
+
+  assert.deepStrictEqual(viewStepNames(plan(baseline, target).steps, 'drop-view'), ['base']);
+});
+
+test('a cycle among scheduled drop views is refused with every member named', () => {
+  const baseline = viewModel([
+    view('a', { dependsOn: [viewDep('view', 'b')] }),
+    view('b', { dependsOn: [viewDep('view', 'a')] }),
+  ]);
+
+  assert.throws(() => plan(baseline, viewModel([])), {
+    name: 'ViewDependencyError',
+    message: 'view dependency cycle among views public.a, public.b',
+  });
+});
+
+test('a cycle among unscheduled views does not refuse an unrelated plan', () => {
+  const cyclic = [
+    view('a', { dependsOn: [viewDep('view', 'b')] }),
+    view('b', { dependsOn: [viewDep('view', 'a')] }),
+  ];
+  const baseline = viewModel(cyclic);
+  const target = viewModel(cyclic, table('t', { columns: [column('id', { type: 'integer' })] }));
+
+  assert.deepStrictEqual(
+    plan(baseline, target).steps.map((step) => step.kind),
+    ['create-table'],
+  );
+});
+
+test('a scheduled view depending on an unmodeled view is refused', () => {
+  const baseline = viewModel([view('a', { dependsOn: [viewDep('view', 'missing')] })]);
+
+  assert.throws(() => plan(baseline, viewModel([])), {
+    name: 'ViewDependencyError',
+    message: 'view dependency: view public.a depends on unmodeled view public.missing',
+  });
+});
+
+test('an unmodeled relation dependency never refuses', () => {
+  const baseline = viewModel([view('a', { dependsOn: [viewDep('relation', 'missing')] })]);
+
+  assert.deepStrictEqual(viewStepNames(plan(baseline, viewModel([])).steps, 'drop-view'), ['a']);
+});
+
+test('an unmodeled view dependency in the target is refused at create time', () => {
+  const target = viewModel([view('a', { dependsOn: [viewDep('view', 'missing')] })]);
+
+  assert.throws(() => plan(viewModel([]), target), {
+    name: 'ViewDependencyError',
+    message: 'view dependency: view public.a depends on unmodeled view public.missing',
+  });
+});
+
+test('an unmodeled view dependency outside the scheduled set does not refuse', () => {
+  const views = [view('a', { dependsOn: [viewDep('view', 'missing')] }), view('b')];
+  const baseline = viewModel(views);
+  const target = viewModel(views);
+
+  assert.deepStrictEqual(plan(baseline, target).steps, []);
+});
+
+test('a policy referencing a dropped column drops before the column in one group', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id'), column('legacy')],
+      policies: [policy('p', { using: 'legacy > 0' })],
+    }),
+  );
+  const target = model(table('t', { columns: [column('id')] }));
+
+  const result = plan(baseline, target);
+  assert.deepStrictEqual(
+    result.steps.map((step) => step.kind),
+    ['drop-policy', 'drop-column'],
+  );
+  const group = result.groups.find((candidate) => candidate.start === 0);
+  assert.deepStrictEqual(group, { start: 0, end: 2, transactional: true });
+});
+
+test('a policy referencing an added column is planned after table work and before comments', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [policy('p', { using: 'id > 0' })],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { using: 'fresh > 0' })],
+      comment: 'asserted last',
+    }),
+  );
+
+  const { steps } = plan(baseline, target);
+  const kinds = steps.map((step) => step.kind);
+  const addColumn = kinds.indexOf('add-column');
+  const alter = kinds.indexOf('alter-policy');
+  const comment = kinds.indexOf('comment');
+  assert.ok(addColumn !== -1 && alter !== -1 && comment !== -1, kinds.join(', '));
+  assert.equal(alter, addColumn + 1, 'the referenced column exists before the in-place alter');
+  assert.ok(alter < comment, 'comments stay terminal');
+});
+
+test('a policy referencing both directions records the first refusal in plan order', () => {
+  const conflict = (name: string): Table =>
+    table(name, {
+      columns: [column('id'), column('legacy')],
+      policies: [policy('p', { using: 'id > 0 OR legacy > 0' })],
+    });
+  const baseline = model(conflict('a'), conflict('b'));
+  const target = model(
+    table('a', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { using: 'fresh > 0 OR legacy > 0' })],
+    }),
+    table('b', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { using: 'fresh > 0 OR legacy > 0' })],
+    }),
+  );
+
+  assert.deepStrictEqual(plan(baseline, target).policyRefusal, {
+    table: identity('a'),
+    policy: 'p',
+    addedIdentity: 'fresh',
+    removedIdentity: 'legacy',
+  });
+});
+
+test('a policy drop and its replacement share a group beside a concurrent index', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [policy('p', { using: 'id > 0' })],
+      indexes: [index(['id'], { name: 't_old_idx' })],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [policy('p', { using: 'id > 1' })],
+      indexes: [index(['id'], { name: 't_new_idx', concurrently: true })],
+    }),
+  );
+
+  const result = plan(baseline, target);
+  const kinds = result.steps.map((step) => step.kind);
+  assert.deepStrictEqual(
+    kinds,
+    ['alter-policy', 'drop-index', 'create-index-concurrently'],
+    'the in-place alter takes the old drop slot and no create half remains',
+  );
+  const alter = result.steps.find((step) => step.kind === 'alter-policy');
+  assert.deepStrictEqual(alter, {
+    kind: 'alter-policy',
+    table: identity('t'),
+    before: policy('p', { using: 'id > 0' }),
+    after: policy('p', { using: 'id > 1' }),
+  });
+  const alterIndex = kinds.indexOf('alter-policy');
+  const group = result.groups.find(
+    (candidate) => alterIndex >= candidate.start && alterIndex < candidate.end,
+  );
+  assert.deepStrictEqual(group, { start: 0, end: 2, transactional: true });
+  assert.deepStrictEqual(result.groups[1], {
+    start: 2,
+    end: 3,
+    transactional: false,
+  });
+});
+
+test('an in-place policy change emits one alter step in the drops slot and shares the policy group', () => {
+  const before = policy('p', { using: 'id > 0' });
+  const after = policy('p', { using: 'id > 1' });
+  const baseline = model(table('t', { columns: [column('id')], policies: [before] }));
+  const target = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [after],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  // The RLS bit flips so the alter provably rides in the same early phase as policy work.
+  const baselineWithRls = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [before],
+      rowLevelSecurity: { enabled: false, forced: false },
+    }),
+  );
+
+  const result = plan(baselineWithRls, target);
+  assert.deepStrictEqual(result.steps, [
+    { kind: 'alter-policy', table: identity('t'), before, after },
+    {
+      kind: 'alter-row-level-security',
+      table: identity('t'),
+      field: 'enabled',
+      value: true,
+    },
+  ]);
+  assert.deepStrictEqual(result.groups, [{ start: 0, end: 2, transactional: true }]);
+  assert.deepStrictEqual(
+    plan(baseline, model(table('t', { columns: [column('id')], policies: [after] }))).steps,
+    [{ kind: 'alter-policy', table: identity('t'), before, after }],
+    'without an RLS flip the alter stands alone',
+  );
+});
+
+test('in-place alters take the drops slot in name order beside an unchanged drop/create pair', () => {
+  const firstBefore = policy('a', { using: 'id > 0' });
+  const doomed = policy('b', { using: 'id >= 0' });
+  const lastBefore = policy('c', { using: 'id < 100' });
+  const baseline = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [lastBefore, doomed, firstBefore],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id')],
+      policies: [
+        policy('a', { using: 'id > 1' }),
+        policy('c', { using: 'id < 50' }),
+        policy('b', { command: 'select', using: 'id >= 0' }),
+      ],
+    }),
+  );
+
+  assert.deepStrictEqual(
+    plan(baseline, target).steps.map((step) => step.kind),
+    ['alter-policy', 'drop-policy', 'alter-policy', 'create-policy'],
+  );
+});
+
+test('an in-place alter still obeys the conservative expression phase refusal', () => {
+  const baseline = model(
+    table('t', {
+      columns: [column('id'), column('legacy')],
+      policies: [policy('p', { roles: ['reader'], using: 'legacy > 0' })],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [column('id'), column('fresh')],
+      policies: [policy('p', { roles: ['writer'], using: 'fresh > 0 OR legacy > 0' })],
+    }),
+  );
+
+  assert.deepStrictEqual(plan(baseline, target).policyRefusal, {
+    table: identity('t'),
+    policy: 'p',
+    addedIdentity: 'fresh',
+    removedIdentity: 'legacy',
+  });
+});
+
+test('an added table synthesizes policy creates and row-level-security bits', () => {
+  const first = policy('a', { using: 'id > 0' });
+  const second = policy('b', { command: 'select', roles: ['reader'] });
+  const target = model(
+    table('fresh', {
+      columns: [column('id')],
+      policies: [second, first],
+      rowLevelSecurity: { enabled: true, forced: true },
+    }),
+  );
+
+  const { steps } = plan(model(), target);
+  assert.deepStrictEqual(
+    steps.filter((step) => step.kind === 'create-policy'),
+    [
+      { kind: 'create-policy', table: identity('fresh'), policy: first },
+      { kind: 'create-policy', table: identity('fresh'), policy: second },
+    ],
+  );
+  assert.deepStrictEqual(
+    steps.filter((step) => step.kind === 'alter-row-level-security'),
+    [
+      { kind: 'alter-row-level-security', table: identity('fresh'), field: 'enabled', value: true },
+      { kind: 'alter-row-level-security', table: identity('fresh'), field: 'forced', value: true },
+    ],
+  );
+  const kinds = steps.map((step) => step.kind);
+  assert.ok(kinds.indexOf('create-table') < kinds.indexOf('create-policy'));
+});
+
+test('policy and row-level-security steps are suppressed for a removed table', () => {
+  const baseline = model(
+    table('gone', {
+      columns: [column('id')],
+      policies: [policy('p', { using: 'id > 0' })],
+      rowLevelSecurity: { enabled: true, forced: true },
+    }),
+  );
+
+  const { steps } = plan(baseline, model());
+  assert.deepStrictEqual(steps, [{ kind: 'drop-table', table: identity('gone') }]);
+});
+
+test('a partitioning change becomes an alter-partitioning step after persistence', () => {
+  const baseline = model(
+    table('t', { partition: { strategy: 'range', key: ['id'] }, persistence: 'unlogged' }),
+  );
+  const target = model(
+    table('t', { partition: { strategy: 'hash', key: ['id'] }, persistence: 'unlogged' }),
+  );
+  const { steps } = plan(baseline, target);
+  assert.deepStrictEqual(steps, [
+    {
+      kind: 'alter-partitioning',
+      table: identity('t'),
+      partition: { strategy: 'hash', key: ['id'] },
+    },
+  ]);
+
+  // Adding a strategy to a plain table keeps the same one step in the same transactional group;
+  // the renderer refuses it because PostgreSQL has no ALTER TABLE ... PARTITION BY form.
+  const plain = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const partitioned = model(
+    table('t', {
+      columns: [column('id', { type: 'integer' })],
+      partition: { strategy: 'range', key: ['id'] },
+    }),
+  );
+  const added = plan(plain, partitioned);
+  assert.deepStrictEqual(added.steps, [
+    {
+      kind: 'alter-partitioning',
+      table: identity('t'),
+      partition: { strategy: 'range', key: ['id'] },
+    },
+  ]);
+  assert.equal(added.groups.length, 1);
+  assert.equal(added.groups[0]?.transactional, true);
+});
+
+test('an added child carries its bound in an attach-partition step', () => {
+  const parent = table('parent', { partition: { strategy: 'range', key: ['id'] } });
+  const child = table('child', {
+    partitionOf: {
+      parent: identity('parent'),
+      bound: { kind: 'list', values: [{ kind: 'literal', text: '1' }] },
+    },
+  });
+  const { steps } = plan(model(parent), model(parent, child));
+  assert.deepStrictEqual(
+    steps.find((step) => step.kind === 'attach-partition'),
+    {
+      kind: 'attach-partition',
+      table: identity('child'),
+      parent: identity('parent'),
+      bound: { kind: 'list', values: [{ kind: 'literal', text: '1' }] },
+    },
+  );
+  const created = steps.find((step) => step.kind === 'create-table' && step.table.name === 'child');
+  assert.ok(created !== undefined && created.kind === 'create-table');
+  assert.deepStrictEqual(created.table.partitionOf, child.partitionOf);
+});
+
+test('detach modes control transaction grouping: plain joins, concurrently and finalize stand alone', () => {
+  const attached = table('child', {
+    partitionOf: { parent: identity('parent'), bound: { kind: 'default' } },
+  });
+  const modes = [
+    { mode: 'plain' as const, target: table('child') },
+    {
+      mode: 'concurrently' as const,
+      target: table('child', {
+        partitionDetach: { parent: identity('parent'), mode: 'concurrently' },
+      }),
+    },
+    {
+      mode: 'finalize' as const,
+      target: table('child', {
+        partitionDetach: { parent: identity('parent'), mode: 'finalize' },
+      }),
+    },
+  ];
+  for (const { mode, target } of modes) {
+    const result = plan(model(attached), model(target));
+    const index = result.steps.findIndex((step) => step.kind === 'detach-partition');
+    assert.notEqual(index, -1, `${mode}: a detach step is emitted`);
+    assert.deepStrictEqual(result.steps[index], {
+      kind: 'detach-partition',
+      table: identity('child'),
+      parent: identity('parent'),
+      mode,
+    });
+    const group = result.groups.find(
+      (candidate) => index >= candidate.start && index < candidate.end,
+    );
+    assert.ok(group !== undefined, `${mode}: a group owns the step`);
+    assert.equal(
+      group.transactional,
+      mode === 'plain',
+      `${mode}: the mode decides the transaction grouping`,
+    );
+    assert.equal(group.end - group.start, 1, `${mode}: a standalone group holds only the step`);
+  }
+});
+
+test('a refused form on an unchanged table carries its marker on the refusal step', () => {
+  const marker = {
+    form: 'inherits' as const,
+    detail: 'INHERITS is not modeled',
+    position: { offset: 9, line: 2, column: 5 },
+  };
+  const unchanged = table('t', { unsupportedForms: [marker] });
+  const { steps, groups } = plan(model(unchanged), model(unchanged));
+  assert.deepStrictEqual(steps, [
+    { kind: 'refuse-unsupported-form', identity: identity('t'), ...marker },
+  ]);
+  assert.deepStrictEqual(groups, [{ start: 0, end: 1, transactional: true }]);
+});
+
+test('a refusal step identity keeps the table spelling bare and tags the programmable families', () => {
+  const marker = {
+    form: 'inherits' as const,
+    detail: 'INHERITS is not modeled',
+    position: { offset: 9, line: 2, column: 5 },
+  };
+  const targets: UnsupportedFormTarget[] = [
+    identity('t'),
+    { kind: 'routine', routine: { schema: 'app', name: 'calculate' } },
+    { kind: 'trigger', trigger: { table: identity('t'), name: 'audit' } },
+    { kind: 'rule', rule: { table: identity('t'), name: 'rewrite' } },
+  ];
+  const steps: Extract<Step, { kind: 'refuse-unsupported-form' }>[] = targets.map((target) => ({
+    kind: 'refuse-unsupported-form',
+    identity: target,
+    ...marker,
+  }));
+  assert.deepStrictEqual(
+    steps.map((step) => step.identity),
+    targets,
+  );
+  assert.deepStrictEqual(steps[0]?.identity, { schema: 'public', name: 't' });
 });

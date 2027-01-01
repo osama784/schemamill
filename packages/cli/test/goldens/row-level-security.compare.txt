@@ -1,0 +1,5 @@
+~ table public.accounts
+    + policy add_policy: insert, restrictive, roles [PUBLIC], using (none), with check id < 100
+    - policy drop_policy: all, permissive, roles [PUBLIC], using id > 0, with check (none)
+    ~ policy keep_policy: select, permissive, roles [PUBLIC], using id > 1, with check (none) → select, permissive, roles [PUBLIC], using id > 2, with check (none)
+    ~ row-level security enabled true → false, forced false → true

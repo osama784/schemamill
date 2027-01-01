@@ -1,8 +1,8 @@
 # Docs counts
 
-**Status:** built 2026-10-24 · updated 2026-11-06 · living document
+**Status:** built 2026-10-24 · updated 2026-11-29 · living document
 
-Counts repeated across the plans drift every time the plan or the live suite grows. `pnpm docs:counts` derives the count figures from code, scans the docs that state them with a small set of literal patterns, and prints every mismatch as `file:line claimed vs actual`. The command itself stays in report mode for browsing; the gate is `pnpm docs:counts --check`, which ends the root `pnpm test` chain. A stale claim or a claim/derivation error fails that same gate, and both `verify` legs — Node 24 and Node 26 — reach it through the identical chain.
+Counts repeated across the plans drift every time the plan or the live suite grows. `pnpm docs:counts` derives the count figures from code, scans the docs that state them with a small set of literal patterns, and prints every mismatch as `file:line claimed vs actual`. The command itself stays in report mode for browsing; the gate is `pnpm docs:counts --check`, which runs just before the relative-link check at the end of the root `pnpm test` chain. A stale claim or a claim/derivation error fails that same gate, and both `verify` legs — Node 24 and Node 26 — reach it through the identical chain.
 
 ## Coverage
 
@@ -19,7 +19,7 @@ The scanner reads every Markdown file under `docs/` except `docs/adr/`, plus `RE
 | Postgres tests | line-anchored top-level `test(` calls across `packages/postgres/src/*.test.ts` |
 | Always-on live subtests | `t.test(` calls after the `for (const scene of scenes)` loop in `live-pg.test.ts` |
 
-The **live-suite tests** figure is a repo convention, not a runner fact: it is the postgres package total under a live URL, `postgres tests + scenes + always-on live subtests`. The report prints the three components beside the total so the convention stays visible. At this writing it is 429 + 53 + 3 = 485 on PostgreSQL 16.15; the four PostgreSQL 18 scenes skip there and all 53 run on the CI's PostgreSQL 18 leg (the first authoritative run was 382 + 50 + 3 = 435 with three PostgreSQL 18 scenes).
+The **live-suite tests** figure is a repo convention, not a runner fact: it is the postgres package total under a live URL, `postgres tests + scenes + always-on live subtests`. The report prints the three components beside the total so the convention stays visible. At this writing the corpus is 811 postgres tests + 79 scenes + 4 always-on live subtests = 894 tests across 79 scenes, and the five PostgreSQL 18 scenes are PG18-floored. No local `SCHEMAMILL_TEST_PG_URL` was configured for this slice, so live pass/skip counts come from CI only, where all 79 run on the PostgreSQL 18 leg (the first authoritative run was 382 + 50 + 3 = 435 with three PostgreSQL 18 scenes). The review-cycle derivation returns 55 step kinds, 53 transactional and 2 non-transactional, eighteen table phases, five PostgreSQL 18 scenes skipped on 16, and 811 postgres tests + 79 scenes + 4 always-on live subtests = 894 tests; `pnpm docs:counts --check` reports 60 claims checked with 0 stale. The phase-6 list keeps its original count; both policy insertion points are global and outside that numbered list.
 
 `live-scenes.ts` resolves `@schemamill/core` through the workspace link to `packages/core/dist`, so run `pnpm build` first. A failed import or parse is reported as `docs-counts: error …`; report mode still exits 0.
 
@@ -64,7 +64,7 @@ pnpm docs:counts
 
 The report prints one line per actual component, one line per stale claim (`docs-counts: <file>:<line> <class> claimed <x> actual <y>`), any claim errors, and a summary (`docs-counts: <claims> claims checked, <stale> stale`). It exits 0 in report mode even when a claim is stale or a derivation fails.
 
-`pnpm docs:counts --check` is the gate: it exits 1 on any stale claim or claim/derivation error and 0 on a clean tree. It ends the root `pnpm test` chain, after the package tests and the docs-count unit tests. `pnpm test` builds core and postgres inline through the package test scripts, so the gate has what it needs; a standalone run needs `pnpm build` first. When check mode cannot derive — for example when `packages/core/dist` is absent — the error line appends a hint to run `pnpm build` first.
+`pnpm docs:counts --check` is the gate: it exits 1 on any stale claim or claim/derivation error and 0 on a clean tree. It runs before the link check (the final step of the root `pnpm test` chain), after the package tests and the docs-count unit tests. `pnpm test` builds core and postgres inline through the package test scripts, so the gate has what it needs; a standalone run needs `pnpm build` first. When check mode cannot derive — for example when `packages/core/dist` is absent — the error line appends a hint to run `pnpm build` first.
 
 The companion unit tests in `.github/scripts/docs-counts.test.mjs` pin the patterns against real doc lines copied verbatim, the number-word parser, the phase-list contiguity check, the total formula, the report format, and the `--check` exit codes.
 

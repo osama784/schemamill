@@ -34,9 +34,38 @@ CREATE TABLE public.teams (
     code text
 );
 
+CREATE TABLE public.tickets (
+    id integer NOT NULL,
+    label text
+);
+
+CREATE TABLE public.gadgets (
+    id integer NOT NULL
+);
+
+ALTER TABLE public.tickets ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.tickets_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+ALTER TABLE public.gadgets ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.gadgets_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
 CREATE MATERIALIZED VIEW public.account_totals AS SELECT count(*) AS n FROM public.accounts WITH NO DATA;
 
 CREATE VIEW public.active_accounts AS SELECT id,email FROM public.accounts WHERE status = 'active';
+
+CREATE VIEW public.customer_summary AS SELECT id AS account_id, email AS login_email, status AS state FROM public.accounts;
 
 ALTER TABLE ONLY public.audit
     ADD CONSTRAINT audit_pkey PRIMARY KEY (id);
@@ -68,6 +97,12 @@ COMMENT ON SEQUENCE public.invoice_seq IS 'invoice numbering';
 COMMENT ON MATERIALIZED VIEW public.account_totals IS 'totals snapshot';
 
 COMMENT ON VIEW public.active_accounts IS 'active accounts view';
+
+COMMENT ON SEQUENCE public.tickets_id_seq IS 'ticket ids v1';
+
+COMMENT ON COLUMN public.customer_summary.account_id IS 'account id v1';
+
+COMMENT ON COLUMN public.customer_summary.login_email IS 'login email';
 
 COMMENT ON INDEX accounts_email_lookup IS 'email lookup';
 

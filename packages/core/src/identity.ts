@@ -75,6 +75,11 @@ export interface Identity {
   readonly cache: string;
   /** Whether the identity's sequence wraps with `CYCLE`. */
   readonly cycle: boolean;
+  /**
+   * The identity's PostgreSQL comment, stored verbatim; absent means none. An empty string is not
+   * a comment (`COMMENT … IS ''` removes it), text is never whitespace-normalized, and no NUL.
+   */
+  readonly comment?: string;
 }
 
 /**

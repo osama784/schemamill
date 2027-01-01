@@ -24,7 +24,8 @@
       "foreignKeys": [],
       "uniqueConstraints": [],
       "checkConstraints": [],
-      "indexes": []
+      "indexes": [],
+      "policies": []
     },
     {
       "schema": "app",
@@ -70,7 +71,8 @@
       ],
       "uniqueConstraints": [],
       "checkConstraints": [],
-      "indexes": []
+      "indexes": [],
+      "policies": []
     },
     {
       "schema": "app",
@@ -90,6 +92,15 @@
           "name": "display_name",
           "type": "text",
           "notNull": false
+        },
+        {
+          "name": "derived_name",
+          "type": "text",
+          "notNull": false,
+          "generated": {
+            "expression": "upper(email)",
+            "stored": true
+          }
         }
       ],
       "primaryKey": {
@@ -110,6 +121,10 @@
           ]
         }
       ],
+      "policies": [],
+      "storageParameters": {
+        "fillfactor": "80"
+      },
       "comment": "one row per account"
     }
   ],

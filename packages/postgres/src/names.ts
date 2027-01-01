@@ -1,5 +1,6 @@
 import type {
   CheckConstraint,
+  ExclusionConstraint,
   ForeignKey,
   Index,
   TableIdentity,
@@ -18,7 +19,10 @@ import type {
  * loop — faithfully, including PostgreSQL's 63-byte identifier limit: an explicit identifier
  * is clipped to its server form by `truncateIdentifier`, and a generated name is assembled
  * exactly as `makeObjectName` assembles it, so a name longer than 63 bytes predicts the name
- * PostgreSQL would store rather than an over-long one. The mirror assumes a UTF-8 database:
+ * PostgreSQL would store rather than an over-long one. The PostgreSQL 18 not-null helper below
+ * mirrors `ChooseConstraintName` for the name the server materializes when it stores an unnamed
+ * not-null constraint; import canonicalization keeps using the conventional formula here.
+ * The mirror assumes a UTF-8 database:
  * `pg_mbcliplen` clips at character boundaries of the database encoding, and this module
  * clips at UTF-8 boundaries; any other encoding is a named residual.
  *
@@ -122,9 +126,215 @@ export function chooseNameAddition(names: readonly string[]): string {
   return addition;
 }
 
+/**
+ * The labels `ChooseIndexColumnNames` feeds `ChooseIndexNameAddition`: a plain column names
+ * itself, a function call contributes its last (unquoted) function identifier, `nullif` keeps its
+ * own label, and every other expression is `expr`. `INCLUDE` columns follow the keys and `WHERE`
+ * contributes nothing. Duplicates get numeric suffixes over the whole list, and each label is
+ * clipped so the base plus its suffix fits 63 bytes — the mirror of the server's truncation.
+ */
+export function indexElementNames(index: Index): string[] {
+  const labels: string[] = [];
+  for (const element of index.columns) {
+    labels.push(typeof element === 'string' ? element : expressionElementLabel(element.expression));
+  }
+  if (index.include !== undefined) labels.push(...index.include);
+
+  const used = new Set<string>();
+  return labels.map((label) => {
+    let name: string;
+    for (let counter = 0; ; counter += 1) {
+      const suffix = counter === 0 ? '' : String(counter);
+      name = `${clipToBytes(label, IDENTIFIER_BYTE_LIMIT - utf8Length(suffix))}${suffix}`;
+      if (!used.has(name)) break;
+    }
+    used.add(name);
+    return name;
+  });
+}
+
+/** The best-effort label an opaque expression contributes to a generated index name. */
+function expressionElementLabel(expression: string): string {
+  let text = expression.trim();
+  // Parentheses around the whole expression do not change its parse tree for the server.
+  while (text.length > 1 && text.startsWith('(')) {
+    const close = matchingCloseParen(text, 0);
+    if (close < 0 || skipWhitespace(text, close + 1) !== text.length) break;
+    text = text.slice(1, close).trim();
+  }
+
+  let cursor = 0;
+  let last: string;
+  for (;;) {
+    cursor = skipWhitespace(text, cursor);
+    const token = readIdentifier(text, cursor);
+    if (token === undefined) return 'expr';
+    last = token.value;
+    cursor = skipWhitespace(text, token.end);
+    if (text[cursor] === '(') {
+      const close = matchingCloseParen(text, cursor);
+      if (close < 0 || skipWhitespace(text, close + 1) !== text.length) return 'expr';
+      return last.toLowerCase() === 'nullif' ? 'nullif' : last;
+    }
+    if (text[cursor] !== '.') return 'expr';
+    cursor += 1;
+  }
+}
+
+/** A quoted or bare identifier at `start`, unquoted, with the index just past it. */
+function readIdentifier(
+  text: string,
+  start: number,
+): { readonly value: string; readonly end: number } | undefined {
+  if (text[start] === '"') {
+    let value = '';
+    let cursor = start + 1;
+    while (cursor < text.length) {
+      if (text[cursor] === '"') {
+        if (text[cursor + 1] === '"') {
+          value += '"';
+          cursor += 2;
+          continue;
+        }
+        return { value, end: cursor + 1 };
+      }
+      value += text[cursor]!;
+      cursor += 1;
+    }
+    return undefined;
+  }
+  const first = text[start];
+  if (first === undefined || !IDENTIFIER_START.test(first)) return undefined;
+  let end = start + 1;
+  while (end < text.length && IDENTIFIER_CONTINUATION.test(text[end]!)) end += 1;
+  return { value: text.slice(start, end), end };
+}
+
+/** The index of the `)` closing the `(` at `open`, skipping quoted spans and comments. */
+function matchingCloseParen(text: string, open: number): number {
+  let depth = 0;
+  let cursor = open;
+  while (cursor < text.length) {
+    const character = text[cursor]!;
+    if (character === "'" || character === '"') {
+      cursor = quotedSpanEnd(text, cursor);
+      continue;
+    }
+    if (character === '$') {
+      const end = dollarQuotedEnd(text, cursor);
+      if (end !== null) {
+        cursor = end;
+        continue;
+      }
+    }
+    if (character === '-' && text[cursor + 1] === '-') {
+      while (cursor < text.length && text[cursor] !== '\n') cursor += 1;
+      continue;
+    }
+    if (character === '/' && text[cursor + 1] === '*') {
+      const end = text.indexOf('*/', cursor + 2);
+      cursor = end === -1 ? text.length : end + 2;
+      continue;
+    }
+    if (character === '(') depth += 1;
+    else if (character === ')') {
+      depth -= 1;
+      if (depth === 0) return cursor;
+    }
+    cursor += 1;
+  }
+  return -1;
+}
+
+/** Index just past the whitespace at `from`. */
+function skipWhitespace(text: string, from: number): number {
+  let cursor = from;
+  while (cursor < text.length && isWhitespace(text[cursor]!)) cursor += 1;
+  return cursor;
+}
+
+/**
+ * PostgreSQL's conventional constraint name for an unnamed exclusion constraint: the table
+ * name, the element-name mirror the index formula uses, and the `_excl` label. Operator and
+ * operator-class text after `WITH` never participates, just as a partial `WHERE` never does for
+ * an index. Like the other mirrors this is a canonicalization and render-guard prediction only;
+ * collision suffixes stay offline-unpredictable and such constraints remain named.
+ */
+export function synthesizedExclusionConstraintName(
+  table: TableIdentity,
+  exclusionConstraint: ExclusionConstraint,
+): string {
+  return makeObjectName(
+    table.name,
+    chooseNameAddition(exclusionElementNames(exclusionConstraint.elements)),
+    'excl',
+  );
+}
+
+/**
+ * The labels an exclusion element list contributes to a generated name. Each element's text is
+ * cut before its `WITH` operator, then the same best-effort mirror as an index element is used:
+ * a bare column names itself, a function call contributes its function identifier, and anything
+ * else becomes `expr`. Duplicates get numeric suffixes over the whole list.
+ */
+function exclusionElementNames(elements: string): string[] {
+  const labels: string[] = [];
+  for (const element of splitExclusionElements(elements)) {
+    const beforeWith = element.replace(/\s+WITH\b[\s\S]*$/i, '').trim();
+    labels.push(
+      /^[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*$/.test(beforeWith)
+        ? beforeWith
+        : expressionElementLabel(beforeWith),
+    );
+  }
+
+  const used = new Set<string>();
+  return labels.map((label) => {
+    let name: string;
+    for (let counter = 0; ; counter += 1) {
+      const suffix = counter === 0 ? '' : String(counter);
+      name = `${clipToBytes(label, IDENTIFIER_BYTE_LIMIT - utf8Length(suffix))}${suffix}`;
+      if (!used.has(name)) break;
+    }
+    used.add(name);
+    return name;
+  });
+}
+
+/** Splits an exclusion element list on commas outside quotes and parentheses. */
+function splitExclusionElements(elements: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let index = 0;
+  while (index < elements.length) {
+    const character = elements[index]!;
+    if (character === "'" || character === '"') {
+      index = quotedSpanEnd(elements, index);
+      continue;
+    }
+    if (character === '$') {
+      const end = dollarQuotedEnd(elements, index);
+      if (end !== null) {
+        index = end;
+        continue;
+      }
+    }
+    if (character === '(') depth += 1;
+    else if (character === ')') depth -= 1;
+    else if (character === ',' && depth === 0) {
+      parts.push(elements.slice(start, index));
+      start = index + 1;
+    }
+    index += 1;
+  }
+  parts.push(elements.slice(start));
+  return parts;
+}
+
 /** PostgreSQL's conventional index name for an unnamed index. */
 export function synthesizedIndexName(table: TableIdentity, index: Index): string {
-  return makeObjectName(table.name, chooseNameAddition(index.columns), 'idx');
+  return makeObjectName(table.name, chooseNameAddition(indexElementNames(index)), 'idx');
 }
 
 /** PostgreSQL's conventional primary-key name for an unnamed primary key. */
@@ -153,6 +363,31 @@ export function synthesizedUniqueConstraintName(
  */
 export function synthesizedNotNullName(table: string, column: string): string {
   return makeObjectName(table, column, 'not_null');
+}
+
+/**
+ * PostgreSQL 18's `ChooseConstraintName` for an unnamed not-null fact the server stores in
+ * `pg_constraint`: the unqualified relation name, the column name, and the `not_null` label.
+ * Both name parts arrive as stored identifiers (at most 63 bytes each) and share the 53 bytes
+ * left after the two separators and the eight-byte label; the longer part shrinks first, a tie
+ * shrinks the column, each part clips at a UTF-8 character boundary, and the label is never
+ * truncated. This is the name an occupancy guard must reserve at target 18 or newer — before 18
+ * an unnamed not-null has no constraint row and claims nothing. Collision suffixes
+ * (`not_null1`, …) depend on the catalog's current names and stay offline-unpredictable, so a
+ * suffixed name remains named in the model instead of being synthesized here.
+ */
+export function pg18NotNullName(table: string, column: string): string {
+  const label = 'not_null';
+  const first = truncateIdentifier(table);
+  const second = truncateIdentifier(column);
+  const available = IDENTIFIER_BYTE_LIMIT - utf8Length(label) - 2;
+  let firstBytes = utf8Length(first);
+  let secondBytes = utf8Length(second);
+  while (firstBytes + secondBytes > available) {
+    if (firstBytes > secondBytes) firstBytes -= 1;
+    else secondBytes -= 1;
+  }
+  return `${clipToBytes(first, firstBytes)}_${clipToBytes(second, secondBytes)}_${label}`;
 }
 
 /**
@@ -230,12 +465,12 @@ const IDENTIFIER_CONTINUATION = /[A-Za-z0-9_$\u0080-\uffff]/;
 const DOLLAR_QUOTE = /\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/y;
 
 /**
- * The column a check expression references, when it references exactly one, for PostgreSQL's
- * conventional constraint name. The scan is lexical and best-effort: it counts bare and quoted
- * identifiers that are not function names, type names after `::`, `CAST` aliases, or key
- * words. `undefined` when the expression references zero or several columns.
+ * The distinct bare and quoted identifiers in an opaque expression that read as column
+ * references. The scan is lexical and best-effort: it skips string and dollar-quoted text,
+ * function names, cast types after `::`, `CAST` aliases, and key words. The conventional-name
+ * prediction and baseline release share this rule so they agree on what an expression mentions.
  */
-function checkExpressionColumn(expression: string): string | undefined {
+export function expressionColumnIdentifiers(expression: string): ReadonlySet<string> {
   const columns = new Set<string>();
   let index = 0;
   while (index < expression.length) {
@@ -272,6 +507,16 @@ function checkExpressionColumn(expression: string): string | undefined {
     }
     index += 1;
   }
+  return columns;
+}
+
+/**
+ * The column a check expression references, when it references exactly one, for PostgreSQL's
+ * conventional constraint name. `undefined` when the expression references zero or several
+ * columns — that ambiguity is the best-effort scan's fail-safe, unchanged by the shared helper.
+ */
+function checkExpressionColumn(expression: string): string | undefined {
+  const columns = expressionColumnIdentifiers(expression);
   return columns.size === 1 ? [...columns][0] : undefined;
 }
 

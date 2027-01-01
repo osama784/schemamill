@@ -1,12 +1,19 @@
-import { canonicalIntType, sequenceTypeBounds, sequenceTypeChange } from '@schemamill/core';
+import {
+  assertNever,
+  canonicalIntType,
+  sequenceTypeBounds,
+  sequenceTypeChange,
+} from '@schemamill/core';
 import type {
   Column,
   Hazard,
+  HazardAnalysisOptions,
   HazardAnalyzer,
   HazardEntity,
   Identity,
   Model,
   Plan,
+  RefusedFormIdentity,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -14,7 +21,20 @@ import type {
   Step,
   Table,
   TableIdentity,
+  UnsupportedFormTarget,
 } from '@schemamill/core';
+
+import { collectDeclarationFacts } from './declaration-facts.ts';
+import { collectGeneratedRewriteFacts } from './generated-rewrite.ts';
+import {
+  collectBaselineClaims,
+  collectNameClaims,
+  nameClaimIdentity,
+  nameClaimKey,
+  releasedBaselineKeys,
+} from './name-claims.ts';
+import type { NameClaim } from './name-claims.ts';
+import { MIN_TARGET_VERSION } from './render.ts';
 
 /**
  * PostgreSQL hazard analysis: the state edge of a migration plan.
@@ -55,6 +75,21 @@ import type {
  * and reports nothing. Because the plan is the only source, a hand-built `alter-persistence`
  * step on a table absent from both models still reports.
  *
+ * The render-refusal kind is plan-local, not a state edge: the pure collectors behind `renderSql`'s
+ * guards report the same facts here, so a caller that only analyzes (`compare`) sees what rendering
+ * would refuse. For name collisions, an index name is schema-wide, a constraint name table-scoped
+ * and kind-agnostic; polarity keeps a drop-then-recreate legal, and baseline occupancy is released
+ * by a same-identity drop. The optional target major reaches the claim collector, so an unnamed
+ * not-null claims a name only at PostgreSQL 18 or newer; without a declaring major no
+ * version-dependent refusal appears. For unsupported declarations, the declaration-fact collector
+ * supplies the same step-backed facts the renderer gates on; only facts below their floor report,
+ * against the step that declares them. A model-carried declaration on a step-free table still
+ * refuses in `plan`/`export`, but has no step to attach to and therefore no hazard — the named
+ * asymmetry of this surface, never a sentinel step. The same family-independent kind also carries
+ * the partition facts the renderer acts on: a refused form's verbatim marker on its
+ * `refuse-unsupported-form` step and a non-plain detach's mode on its `detach-partition` step.
+ * Neither adds a hazard family or a tenth hazard kind.
+ *
  * A target-only sequence attaches to its `create-sequence` step; a matched one to the first
  * `alter-sequence` step carrying an option (any field but `ownedBy`), because that is the step
  * whose bounds PostgreSQL applies; an ownership-only alter applies no options at all and so
@@ -81,8 +116,26 @@ import type {
  * `hazardAnalyzer` binds `analyzeHazards` to core's `HazardAnalyzer` seam.
  */
 
-/** The analysis: every hazard the plan's state edge carries, in plan order. */
-export function analyzeHazards(baseline: Model, target: Model, plan: Plan): readonly Hazard[] {
+/**
+ * The analysis: every hazard the plan's state edge carries, in plan order. An optional target
+ * version is resolved and validated exactly as `renderSql` resolves its own, so a caller that
+ * declares the migration's PostgreSQL major reaches the analyzer through one contract. Only
+ * `render-refusal` consumes it — for a version-dependent name claim or a step-backed declaration
+ * below its floor; the other kinds and an absence of version-sensitive facts give identical
+ * results for every valid major.
+ */
+export function analyzeHazards(
+  baseline: Model,
+  target: Model,
+  plan: Plan,
+  options?: HazardAnalysisOptions,
+): readonly Hazard[] {
+  const targetVersion = options?.targetVersion ?? MIN_TARGET_VERSION;
+  if (!Number.isInteger(targetVersion) || targetVersion < MIN_TARGET_VERSION) {
+    throw new Error(
+      `targetVersion must be a PostgreSQL major of ${MIN_TARGET_VERSION} or newer, got ${String(targetVersion)}`,
+    );
+  }
   const steps = plan.steps;
   const hazards: Hazard[] = [];
   for (const entry of sequenceEntries(baseline, target)) {
@@ -100,7 +153,174 @@ export function analyzeHazards(baseline: Model, target: Model, plan: Plan): read
       ...(step.persistence === undefined ? {} : { persistence: step.persistence }),
     });
   }
+  hazards.push(...renderRefusalHazards(baseline, plan, options));
+  hazards.push(...declarationHazards(target, plan, targetVersion));
+  hazards.push(...refusalHazards(plan));
+  // The generated rewrite is destructive even when every modeled dependent is re-created, so
+  // the hazard is reported from the same collector that drives the render refusal.
+  for (const fact of collectGeneratedRewriteFacts(baseline, target, plan)) {
+    hazards.push({
+      kind: 'generated-column-rewrite',
+      step: fact.step,
+      entity: { kind: 'generated-column', table: fact.table, column: fact.column },
+    });
+  }
   return inPlanOrder(hazards);
+}
+
+/**
+ * The render-time name collisions the plan carries, reported through the hazard channel. The
+ * facts come from the same pure claim collector the render guard uses: no name resolution is
+ * repeated here. Two claims sharing a guard key (schema-wide index or table-scoped constraint,
+ * with polarity) collide, as does a create that claims a name already materialized in the
+ * baseline and not released by a same-identity drop. Each collision is reported once, against
+ * the later plan step, with both claims' as-written or predicted names.
+ *
+ * The collector's version context is the analyzer's optional target major; without one it reads
+ * the oldest supported major, where an unnamed not-null has no materialized constraint name, so
+ * no version-dependent refusal is reported.
+ */
+function renderRefusalHazards(
+  baseline: Model,
+  plan: Plan,
+  options?: HazardAnalysisOptions,
+): readonly Hazard[] {
+  const claims = collectNameClaims(plan, options);
+  const hazards: Hazard[] = [];
+  const first = new Map<string, NameClaim>();
+  const reported = new Set<string>();
+  for (const claim of claims) {
+    const key = nameClaimKey(claim);
+    const earlier = first.get(key);
+    if (earlier === undefined) {
+      first.set(key, claim);
+    } else if (!reported.has(key)) {
+      reported.add(key);
+      hazards.push(nameCollisionHazard(claim, earlier));
+    }
+  }
+  const released = releasedBaselineKeys(plan, baseline, options);
+  const occupied = new Map<string, NameClaim>();
+  for (const claim of collectBaselineClaims(baseline, options)) {
+    const identity = nameClaimIdentity(claim);
+    if (released.has(identity) || occupied.has(identity)) continue;
+    occupied.set(identity, claim);
+  }
+  const baselineReported = new Set<string>();
+  for (const claim of claims) {
+    if (claim.polarity !== 'create') continue;
+    const identity = nameClaimIdentity(claim);
+    const earlier = occupied.get(identity);
+    if (earlier === undefined || baselineReported.has(identity)) continue;
+    baselineReported.add(identity);
+    hazards.push(nameCollisionHazard(claim, earlier));
+  }
+  return hazards;
+}
+
+/** One refusal hazard: the later claim's step and the earlier-then-later pair of claim names. */
+function nameCollisionHazard(later: NameClaim, earlier: NameClaim): Hazard {
+  const names = [claimName(earlier), claimName(later)] as const;
+  const entity: HazardEntity =
+    later.scope === 'index'
+      ? { kind: 'name-collision', scope: 'index', schema: later.schema, names }
+      : {
+          kind: 'name-collision',
+          scope: 'constraint',
+          schema: later.schema,
+          table: later.table,
+          names,
+        };
+  return { kind: 'render-refusal', step: later.step, entity };
+}
+
+/**
+ * The declarations the declared target cannot express, reported through the hazard channel. The
+ * facts come from the same pure collector the render gate uses; passing `target` keeps both paths
+ * reading one collection, but only `origin: 'step'` facts are reported. A model-only declaration
+ * refuses in the render path without a step to name here, so the two surfaces are deliberately
+ * asymmetric and `step` stays a real plan index on every hazard.
+ */
+function declarationHazards(target: Model, plan: Plan, targetVersion: number): readonly Hazard[] {
+  return collectDeclarationFacts(plan, { targetModel: target })
+    .filter((fact) => fact.origin === 'step' && targetVersion < fact.floor)
+    .map((fact) => ({
+      kind: 'render-refusal' as const,
+      step: fact.step,
+      entity: {
+        kind: 'unsupported-declaration' as const,
+        schema: fact.table.schema,
+        table: fact.table.name,
+        declaration: fact.form,
+        targetVersion,
+        floor: fact.floor,
+      },
+    }));
+}
+
+/**
+ * The refusal facts the renderer acts on: a refused source form on any target family rides
+ * through as a `refuse-unsupported-form` step, and a `CONCURRENTLY`/`FINALIZE` detach as a
+ * standalone step.
+ */
+function refusalHazards(plan: Plan): readonly Hazard[] {
+  const hazards: Hazard[] = [];
+  for (const [index, step] of plan.steps.entries()) {
+    if (step.kind === 'refuse-unsupported-form') {
+      hazards.push({
+        kind: 'render-refusal',
+        step: index,
+        entity: {
+          kind: 'refused-form',
+          ...refusedFormIdentity(step.identity),
+          form: step.form,
+          detail: step.detail,
+          position: step.position,
+        },
+      });
+    }
+    if (step.kind === 'detach-partition' && step.mode !== 'plain') {
+      hazards.push({
+        kind: 'render-refusal',
+        step: index,
+        entity: { kind: 'partition-detach', table: step.table, mode: step.mode },
+      });
+    }
+  }
+  return hazards;
+}
+
+/**
+ * The hazard identity key for a refused form's target. The table variant keeps the original
+ * top-level `table` key; the programmable families nest their identity under their own key.
+ */
+function refusedFormIdentity(target: UnsupportedFormTarget): RefusedFormIdentity {
+  if (!('kind' in target)) return { table: { schema: target.schema, name: target.name } };
+  switch (target.kind) {
+    case 'routine':
+      return { routine: { schema: target.routine.schema, name: target.routine.name } };
+    case 'trigger':
+      return {
+        trigger: {
+          table: { schema: target.trigger.table.schema, name: target.trigger.table.name },
+          name: target.trigger.name,
+        },
+      };
+    case 'rule':
+      return {
+        rule: {
+          table: { schema: target.rule.table.schema, name: target.rule.table.name },
+          name: target.rule.name,
+        },
+      };
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
+}
+
+/** The as-written name when stated, otherwise the conventional prediction the guard compared. */
+function claimName(claim: NameClaim): string {
+  return claim.originalName ?? claim.name;
 }
 
 /** Binds `analyzeHazards` to the `HazardAnalyzer` seam. */
@@ -372,7 +592,12 @@ function findIdentityStep(
       case 'drop-column':
       case 'drop-not-null':
       case 'add-not-null':
+      case 'alter-storage-parameters':
       case 'alter-persistence':
+      case 'attach-partition':
+      case 'detach-partition':
+      case 'alter-partitioning':
+      case 'refuse-unsupported-form':
       case 'drop-identity':
       case 'add-primary-key':
       case 'drop-primary-key':
@@ -382,19 +607,35 @@ function findIdentityStep(
       case 'drop-unique-constraint':
       case 'add-check-constraint':
       case 'drop-check-constraint':
+      case 'add-exclusion-constraint':
+      case 'drop-exclusion-constraint':
       case 'create-index':
       case 'drop-index':
       case 'create-index-concurrently':
       case 'drop-index-concurrently':
+      case 'create-policy':
+      case 'drop-policy':
+      case 'alter-policy':
+      case 'alter-row-level-security':
       case 'create-sequence':
       case 'drop-sequence':
       case 'alter-sequence':
       case 'create-extension':
       case 'alter-extension':
       case 'drop-extension':
+      case 'create-routine':
+      case 'drop-routine':
+      case 'create-trigger':
+      case 'drop-trigger':
+      case 'create-rule':
+      case 'drop-rule':
       case 'create-view':
       case 'drop-view':
       case 'replace-view':
+      case 'alter-owner':
+      case 'grant':
+      case 'revoke':
+      case 'alter-default-privileges':
       case 'comment':
       default:
         return false;

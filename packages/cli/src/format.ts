@@ -1,34 +1,55 @@
 import type {
+  BoundValue,
   Change,
   CheckConstraint,
   Column,
   ColumnFieldChange,
   CommentTarget,
+  DefaultPrivilege,
+  ExclusionConstraint,
   Extension,
   ExtensionFieldChange,
   ExtensionIdentity,
   ForeignKey,
+  GeneratedColumn,
+  Grant,
+  ObjectPrivilegeTarget,
   Hazard,
   HazardEntity,
   IdentityChange,
   IdentityFieldChange,
   IdentityGeneration,
   Index,
+  IndexElement,
   Plan,
+  Policy,
   PrimaryKey,
+  ProgrammableObjectIdentity,
+  Routine,
+  RoutineArgument,
+  RoutineFieldChange,
+  RoutinePrivilege,
+  RoutineReference,
+  Rule,
+  RuleFieldChange,
   Sequence,
   SequenceFieldChange,
   SequenceOwner,
   Step,
   Table,
   TableChange,
-  TableIdentity,
   TablePersistence,
+  Trigger,
+  TriggerFieldChange,
+  UnsupportedDeclarationForm,
+  UnsupportedFormTarget,
   UniqueConstraint,
   View,
   ViewFieldChange,
   ViewIdentity,
+  ViewOutputColumn,
 } from '@schemamill/core';
+import { assertNever, serializeIndexElement } from '@schemamill/core';
 
 /**
  * Human-readable rendering of a diff and a migration plan for the terminal.
@@ -37,7 +58,9 @@ import type {
  * text, with no I/O, no dates, and no environment reads. Model values are emitted exactly as
  * stored — names unquoted, `type` and `default` text untouched, sequence option values as
  * their exact decimal strings, no colour and no TTY detection — and `(none)` stands in for a
- * field a payload omits. A bound the engine's type conversion produced prints as its exact
+ * field a payload omits; an empty string is never read as absence and prints as `""`, so
+ * `(none)` and a missing token stand only for an omitted field. A bound the engine's type
+ * conversion produced prints as its exact
  * decimal string with a `(converted)` mark, because the diff reports the value in effect
  * after the conversion, not the as-written baseline value.
  *
@@ -55,7 +78,12 @@ import type {
  * schema-qualified, and a changed extension lists its `schema` change after `: `), and a
  * comment change closes the diff as
  * `comment on <target>: <text> → <text>` — signed `+` when the target gains a comment and `-`
- * when it loses one, both sides `JSON.stringify`-quoted with `(none)` for an absent side. A plan
+ * when it loses one, both sides `JSON.stringify`-quoted with `(none)` for an absent side. A table
+ * lists its policies after its indexes and its row-level-security state after them, each policy
+ * spelling out command, permissive flag, roles (`PUBLIC` for the empty list), and both opaque
+ * expressions with `(none)` for a missing one; a policy change keeps its name and shows the whole
+ * before/after payload, and a row-level-security change shows both bits. A table's storage
+ * parameters, when present, print as one sorted `key = value` line. A plan
  * renders as a numbered header
  * and one line per step: a plan that is a single transactional group covering every step
  * reads `N steps in one transaction:` (singular `1 step in one transaction:`); a plan whose
@@ -67,8 +95,8 @@ import type {
  * constraint's attributes. A hazards
  * block renders as a `Hazards:` header and one two-space-indented
  * `step <n> <kind> <entity>: <clause>` line per hazard, numbered by the step it belongs to, in
- * the payload's order; the entity names the sequence (`schema.name`), the identity column
- * (`schema.table.column`), or the table (`schema.table`) the hazard belongs to, and each
+ * the payload's order; the entity names the sequence (`schema.name`), the identity or generated
+ * column (`schema.table.column`), or the table (`schema.table`) the hazard belongs to, and each
  * clause states the failure PostgreSQL would hit at apply, the failure it may hit, or the
  * certain cost it pays. SQL is not rendered here: the `plan` command prints the plan, then the
  * hazards block when the analysis finds any, then `renderSql`'s output, blank-line separated.
@@ -157,22 +185,108 @@ export function formatHazards(hazards: readonly Hazard[]): string {
 
 /**
  * The hazard entity's label: `schema.name` for a sequence or table, `schema.table.column` for
- * a column.
+ * a column, the schema alone for a schema-wide index collision, `schema.table` for a
+ * table-scoped constraint collision, and the declaring table for an unsupported declaration.
  */
 function formatEntity(entity: HazardEntity): string {
   switch (entity.kind) {
     case 'sequence':
       return formatIdentity(entity.sequence);
     case 'identity-column':
+    case 'generated-column':
       return `${formatIdentity(entity.table)}.${entity.column}`;
     case 'table':
       return formatIdentity(entity.table);
+    case 'name-collision':
+    case 'unsupported-declaration':
+      return entity.table === undefined ? entity.schema : `${entity.schema}.${entity.table}`;
+    case 'refused-form':
+      return formatRefusedFormIdentity(entity);
+    case 'partition-detach':
+      return formatIdentity(entity.table);
+    default:
+      return assertNever(entity, 'HazardEntity');
+  }
+}
+
+/**
+ * A refused form's target in the raw CLI spelling: no SQL quoting, exactly as stored.
+ * `schema.name` for a table or routine, `table.name` for a trigger or rule.
+ */
+function formatRefusedFormIdentity(
+  entity: Extract<HazardEntity, { kind: 'refused-form' }>,
+): string {
+  if ('table' in entity) return formatIdentity(entity.table);
+  if ('routine' in entity) return formatIdentity(entity.routine);
+  if ('trigger' in entity) return `${formatIdentity(entity.trigger.table)}.${entity.trigger.name}`;
+  if ('rule' in entity) return `${formatIdentity(entity.rule.table)}.${entity.rule.name}`;
+  return assertNever(entity, 'RefusedFormIdentity');
+}
+
+/** A partitioning descriptor as `strategy (key, …)` or `none`. */
+function formatPartition(partition: NonNullable<Table['partition']> | undefined): string {
+  return partition === undefined ? 'none' : `${partition.strategy} (${partition.key.join(', ')})`;
+}
+
+/** A partition membership as `parent bound` or `none`. */
+function formatMembership(membership: NonNullable<Table['partitionOf']> | undefined): string {
+  return membership === undefined
+    ? 'none'
+    : `${formatIdentity(membership.parent)} ${formatBound(membership.bound)}`;
+}
+
+/** A bound in compact prose, with the bound markers in SQL spelling. */
+function formatBound(bound: NonNullable<Table['partitionOf']>['bound']): string {
+  const value = (entry: BoundValue): string =>
+    entry.kind === 'literal' ? entry.text : entry.kind.toUpperCase();
+  switch (bound.kind) {
+    case 'default':
+      return 'DEFAULT';
+    case 'range':
+      return `FROM (${bound.lower.map(value).join(', ')}) TO (${bound.upper.map(value).join(', ')})`;
+    case 'list':
+      return `IN (${bound.values.map(value).join(', ')})`;
+    case 'hash':
+      return `WITH (MODULUS ${bound.modulus}, REMAINDER ${bound.remainder})`;
+  }
+}
+
+/** A refused form's compact name; a form with no special spelling prints as stored. */
+function formatRefusedForm(form: string): string {
+  switch (form) {
+    case 'like':
+      return 'LIKE';
+    case 'inherits':
+      return 'INHERITS';
+    case 'alter-partition-by':
+      return 'ALTER TABLE … PARTITION BY';
+    default:
+      return form;
+  }
+}
+
+/** The declaration form's phrase in the refusal clause. */
+function formatDeclaration(form: UnsupportedDeclarationForm): string {
+  switch (form) {
+    case 'named-not-null':
+      return 'named NOT NULL';
+    case 'named-not-null-drop':
+      return 'named NOT NULL drop';
+    case 'not-null-comment':
+      return 'NOT NULL comment';
+    case 'not-enforced':
+      return 'NOT ENFORCED';
+    case 'explicit-compression':
+      return 'COMPRESSION';
+    default:
+      return assertNever(form, 'UnsupportedDeclarationForm');
   }
 }
 
 /**
  * One hazard's clause: the definite failure PostgreSQL hits at apply, the conditional one it
- * may hit, or the certain cost of a table rewrite.
+ * may hit, the certain cost of a table rewrite, the names a render guard would refuse, or the
+ * declaration form and floor a target cannot express.
  */
 function formatHazard(hazard: Hazard): string {
   switch (hazard.kind) {
@@ -192,6 +306,24 @@ function formatHazard(hazard: Hazard): string {
       return `${formatBoundField(hazard.field, true)} ${hazard.before} → ${hazard.after} — may fail at apply; PostgreSQL cross-checks the sequence's current value against the tightened bound, and sequence state is not modeled.`;
     case 'table-rewrite':
       return `${hazard.persistence === undefined ? 'SET LOGGED' : 'SET UNLOGGED'} rewrites the table under an ACCESS EXCLUSIVE lock.`;
+    case 'generated-column-rewrite':
+      return `generated column ${formatEntity(hazard.entity)} is dropped and re-added — the rewrite loses its stored rows.`;
+    case 'render-refusal': {
+      const entity = hazard.entity;
+      if (entity.kind === 'unsupported-declaration') {
+        return `${formatDeclaration(entity.declaration)} needs PostgreSQL ${entity.floor} or newer (target ${entity.targetVersion}) — rendering refuses this plan.`;
+      }
+      if (entity.kind === 'refused-form') {
+        return `refused ${formatRefusedForm(entity.form)}: ${entity.detail} — rendering refuses this plan.`;
+      }
+      if (entity.kind === 'partition-detach') {
+        return `DETACH PARTITION ${entity.mode} cannot run inside a transaction — this step stands alone.`;
+      }
+      const [first, second] = entity.names;
+      return `${entity.scope === 'index' ? 'index' : 'constraint'} names ${JSON.stringify(first)} and ${JSON.stringify(second)} would share a ${entity.scope === 'index' ? 'schema-wide' : 'table-scoped'} name — PostgreSQL rejects this at apply; rendering refuses this plan.`;
+    }
+    default:
+      return assertNever(hazard, 'Hazard');
   }
 }
 
@@ -231,12 +363,55 @@ function formatChange(change: Change): string {
       return formatView('-', change.view);
     case 'view-changed':
       return formatViewChange(change.view, change.changes);
+    case 'view-index-added': {
+      const owner = change.owner.kind === 'table' ? change.owner.table : change.owner.view;
+      return `+ index ${formatIdentity(owner)}: ${formatIndex(change.index)}`;
+    }
+    case 'view-index-removed': {
+      const owner = change.owner.kind === 'table' ? change.owner.table : change.owner.view;
+      return `- index ${formatIdentity(owner)}: ${formatIndex(change.index)}`;
+    }
+    case 'view-index-changed': {
+      const owner = change.owner.kind === 'table' ? change.owner.table : change.owner.view;
+      return `~ index ${formatIdentity(owner)} ${formatOptional(change.before.name)}: ${formatIndexChanges(
+        change.before,
+        change.after,
+      )}`;
+    }
     case 'extension-added':
       return formatExtension('+', change.extension);
     case 'extension-removed':
       return formatExtension('-', change.extension);
     case 'extension-changed':
       return formatExtensionChange(change.extension, change.changes);
+    case 'routine-added':
+      return formatRoutine('+', change.routine);
+    case 'routine-removed':
+      return formatRoutine('-', change.routine);
+    case 'routine-changed':
+      return formatRoutineChange(change.routine, change.changes);
+    case 'trigger-added':
+      return formatTrigger('+', change.trigger);
+    case 'trigger-removed':
+      return formatTrigger('-', change.trigger);
+    case 'trigger-changed':
+      return formatTriggerChange(change.trigger, change.changes);
+    case 'rule-added':
+      return formatRule('+', change.rule);
+    case 'rule-removed':
+      return formatRule('-', change.rule);
+    case 'rule-changed':
+      return formatRuleChange(change.rule, change.changes);
+    case 'default-privileges-changed': {
+      const afterScopes = new Set(change.after.map(defaultPrivilegeScopeKey));
+      return [
+        '~ default privileges',
+        ...change.before
+          .filter((privilege) => !afterScopes.has(defaultPrivilegeScopeKey(privilege)))
+          .map((privilege) => `    - ${formatDefaultPrivilege(privilege)}`),
+        ...change.after.map((privilege) => `    ${formatDefaultPrivilege(privilege)}`),
+      ].join('\n');
+    }
     case 'comment-changed':
       return formatCommentChange(change.target, change.before, change.after);
   }
@@ -257,7 +432,35 @@ function formatTable(sign: string, table: Table): string {
   for (const checkConstraint of table.checkConstraints) {
     lines.push(`    ${formatCheckConstraint(checkConstraint)}`);
   }
+  for (const exclusionConstraint of table.exclusionConstraints ?? []) {
+    lines.push(`    ${formatExclusionConstraint(exclusionConstraint)}`);
+  }
   for (const index of table.indexes) lines.push(`    ${formatIndex(index)}`);
+  for (const policy of table.policies) lines.push(`    ${formatPolicy(policy)}`);
+  if (table.rowLevelSecurity !== undefined) {
+    const { enabled, forced } = table.rowLevelSecurity;
+    lines.push(`    row-level security enabled ${enabled}, forced ${forced}`);
+  }
+  if (table.storageParameters !== undefined) {
+    lines.push(`    storage parameters ${formatStorageParameters(table.storageParameters)}`);
+  }
+  if (table.partition !== undefined)
+    lines.push(`    partition ${formatPartition(table.partition)}`);
+  if (table.partitionOf !== undefined) {
+    lines.push(`    partition of ${formatMembership(table.partitionOf)}`);
+  }
+  if (table.partitionDetach !== undefined) {
+    lines.push(
+      `    detach from ${formatIdentity(table.partitionDetach.parent)} (${table.partitionDetach.mode})`,
+    );
+  }
+  for (const form of table.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  if (table.owner !== undefined) lines.push(`    owner ${formatPresent(table.owner)}`);
+  for (const grant of table.privileges ?? []) lines.push(`    grant ${formatGrant(grant)}`);
   return lines.join('\n');
 }
 
@@ -368,6 +571,42 @@ function formatTableChange(change: TableChange): string {
       }
       return `~ check constraint (${change.before.expression}): ${fields.join(', ')}`;
     }
+    case 'exclusion-constraint-added':
+      return `+ ${formatExclusionConstraint(change.exclusionConstraint)}`;
+    case 'exclusion-constraint-removed':
+      return `- ${formatExclusionConstraint(change.exclusionConstraint)}`;
+    case 'exclusion-constraint-changed': {
+      const fields = [
+        `name ${formatOptional(change.before.name)} → ${formatOptional(change.after.name)}`,
+      ];
+      if (change.before.accessMethod !== change.after.accessMethod) {
+        fields.push(
+          `access method ${formatOptional(change.before.accessMethod)} → ${formatOptional(
+            change.after.accessMethod,
+          )}`,
+        );
+      }
+      if (change.before.where !== change.after.where) {
+        fields.push(
+          `where ${formatOptional(change.before.where)} → ${formatOptional(change.after.where)}`,
+        );
+      }
+      if (change.before.deferrable !== change.after.deferrable) {
+        fields.push(
+          `deferrable ${formatBooleanOptional(change.before.deferrable)} → ${formatBooleanOptional(
+            change.after.deferrable,
+          )}`,
+        );
+      }
+      if (change.before.initiallyDeferred !== change.after.initiallyDeferred) {
+        fields.push(
+          `initially deferred ${formatBooleanOptional(
+            change.before.initiallyDeferred,
+          )} → ${formatBooleanOptional(change.after.initiallyDeferred)}`,
+        );
+      }
+      return `~ exclusion constraint (${change.before.elements}): ${fields.join(', ')}`;
+    }
     case 'index-added':
       return `+ ${formatIndex(change.index)}`;
     case 'index-removed':
@@ -377,8 +616,41 @@ function formatTableChange(change: TableChange): string {
         change.before,
         change.after,
       )}`;
+    case 'policy-added':
+      return `+ ${formatPolicy(change.policy)}`;
+    case 'policy-removed':
+      return `- ${formatPolicy(change.policy)}`;
+    case 'policy-changed':
+      return `~ policy ${formatPresent(change.before.name)}: ${formatPolicyFields(
+        change.before,
+      )} → ${formatPolicyFields(change.after)}`;
+    case 'row-level-security-changed':
+      return (
+        `~ row-level security enabled ${formatBooleanOptional(change.before?.enabled)} → ` +
+        `${formatBooleanOptional(change.after?.enabled)}, forced ` +
+        `${formatBooleanOptional(change.before?.forced)} → ${formatBooleanOptional(
+          change.after?.forced,
+        )}`
+      );
+    case 'storage-parameters-changed':
+      return `storage parameters ${formatStorageParameters(change.before)} → ${formatStorageParameters(change.after)}`;
     case 'persistence-changed':
       return `persistence ${formatPersistence(change.before)} → ${formatPersistence(change.after)}`;
+    case 'partition-changed':
+      return `partitioning ${formatPartition(change.before)} → ${formatPartition(change.after)}`;
+    case 'partition-membership-changed':
+      return `partition of ${formatMembership(change.before)} → ${formatMembership(change.after)}`;
+    case 'partition-detach':
+      return `detach from ${formatIdentity(change.parent)}${change.mode === undefined ? '' : ` (${change.mode})`}`;
+    case 'unsupported-form':
+      return `refused ${formatRefusedForm(change.form)} at line ${change.position.line}: ${change.detail}`;
+    case 'owner-changed':
+      return `owner ${formatOptional(change.before)} → ${formatOptional(change.after)}`;
+    case 'privileges-changed':
+      return (
+        `privileges [${(change.before ?? []).map(formatGrant).join(', ')}] → ` +
+        `[${(change.after ?? []).map(formatGrant).join(', ')}]`
+      );
   }
 }
 
@@ -404,8 +676,21 @@ function formatStep(step: Step): string {
       return step.name === undefined
         ? `${formatIdentity(step.table)}.${step.column}`
         : `${formatIdentity(step.table)}.${step.column} (${step.name})`;
+    case 'alter-storage-parameters':
+      return `${formatIdentity(step.table)}: storage parameters set [${Object.keys(step.set)
+        .sort()
+        .map((key) => `${key} = ${step.set[key]}`)
+        .join(', ')}] reset [${[...step.reset].sort().join(', ')}]`;
     case 'alter-persistence':
       return `${formatIdentity(step.table)}: persistence ${formatPersistence(step.persistence)}`;
+    case 'attach-partition':
+      return `${formatIdentity(step.table)}: attach to ${formatIdentity(step.parent)} ${formatBound(step.bound)}`;
+    case 'detach-partition':
+      return `${formatIdentity(step.table)}: detach from ${formatIdentity(step.parent)} (${step.mode})`;
+    case 'alter-partitioning':
+      return `${formatIdentity(step.table)}: partitioning ${formatPartition(step.partition)}`;
+    case 'refuse-unsupported-form':
+      return `${formatUnsupportedFormTarget(step.identity)}: refused ${formatRefusedForm(step.form)} at line ${step.position.line}: ${step.detail}`;
     case 'add-identity':
     case 'drop-identity':
       return `${formatIdentity(step.table)}.${step.name}`;
@@ -425,11 +710,26 @@ function formatStep(step: Step): string {
     case 'add-check-constraint':
     case 'drop-check-constraint':
       return `${formatIdentity(step.table)}: ${formatCheckConstraint(step.checkConstraint)}`;
+    case 'add-exclusion-constraint':
+    case 'drop-exclusion-constraint':
+      return `${formatIdentity(step.table)}: ${formatExclusionConstraint(step.exclusionConstraint)}`;
     case 'create-index':
     case 'drop-index':
     case 'create-index-concurrently':
-    case 'drop-index-concurrently':
-      return `${formatIdentity(step.table)}: ${formatIndex(step.index)}`;
+    case 'drop-index-concurrently': {
+      const owner = step.owner.kind === 'table' ? step.owner.table : step.owner.view;
+      return `${formatIdentity(owner)}: ${formatIndex(step.index)}`;
+    }
+    case 'create-policy':
+      return `${formatIdentity(step.table)}: ${formatPolicy(step.policy)}`;
+    case 'drop-policy':
+      return `${formatIdentity(step.table)}: ${formatPolicy(step.policy)}`;
+    case 'alter-policy':
+      return `${formatIdentity(step.table)}: ${formatPolicy(step.after)}`;
+    case 'alter-row-level-security':
+      return `${formatIdentity(step.table)}: row-level security ${step.field} ${formatBooleanOptional(
+        step.value,
+      )}`;
     case 'create-sequence':
     case 'drop-sequence':
       return formatIdentity(step.sequence);
@@ -440,36 +740,127 @@ function formatStep(step: Step): string {
       return step.extension.name;
     case 'alter-extension':
       return `${step.extension.name}: ${step.fields.map(formatExtensionField).join(', ')}`;
+    case 'create-routine':
+      return `${formatRoutineSignature(step.routine)}${step.replace === true ? ' (replace)' : ''}`;
+    case 'drop-routine':
+      return formatRoutineSignature(step.routine);
+    case 'create-trigger':
+      return `${formatProgrammableIdentity(step.trigger)}: ${step.trigger.timing} ${step.trigger.events.join(' or ')} on ${formatIdentity(step.trigger.table)} execute function ${formatIdentity(step.trigger.function)}()`;
+    case 'drop-trigger':
+      return formatProgrammableIdentity(step.trigger);
+    case 'create-rule':
+      return `${formatProgrammableIdentity(step.rule)}: on ${step.rule.event} do ${step.rule.also === true ? 'also' : 'instead'} nothing${step.replace === true ? ' (replace)' : ''}`;
+    case 'drop-rule':
+      return formatProgrammableIdentity(step.rule);
     case 'create-view':
     case 'replace-view':
     case 'drop-view':
       return formatIdentity(step.view);
+    case 'alter-owner':
+      return `${formatPrivilegeObject(step.object)}: owner ${formatPresent(step.owner)}`;
+    case 'grant':
+      return `${formatPrivilegeObject(step.object)}: grant ${formatGrant(step.grant)}`;
+    case 'revoke':
+      return `${formatPrivilegeObject(step.object)}: revoke ${formatGrant(step.grant)}`;
+    case 'alter-default-privileges':
+      return `default privileges: ${formatDefaultPrivilege(step.privilege)}`;
     case 'comment':
       return `${formatCommentTarget(step.target)}: ${formatCommentText(step.text)}`;
+    default:
+      return assertNever(step, 'format step');
   }
 }
 
+/** One grant in compact prose: grantee and optional columns, then the declared privileges. */
+function formatGrant(grant: Grant): string {
+  const privileges = grant.privileges === 'ALL' ? 'ALL' : grant.privileges.join(', ');
+  const columns = grant.columns === undefined ? '' : `(${grant.columns.join(', ')})`;
+  const option = grant.grantOption === true ? ' with grant option' : '';
+  return `${grant.grantee}${columns}: ${privileges}${option}`;
+}
+
+/** One routine privilege with its explicit action: `grant` or `revoke`, then the grant. */
+function formatRoutinePrivilege(privilege: RoutinePrivilege): string {
+  return `${privilege.action} ${formatGrant(privilege)}`;
+}
+
+/** The table, sequence, or routine a privilege step addresses. */
+function formatPrivilegeObject(object: ObjectPrivilegeTarget): string {
+  switch (object.kind) {
+    case 'table':
+      return `table ${formatIdentity(object.table)}`;
+    case 'sequence':
+      return `sequence ${formatIdentity(object.sequence)}`;
+    case 'routine':
+      return `${object.routine.kind} ${formatRoutineSignature(object.routine)}`;
+  }
+}
+
+/** A default-privilege scope identity, for pairing before and after scopes in the text report. */
+function defaultPrivilegeScopeKey(privilege: DefaultPrivilege): string {
+  return JSON.stringify([
+    privilege.roles ?? null,
+    privilege.schemas ?? null,
+    privilege.objectType,
+    privilege.kind,
+  ]);
+}
+
+/** One default-privilege scope, with its roles, schemas, action, object type, and grants. */
+function formatDefaultPrivilege(privilege: DefaultPrivilege): string {
+  const roles = privilege.roles === undefined ? '' : ` for ${privilege.roles.join(', ')}`;
+  const schemas = privilege.schemas === undefined ? '' : ` in ${privilege.schemas.join(', ')}`;
+  return (
+    `${privilege.kind}${roles}${schemas} on ${privilege.objectType}s: ` +
+    privilege.grants.map(formatGrant).join('; ')
+  );
+}
+
 /** `schema.name`, exactly as stored; no SQL quoting. */
-function formatIdentity(identity: TableIdentity): string {
-  return `${identity.schema}.${identity.name}`;
+function formatIdentity(identity: { readonly schema: string; readonly name: string }): string {
+  return `${formatPresent(identity.schema)}.${formatPresent(identity.name)}`;
+}
+
+/**
+ * A refusal target in the raw CLI spelling: no SQL quoting, exactly as stored. The table variant
+ * is `schema.name`; a routine is `schema.name`, and a trigger or rule is `table.name`.
+ */
+function formatUnsupportedFormTarget(target: UnsupportedFormTarget): string {
+  if (!('kind' in target)) return formatIdentity(target);
+  switch (target.kind) {
+    case 'routine':
+      return formatIdentity(target.routine);
+    case 'trigger':
+      return `${formatIdentity(target.trigger.table)}.${target.trigger.name}`;
+    case 'rule':
+      return `${formatIdentity(target.rule.table)}.${target.rule.name}`;
+    default:
+      return assertNever(target, 'UnsupportedFormTarget');
+  }
 }
 
 /**
  * A column as `<name> <type>` plus, when present, `collation <c>`, `storage <word>`, and
- * `compression <word>`, then ` NOT NULL`, ` DEFAULT <default>`, and, when it carries one,
- * a compact `identity: GENERATED …` clause naming the generation mode. The identity
- * descriptor's sequence name and options are not spelled out here; a changed column's
- * identity options get their own `identity:` sub-lines.
+ * `compression <word>`, then ` NOT NULL`, ` DEFAULT <default>`, a compact
+ * `generated AS (<expression>) STORED|VIRTUAL` clause for a generated column, and, when it
+ * carries one, a compact `identity: GENERATED …` clause naming the generation mode. The
+ * identity descriptor's sequence name and options are not spelled out here; a changed
+ * column's identity options get their own `identity:` sub-lines.
  */
 function formatColumn(column: Column): string {
-  const nameAndType = [column.name, column.type].filter((part) => part !== '').join(' ');
+  const nameAndType = [column.name, formatPresent(column.type)]
+    .filter((part) => part !== '')
+    .join(' ');
   const clauses: string[] = [];
   if (column.collation !== undefined) clauses.push(`collation ${column.collation}`);
   if (column.storage !== undefined) clauses.push(`storage ${column.storage}`);
   if (column.compression !== undefined) clauses.push(`compression ${column.compression}`);
   if (column.notNull) clauses.push('NOT NULL');
-  if (column.default !== undefined && column.default !== '') {
-    clauses.push(`DEFAULT ${column.default}`);
+  if (column.default !== undefined) {
+    clauses.push(`DEFAULT ${formatPresent(column.default)}`);
+  }
+  if (column.generated !== undefined) {
+    clauses.push(`generated ${formatGenerated(column.generated)}`);
   }
   if (column.identity !== undefined) {
     clauses.push(`identity: GENERATED ${formatGeneration(column.identity.generated)}`);
@@ -479,7 +870,7 @@ function formatColumn(column: Column): string {
 
 /** `<name> (<cols>)` when named, `(<cols>)` otherwise; how a changed pair prints one side. */
 function formatPrimaryKeySide(primaryKey: PrimaryKey): string {
-  const name = primaryKey.name === undefined ? '' : `${primaryKey.name} `;
+  const name = primaryKey.name === undefined ? '' : `${formatPresent(primaryKey.name)} `;
   return `${name}(${primaryKey.columns.join(', ')})`;
 }
 
@@ -490,7 +881,7 @@ function formatPrimaryKey(primaryKey: PrimaryKey): string {
 
 /** A foreign-key constraint line: name, referencing columns, target, referenced columns, actions. */
 function formatForeignKey(foreignKey: ForeignKey): string {
-  const name = foreignKey.name === undefined ? '' : `${foreignKey.name} `;
+  const name = foreignKey.name === undefined ? '' : `${formatPresent(foreignKey.name)} `;
   const columns = foreignKey.columns.join(', ');
   const referencedColumns =
     foreignKey.referencedColumns.length === 0
@@ -506,21 +897,57 @@ function formatForeignKey(foreignKey: ForeignKey): string {
 
 /** A unique-constraint line: its name when the payload names it, then its ordered columns. */
 function formatUniqueConstraint(uniqueConstraint: UniqueConstraint): string {
-  const name = uniqueConstraint.name === undefined ? '' : `${uniqueConstraint.name} `;
+  const name =
+    uniqueConstraint.name === undefined ? '' : `${formatPresent(uniqueConstraint.name)} `;
   return `unique constraint ${name}(${uniqueConstraint.columns.join(', ')})`;
 }
 
 /** A check-constraint line: its name when the payload names it, then its opaque expression. */
 function formatCheckConstraint(checkConstraint: CheckConstraint): string {
-  const name = checkConstraint.name === undefined ? '' : `${checkConstraint.name} `;
+  const name = checkConstraint.name === undefined ? '' : `${formatPresent(checkConstraint.name)} `;
   return `check constraint ${name}CHECK (${checkConstraint.expression})`;
 }
 
-/** An index line: `unique` when it is, its name when present, then its ordered columns. */
+/** An exclusion-constraint line: its name, access method, opaque elements, and clauses. */
+function formatExclusionConstraint(exclusionConstraint: ExclusionConstraint): string {
+  const name =
+    exclusionConstraint.name === undefined ? '' : `${formatPresent(exclusionConstraint.name)} `;
+  const accessMethod = exclusionConstraint.accessMethod ?? 'gist';
+  const where =
+    exclusionConstraint.where === undefined ? '' : ` WHERE ${exclusionConstraint.where}`;
+  const deferrable = exclusionConstraint.deferrable === true ? ' DEFERRABLE' : '';
+  const deferred = exclusionConstraint.initiallyDeferred === true ? ' INITIALLY DEFERRED' : '';
+  return `exclusion constraint ${name}EXCLUDE USING ${accessMethod} (${exclusionConstraint.elements})${where}${deferrable}${deferred}`;
+}
+
+/** An index line: `unique` when it is, its name, its ordered elements, then its clauses. */
 function formatIndex(index: Index): string {
   const unique = index.unique ? 'unique ' : '';
-  const name = index.name === undefined ? '' : `${index.name} `;
-  return `${unique}index ${name}(${index.columns.join(', ')})`;
+  const name = index.name === undefined ? '' : `${formatPresent(index.name)} `;
+  const include = index.include === undefined ? '' : ` INCLUDE (${index.include.join(', ')})`;
+  const where = index.where === undefined ? '' : ` WHERE ${index.where}`;
+  return `${unique}index ${name}(${formatIndexElements(index.columns)})${include}${where}`;
+}
+
+/** A policy's canonical fields after its name, in declaration order; `PUBLIC` means empty roles. */
+function formatPolicyFields(policy: Policy): string {
+  const roles = policy.roles.length === 0 ? 'PUBLIC' : policy.roles.join(', ');
+  return (
+    `${policy.command}, ${policy.permissive ? 'permissive' : 'restrictive'}, roles [${roles}], ` +
+    `using ${formatOptional(policy.using)}, with check ${formatOptional(policy.withCheck)}`
+  );
+}
+
+/** One policy line: its name and every canonical field, with `(none)` for an absent expression. */
+function formatPolicy(policy: Policy): string {
+  return `policy ${formatPresent(policy.name)}: ${formatPolicyFields(policy)}`;
+}
+
+/** The display text of an ordered element list: plain column names and raw expression text. */
+function formatIndexElements(elements: readonly IndexElement[]): string {
+  return elements
+    .map((element) => (typeof element === 'string' ? element : element.expression))
+    .join(', ');
 }
 
 /** A sequence line and its options: the signed identity, then every option one per line. */
@@ -534,6 +961,8 @@ function formatSequence(sign: string, sequence: Sequence): string {
   lines.push(`    cache ${sequence.cache}`);
   lines.push(`    cycle ${String(sequence.cycle)}`);
   if (sequence.ownedBy !== undefined) lines.push(`    owned by ${formatOwner(sequence.ownedBy)}`);
+  if (sequence.owner !== undefined) lines.push(`    owner ${formatPresent(sequence.owner)}`);
+  for (const grant of sequence.privileges ?? []) lines.push(`    grant ${formatGrant(grant)}`);
   return lines.join('\n');
 }
 
@@ -556,6 +985,13 @@ function formatSequenceField(field: SequenceFieldChange): string {
       return `cycle ${String(field.before)} → ${String(field.after)}`;
     case 'ownedBy':
       return `owned by ${formatOptionalOwner(field.before)} → ${formatOptionalOwner(field.after)}`;
+    case 'owner':
+      return `owner ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'privileges':
+      return (
+        `privileges [${(field.before ?? []).map(formatGrant).join(', ')}] → ` +
+        `[${(field.after ?? []).map(formatGrant).join(', ')}]`
+      );
   }
 }
 
@@ -574,6 +1010,14 @@ function formatViewChange(view: ViewIdentity, changes: readonly ViewFieldChange[
   return lines.join('\n');
 }
 
+/** A view's output columns as `name type` pairs; an unknown type prints just its name. */
+function formatViewColumnList(columns: readonly ViewOutputColumn[] | undefined): string {
+  if (columns === undefined || columns.length === 0) return '(none)';
+  return columns
+    .map((column) => (column.type === '' ? column.name : `${column.name} ${column.type}`))
+    .join(', ');
+}
+
 /** One changed view field; an absent check option prints `(none)`. */
 function formatViewField(field: ViewFieldChange): string {
   switch (field.field) {
@@ -583,6 +1027,12 @@ function formatViewField(field: ViewFieldChange): string {
       return `definition ${field.before} → ${field.after}`;
     case 'checkOption':
       return `checkOption ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'columns': {
+      const pair = `columns ${formatViewColumnList(field.before)} → ${formatViewColumnList(field.after)}`;
+      return field.column === undefined || field.reason === undefined
+        ? pair
+        : `${pair} (incompatible: ${field.column} ${field.reason})`;
+    }
   }
 }
 
@@ -605,6 +1055,218 @@ function formatExtensionField(field: ExtensionFieldChange): string {
     case 'schema':
       return `schema ${field.before} → ${field.after}`;
   }
+}
+
+/** A routine's signature as the CLI prints it: `schema.name(arg, …)`. */
+function formatRoutineSignature(routine: RoutineReference): string {
+  return `${formatIdentity(routine)}(${routine.args.join(', ')})`;
+}
+
+/** One routine parameter as `mode name type [DEFAULT …]`. */
+function formatRoutineArgument(argument: RoutineArgument): string {
+  const name = argument.name === undefined ? '' : ` ${argument.name}`;
+  const defaultValue = argument.default === undefined ? '' : ` DEFAULT ${argument.default}`;
+  return `${argument.mode}${name} ${argument.type}${defaultValue}`;
+}
+
+/** A parameter list, `(none)` when absent. */
+function formatRoutineArgumentList(parameters: readonly RoutineArgument[] | undefined): string {
+  return parameters === undefined || parameters.length === 0
+    ? '(none)'
+    : parameters.map(formatRoutineArgument).join(', ');
+}
+
+/** A routine's line and its modeled fields, one per line. */
+function formatRoutine(sign: string, routine: Routine): string {
+  const lines = [
+    `${sign} ${routine.kind} ${formatRoutineSignature(routine)}`,
+    `    returns ${formatOptional(routine.returnType)}`,
+    `    parameters ${formatRoutineArgumentList(routine.parameters)}`,
+    `    language ${formatOptional(routine.language)}, volatility ${routine.volatility}, strict ${String(
+      routine.strict,
+    )}, security ${routine.security}, parallel ${routine.parallel}`,
+    `    body ${formatPresent(routine.body)}`,
+  ];
+  for (const key of Object.keys(routine.set ?? {}).sort()) {
+    lines.push(`    set ${key} = ${routine.set![key]!}`);
+  }
+  if (routine.owner !== undefined) lines.push(`    owner ${formatPresent(routine.owner)}`);
+  for (const privilege of routine.privileges ?? []) {
+    lines.push(`    ${formatRoutinePrivilege(privilege)}`);
+  }
+  for (const form of routine.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A changed routine: the signature line, then one line per differing field. */
+function formatRoutineChange(
+  routine: RoutineReference,
+  changes: readonly RoutineFieldChange[],
+): string {
+  const lines = [`~ ${routine.kind} ${formatRoutineSignature(routine)}`];
+  for (const field of changes) lines.push(`    ${formatRoutineField(field)}`);
+  return lines.join('\n');
+}
+
+/** One changed routine field; an absent side prints `(none)`. */
+function formatRoutineField(field: RoutineFieldChange): string {
+  switch (field.field) {
+    case 'kind':
+      return `kind ${field.before} → ${field.after}`;
+    case 'parameters':
+      return `parameters ${formatRoutineArgumentList(field.before)} → ${formatRoutineArgumentList(
+        field.after,
+      )}`;
+    case 'body':
+      return `body ${formatPresent(field.before)} → ${formatPresent(field.after)}`;
+    case 'bodyKind':
+      return `body kind ${field.before} → ${field.after}`;
+    case 'language':
+      return `language ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'volatility':
+      return `volatility ${field.before} → ${field.after}`;
+    case 'strict':
+      return `strict ${String(field.before)} → ${String(field.after)}`;
+    case 'security':
+      return `security ${field.before} → ${field.after}`;
+    case 'parallel':
+      return `parallel ${field.before} → ${field.after}`;
+    case 'cost':
+      return `cost ${formatOptional(String(field.before))} → ${formatOptional(String(field.after))}`;
+    case 'rows':
+      return `rows ${formatOptional(String(field.before))} → ${formatOptional(String(field.after))}`;
+    case 'support':
+      return `support ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'set':
+      return `set ${formatStorageParameters(field.before ?? {})} → ${formatStorageParameters(
+        field.after ?? {},
+      )}`;
+    case 'window':
+      return `window ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(field.after)}`;
+    case 'leakproof':
+      return `leakproof ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(
+        field.after,
+      )}`;
+    case 'returnType':
+      return `returns ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'owner':
+      return `owner ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'privileges':
+      return (
+        `privileges [${(field.before ?? []).map(formatRoutinePrivilege).join(', ')}] → ` +
+        `[${(field.after ?? []).map(formatRoutinePrivilege).join(', ')}]`
+      );
+  }
+}
+
+/** A trigger or rule identity as the CLI prints it: `table.name`. */
+function formatProgrammableIdentity(identity: ProgrammableObjectIdentity): string {
+  return `${formatIdentity(identity.table)}.${identity.name}`;
+}
+
+/** A trigger's line and its definition fields. */
+function formatTrigger(sign: string, trigger: Trigger): string {
+  const lines = [
+    `${sign} trigger ${formatProgrammableIdentity(trigger)}`,
+    `    ${trigger.timing} ${trigger.events.join(' or ')} for each ${
+      trigger.level === 'row' ? 'row' : 'statement'
+    }`,
+    `    execute function ${formatIdentity(trigger.function)}()`,
+  ];
+  if (trigger.columns !== undefined) lines.push(`    update of ${trigger.columns.join(', ')}`);
+  if (trigger.when !== undefined) lines.push(`    when (${trigger.when})`);
+  if (trigger.constraint === true) lines.push('    constraint');
+  if (trigger.comment !== undefined) lines.push(`    comment ${JSON.stringify(trigger.comment)}`);
+  for (const form of trigger.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A changed trigger: the identity line, then one line per differing field. */
+function formatTriggerChange(
+  trigger: ProgrammableObjectIdentity,
+  changes: readonly TriggerFieldChange[],
+): string {
+  const lines = [`~ trigger ${formatProgrammableIdentity(trigger)}`];
+  for (const field of changes) {
+    switch (field.field) {
+      case 'timing':
+        lines.push(`    timing ${field.before} → ${field.after}`);
+        break;
+      case 'events':
+        lines.push(`    events ${field.before.join(' or ')} → ${field.after.join(' or ')}`);
+        break;
+      case 'level':
+        lines.push(`    level ${formatOptional(field.before)} → ${formatOptional(field.after)}`);
+        break;
+      case 'function':
+        lines.push(`    function ${formatIdentity(field.before)} → ${formatIdentity(field.after)}`);
+        break;
+      case 'columns':
+        lines.push(
+          `    columns ${field.before?.join(', ') ?? '(none)'} → ${field.after?.join(', ') ?? '(none)'}`,
+        );
+        break;
+      case 'when':
+        lines.push(`    when ${formatOptional(field.before)} → ${formatOptional(field.after)}`);
+        break;
+      case 'constraint':
+        lines.push(
+          `    constraint ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(
+            field.after,
+          )}`,
+        );
+        break;
+    }
+  }
+  return lines.join('\n');
+}
+
+/** A rule's line and its definition fields. */
+function formatRule(sign: string, rule: Rule): string {
+  const lines = [
+    `${sign} rule ${formatProgrammableIdentity(rule)}`,
+    `    on ${rule.event} do ${rule.also === true ? 'also' : 'instead'} nothing`,
+  ];
+  if (rule.where !== undefined) lines.push(`    where ${rule.where}`);
+  if (rule.comment !== undefined) lines.push(`    comment ${JSON.stringify(rule.comment)}`);
+  for (const form of rule.unsupportedForms ?? []) {
+    lines.push(
+      `    refused ${formatRefusedForm(form.form)} at line ${form.position.line}: ${form.detail}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** A changed rule: the identity line, then one line per differing field. */
+function formatRuleChange(
+  rule: ProgrammableObjectIdentity,
+  changes: readonly RuleFieldChange[],
+): string {
+  const lines = [`~ rule ${formatProgrammableIdentity(rule)}`];
+  for (const field of changes) {
+    switch (field.field) {
+      case 'event':
+        lines.push(`    event ${field.before} → ${field.after}`);
+        break;
+      case 'also':
+        lines.push(
+          `    also ${formatBooleanOptional(field.before)} → ${formatBooleanOptional(field.after)}`,
+        );
+        break;
+      case 'where':
+        lines.push(`    where ${formatOptional(field.before)} → ${formatOptional(field.after)}`);
+        break;
+    }
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -635,18 +1297,29 @@ function formatCommentTarget(target: CommentTarget): string {
       return `table ${formatIdentity(target.table)}`;
     case 'column':
       return `column ${formatIdentity(target.table)}.${target.column}`;
+    case 'identity-sequence':
+      return target.sequenceName === undefined
+        ? `identity column ${formatIdentity(target.table)}.${target.column}`
+        : `sequence ${formatIdentity(target.sequenceName)}`;
+    case 'not-null':
+      return `not-null constraint ${formatIdentity(target.table)}.${target.column.name}`;
     case 'sequence':
       return `sequence ${formatIdentity(target.sequence)}`;
     case 'view':
       return `${target.materialized ? 'materialized view' : 'view'} ${formatIdentity(target.view)}`;
+    case 'view-column':
+      return `column ${formatIdentity(target.view)}.${target.column}`;
     case 'extension':
       return `extension ${target.extension.name}`;
     case 'index': {
       const unique = target.index.unique ? 'unique ' : '';
-      const name = target.index.name === undefined ? '' : ` — ${target.index.name}`;
-      return `${unique}index ${formatIdentity(target.table)} (${target.index.columns.join(
-        ', ',
-      )})${name}`;
+      const name = target.index.name === undefined ? '' : ` — ${formatPresent(target.index.name)}`;
+      const include =
+        target.index.include === undefined ? '' : ` INCLUDE (${target.index.include.join(', ')})`;
+      const where = target.index.where === undefined ? '' : ` WHERE ${target.index.where}`;
+      return `${unique}index ${formatIdentity(target.table)} (${formatIndexElements(
+        target.index.columns,
+      )})${include}${where}${name}`;
     }
     case 'primary-key':
       return `primary key ${formatIdentity(target.table)} (${target.primaryKey.columns.join(
@@ -664,6 +1337,14 @@ function formatCommentTarget(target: CommentTarget): string {
       return `foreign key ${formatIdentity(target.table)} (${target.foreignKey.columns.join(
         ', ',
       )}) → ${formatIdentity(target.foreignKey.referencedTable)}`;
+    case 'exclusion-constraint':
+      return `exclusion constraint ${formatIdentity(target.table)} (${target.exclusionConstraint.elements})`;
+    case 'routine':
+      return `${target.routine.kind} ${formatRoutineSignature(target.routine)}`;
+    case 'trigger':
+      return `trigger ${formatProgrammableIdentity(target.trigger)}`;
+    case 'rule':
+      return `rule ${formatProgrammableIdentity(target.rule)}`;
   }
 }
 
@@ -696,26 +1377,48 @@ function formatColumnFields(fields: readonly ColumnFieldChange[]): string {
   return fields.map(formatColumnField).join(', ');
 }
 
+/** A storage-parameter map as sorted `key = value` prose. */
+function formatStorageParameters(parameters: Readonly<Record<string, string>>): string {
+  const entries = Object.keys(parameters)
+    .sort()
+    .map((key) => `${key} = ${parameters[key]}`);
+  return entries.length === 0 ? '(none)' : `[${entries.join(', ')}]`;
+}
+
+/** One generation descriptor as compact prose. */
+function formatGenerated(generated: GeneratedColumn): string {
+  return `AS (${generated.expression}) ${generated.stored ? 'STORED' : 'VIRTUAL'}`;
+}
+
 /**
- * One column field change; `default`, `notNullName`, `collation`, `storage`, and
- * `compression` name the absent side `(none)`.
+ * One column field change; `default`, `notNullName`, `collation`, `storage`, `compression`, and
+ * `statisticsTarget` name the absent side `(none)`.
  */
 function formatColumnField(field: ColumnFieldChange): string {
   switch (field.field) {
     case 'type':
-      return `type ${field.before} → ${field.after}`;
+      return `type ${formatPresent(field.before)} → ${formatPresent(field.after)}`;
     case 'notNull':
       return `not null ${String(field.before)} → ${String(field.after)}`;
     case 'notNullName':
       return `not null name ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
     case 'default':
       return `default ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'generated':
+      return `generated ${formatOptional(
+        field.before === undefined ? undefined : formatGenerated(field.before),
+      )} → ${formatOptional(field.after === undefined ? undefined : formatGenerated(field.after))}`;
     case 'collation':
       return `collation ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
     case 'storage':
       return `storage ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
     case 'compression':
       return `compression ${formatOptional(field.before)} → ${formatOptional(field.after)}`;
+    case 'statisticsTarget': {
+      const before = field.before === undefined ? undefined : String(field.before);
+      const after = field.after === undefined ? undefined : String(field.after);
+      return `statistics target ${formatOptional(before)} → ${formatOptional(after)}`;
+    }
   }
 }
 
@@ -812,17 +1515,36 @@ function formatForeignKeyChanges(before: ForeignKey, after: ForeignKey): string[
 }
 
 /**
- * A changed index pair's differing fields — `unique`, then `columns`, in that order, joined
- * `, `. The pairing identity (the name) anchors the line and is never repeated here;
- * `concurrently` is apply metadata and never a difference.
+ * A changed index pair's differing fields — `unique`, `columns`, `include`, then `where`, in
+ * that order, joined `, `. The pairing identity (the name) anchors the line and is never
+ * repeated here; `concurrently` is apply metadata and never a difference.
  */
 function formatIndexChanges(before: Index, after: Index): string {
   const fields: string[] = [];
   if (before.unique !== after.unique) {
     fields.push(`unique ${String(before.unique)} → ${String(after.unique)}`);
   }
-  if (!sameStrings(before.columns, after.columns)) {
-    fields.push(`columns (${before.columns.join(', ')}) → (${after.columns.join(', ')})`);
+  if (
+    before.columns.length !== after.columns.length ||
+    before.columns.some(
+      (element, position) =>
+        serializeIndexElement(element) !== serializeIndexElement(after.columns[position]!),
+    )
+  ) {
+    fields.push(
+      `columns (${formatIndexElements(before.columns)}) → (${formatIndexElements(after.columns)})`,
+    );
+  }
+  if (
+    before.include?.join('\u0000') !== after.include?.join('\u0000') ||
+    before.include?.length !== after.include?.length
+  ) {
+    fields.push(
+      `include (${before.include?.join(', ') ?? 'none'}) → (${after.include?.join(', ') ?? 'none'})`,
+    );
+  }
+  if (before.where !== after.where) {
+    fields.push(`where ${before.where ?? '(none)'} → ${after.where ?? '(none)'}`);
   }
   return fields.join(', ');
 }
@@ -832,9 +1554,14 @@ function formatPersistence(persistence: TablePersistence | undefined): string {
   return persistence ?? 'logged';
 }
 
+/** An empty string prints as `""`; any other value passes through. Absence is a call-site concern. */
+function formatPresent(value: string): string {
+  return value === '' ? '""' : value;
+}
+
 /** The value when present, `(none)` when the payload omits it. */
 function formatOptional(value: string | undefined): string {
-  return value === undefined ? '(none)' : value;
+  return value === undefined ? '(none)' : formatPresent(value);
 }
 
 /** A boolean as stored, `(none)` when the payload omits it. */

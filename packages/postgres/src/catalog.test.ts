@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { diff, plan } from '@schemamill/core';
 import type { Diagnostic, Index, Model, TableIdentity } from '@schemamill/core';
 
-import { canonicalizeConstraintNames, canonicalizeIndexNames, mapCatalog } from './catalog.ts';
+import * as catalogModule from './catalog.ts';
+import {
+  canonicalizeConstraintNames,
+  canonicalizeIndexNames,
+  mapCatalog,
+  runPsqlWith,
+} from './catalog.ts';
 import { importDump } from './import.ts';
+import { RenderRefusalError, renderSql } from './render.ts';
 
 /**
  * Tests for the live-catalog payload mapper: literal payload fixtures in the dump-importer
@@ -24,6 +32,8 @@ const table = (schema: string, name: string, rest: Record<string, unknown> = {})
   relkind: 'r',
   relispartition: false,
   relpersistence: 'p',
+  relrowsecurity: false,
+  relforcerowsecurity: false,
   comment: null,
   ...rest,
 });
@@ -52,11 +62,15 @@ const column = (
   attstorage: 'x',
   typstorage: 'x',
   attcompression: '',
+  attstattarget: -1,
   comment: null,
   ...rest,
 });
 
-/** A `primaryKeys` row: not deferrable and not temporal unless overridden. */
+/**
+ * A `primaryKeys` row: not deferrable, not temporal, and backed by the conventionally named
+ * index unless overridden.
+ */
 const key = (
   schema: string,
   tableName: string,
@@ -73,6 +87,9 @@ const key = (
   deferrable: false,
   deferred: false,
   period: false,
+  comment: null,
+  backingIndexName: conname,
+  backingIndexComment: null,
   ...rest,
 });
 
@@ -102,9 +119,13 @@ const constraint = (
   validated: null,
   enforced: null,
   noInherit: null,
+  definition: null,
   nullsNotDistinct: null,
   including: null,
   period: null,
+  comment: null,
+  backingIndexName: kind === 'unique' ? conname : null,
+  backingIndexComment: null,
   ...rest,
 });
 
@@ -173,18 +194,38 @@ const foreignKey = (
     ...rest,
   });
 
-/** An `exclusion` constraint row: identity only, every other key null. */
-const exclusionConstraint = (schema: string, tableName: string, conname: string) =>
-  constraint(schema, tableName, conname, 'exclusion');
+/** An `exclusion` constraint row with the server-deparsed definition its kind requires. */
+const exclusionConstraint = (
+  schema: string,
+  tableName: string,
+  conname: string,
+  rest: Record<string, unknown> = {},
+) =>
+  constraint(schema, tableName, conname, 'exclusion', {
+    definition: 'EXCLUDE USING gist (a WITH =)',
+    deferrable: false,
+    deferred: false,
+    backingIndexName: conname,
+    ...rest,
+  });
 
-/** A `notNullConstraints` row: validated, inheriting, and conventionally named unless overridden. */
+/** A `notNullConstraints` row: validated, inheriting, conventionally named, and uncommented unless overridden. */
 const notNull = (
   schema: string,
   tableName: string,
   columnName: string,
   conname: string,
   rest: Record<string, unknown> = {},
-) => ({ schema, tableName, columnName, conname, validated: true, noInherit: false, ...rest });
+) => ({
+  schema,
+  tableName,
+  columnName,
+  conname,
+  validated: true,
+  noInherit: false,
+  comment: null,
+  ...rest,
+});
 
 /** An `indexes` row: a valid, ready, default-tablespace index unless overridden. */
 const index = (
@@ -201,6 +242,7 @@ const index = (
   valid: true,
   ready: true,
   tablespace: null,
+  comment: null,
   ...rest,
 });
 
@@ -251,6 +293,23 @@ const viewRow = (schema = 'public', name = 'v', rest: Record<string, unknown> = 
   ...rest,
 });
 
+/**
+ * An `extensions` row: an installed extension above the built-in OID boundary, with no comment
+ * unless overridden. The OID is the payload's exact decimal string, never a JSON number.
+ */
+const extensionRow = (
+  name: string,
+  schema: string,
+  oid: number,
+  rest: Record<string, unknown> = {},
+) => ({
+  oid: String(oid),
+  name,
+  schema,
+  comment: null,
+  ...rest,
+});
+
 /** The sections of a payload, with the empty array default for sections a test does not use. */
 const payload = (sections: {
   readonly tables?: readonly unknown[];
@@ -261,6 +320,11 @@ const payload = (sections: {
   readonly notNullConstraints?: readonly unknown[];
   readonly sequences?: readonly unknown[];
   readonly views?: readonly unknown[];
+  readonly extensions?: readonly unknown[];
+  readonly routines?: readonly unknown[];
+  readonly triggers?: readonly unknown[];
+  readonly rules?: readonly unknown[];
+  readonly policies?: readonly unknown[];
 }) => ({
   tables: [],
   columns: [],
@@ -270,7 +334,98 @@ const payload = (sections: {
   notNullConstraints: [],
   sequences: [],
   views: [],
+  extensions: [],
+  routines: [],
+  triggers: [],
+  rules: [],
+  policies: [],
+  detected_major: 16,
   ...sections,
+});
+
+/** The row with its `comment` field removed: the pre-#192 payload shape. */
+const withoutComment = (row: Record<string, unknown>): Record<string, unknown> => {
+  const copy = { ...row };
+  delete copy.comment;
+  return copy;
+};
+
+/**
+ * A `routines` row: a function with the canonical definition, the default ACL, and no comment
+ * unless overridden. The ACL is the exploded `proacl`, one entry per grantee privilege.
+ */
+const routineRow = (
+  schema: string,
+  name: string,
+  definition: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  name,
+  prokind: 'f',
+  definition,
+  owner: 'postgres',
+  aclIsNull: true,
+  privileges: [],
+  hasSqlBody: false,
+  comment: null,
+  ...rest,
+});
+
+/** A `triggers` row: an ordinary-table target with no comment unless overridden. */
+const triggerRow = (
+  schema: string,
+  tableName: string,
+  name: string,
+  definition: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  tableName,
+  name,
+  targetKind: 'r',
+  targetIsPartition: false,
+  definition,
+  comment: null,
+  ...rest,
+});
+
+/** A `rules` row: an ordinary-table target with no comment unless overridden. */
+const ruleRow = (
+  schema: string,
+  tableName: string,
+  name: string,
+  definition: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  tableName,
+  name,
+  targetKind: 'r',
+  targetIsPartition: false,
+  definition,
+  comment: null,
+  ...rest,
+});
+
+/**
+ * A `policies` row: a permissive `FOR ALL` policy for `PUBLIC` with no clauses unless overridden.
+ */
+const policyRow = (
+  schema: string,
+  tableName: string,
+  policyName: string,
+  rest: Record<string, unknown> = {},
+) => ({
+  schema,
+  tableName,
+  policyName,
+  command: '*',
+  permissive: true,
+  roles: ['PUBLIC'],
+  using: null,
+  withCheck: null,
+  ...rest,
 });
 
 test('maps a shuffled payload into the canonical model, order-significant', async () => {
@@ -332,6 +487,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ unique: false, columns: ['a'] }],
+        policies: [],
       },
       {
         schema: 'public',
@@ -345,6 +501,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ unique: true, columns: ['tenant'] }],
+        policies: [],
       },
       {
         schema: 'public',
@@ -362,6 +519,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
           { unique: false, columns: ['email'] },
           { name: 'users_custom_idx', unique: false, columns: ['note'] },
         ],
+        policies: [],
       },
     ],
     sequences: [],
@@ -369,7 +527,7 @@ test('maps a shuffled payload into the canonical model, order-significant', asyn
     extensions: [],
   };
 
-  assert.deepEqual(read, { model: expected, diagnostics: [] });
+  assert.deepEqual(read, { detectedMajor: 16, model: expected, diagnostics: [] });
 
   // The four ordering contracts on their own, so a failure names the broken one.
   assert.deepEqual(
@@ -836,7 +994,7 @@ test('rejects identity and ownership contract violations', async () => {
   );
   await assert.rejects(
     () => mapCatalog(payload({ sequences: [sequence('public', 's', { ownerKind: 'owned' })] })),
-    /catalog payload: sequence "public\.s" is owned but carries no owner table/,
+    /catalog payload: sequence "public\.s" declares an owner but carries no owner schema or owner table/,
     'an owned row without an owner table',
   );
   await assert.rejects(
@@ -1145,6 +1303,7 @@ test('reads table and column comments verbatim, absent when the catalog states n
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
     {
       schema: 'public',
@@ -1157,6 +1316,7 @@ test('reads table and column comments verbatim, absent when the catalog states n
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
       comment: "a table's comment\nwith ünïcode",
     },
   ]);
@@ -1215,7 +1375,7 @@ test('attaches standalone and owned sequence comments after effective values', a
   assert.deepEqual(read.diagnostics, []);
 });
 
-test('ignores a comment on an identity row, which has no model slot', async () => {
+test('reads a comment on an identity sequence into the identity descriptor', async () => {
   const read = await mapCatalog(
     payload({
       tables: [table('public', 't')],
@@ -1237,11 +1397,7 @@ test('ignores a comment on an identity row, which has no model slot', async () =
   assert.deepEqual(read.model.sequences, []);
   const identity = read.model.tables[0]?.columns[0]?.identity;
   assert.notEqual(identity, undefined);
-  assert.equal(
-    Object.hasOwn(identity!, 'comment'),
-    false,
-    'the identity descriptor carries no comment',
-  );
+  assert.equal(identity!.comment, 'identity comment');
   assert.deepEqual(read.diagnostics, []);
 });
 
@@ -1292,6 +1448,135 @@ test('maps plain and materialized views with normalized definitions and comments
     'a view without a comment carries no comment key',
   );
   assert.deepEqual(read.diagnostics, []);
+});
+
+test('maps view output columns in attnum order with their catalog type text', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [
+        viewRow('public', 'v', {
+          definition: 'SELECT 1 AS one, 2 AS two',
+          columns: [
+            { attnum: 2, name: 'two', type: 'text', comment: null },
+            { attnum: 1, name: 'one', type: 'integer', comment: null },
+          ],
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.views, [
+    {
+      schema: 'public',
+      name: 'v',
+      materialized: false,
+      definition: 'SELECT 1 AS one,2 AS two',
+      columns: [
+        { name: 'one', type: 'integer' },
+        { name: 'two', type: 'text' },
+      ],
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('reads a view output-column comment verbatim, absent for empty text and refusing NUL', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [
+        viewRow('public', 'a', {
+          columns: [{ attnum: 1, name: 'one', type: 'integer', comment: 'column comment' }],
+        }),
+        viewRow('public', 'b', {
+          columns: [{ attnum: 1, name: 'one', type: 'integer', comment: '' }],
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.views[0]?.columns, [
+    { name: 'one', type: 'integer', comment: 'column comment' },
+  ]);
+  assert.deepEqual(read.model.views[1]?.columns, [{ name: 'one', type: 'integer' }]);
+  assert.equal(
+    Object.hasOwn(read.model.views[1]?.columns?.[0] ?? {}, 'comment'),
+    false,
+    'an empty view output-column comment carries no comment key',
+  );
+
+  await assert.rejects(
+    mapCatalog(
+      payload({
+        views: [
+          viewRow('public', 'v', {
+            columns: [{ attnum: 1, name: 'one', type: 'integer', comment: 'nul\u0000inside' }],
+          }),
+        ],
+      }),
+    ),
+    /catalog payload\.views\[0\]\.columns\[0\]\.comment must not contain a NUL character/,
+  );
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('maps view dependencies with view and relation kinds, including a sequence relation', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [
+        viewRow('public', 'dependent', {
+          definition: 'SELECT * FROM public.base',
+          dependsOn: [
+            { kind: 'view', schema: 'public', name: 'mat' },
+            { kind: 'view', schema: 'public', name: 'base' },
+            { kind: 'relation', schema: 'app', name: 'events' },
+            { kind: 'relation', schema: 'public', name: 'events_id_seq' },
+          ],
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.views, [
+    {
+      schema: 'public',
+      name: 'dependent',
+      materialized: false,
+      definition: 'SELECT * FROM public.base',
+      dependsOn: [
+        { kind: 'relation', schema: 'app', name: 'events' },
+        { kind: 'view', schema: 'public', name: 'base' },
+        { kind: 'relation', schema: 'public', name: 'events_id_seq' },
+        { kind: 'view', schema: 'public', name: 'mat' },
+      ],
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('refuses a view dependency whose kind is not view or relation', async () => {
+  await assert.rejects(
+    mapCatalog(
+      payload({
+        views: [
+          viewRow('public', 'v', {
+            dependsOn: [{ kind: 'edge', schema: 'public', name: 'base' }],
+          }),
+        ],
+      }),
+    ),
+    /catalog payload\.views\[0\]\.dependsOn\[0\]\.kind must be "view" or "relation"/,
+  );
+});
+
+test('refuses a view output column whose type is not a string', async () => {
+  await assert.rejects(
+    mapCatalog(
+      payload({
+        views: [viewRow('public', 'v', { columns: [{ attnum: 1, name: 'a', type: 7 }] })],
+      }),
+    ),
+    /catalog payload\.views\[0\]\.columns\[0\]\.type must be a string/,
+  );
 });
 
 test('maps view check options local and cascaded, absent when null', async () => {
@@ -1358,6 +1643,1071 @@ test('sorts views by JavaScript schema-then-name order, ignoring payload order',
     ['Zebra.B', 'Zebra.a', 'apple.A', 'apple.a (materialized)'],
     'views sort by plain string comparison on schema then name; materialized interleaves',
   );
+});
+
+test('maps extensions by name with their install schema and comment', async () => {
+  const extensions = [
+    extensionRow('b', 'a', 16385),
+    extensionRow('a', 'z', 16384, { comment: "a's comment" }),
+  ];
+  const forward = await mapCatalog(payload({ extensions }));
+  const shuffled = await mapCatalog(payload({ extensions: [...extensions].reverse() }));
+
+  assert.deepEqual(forward, shuffled, 'the mapper does not depend on extension payload order');
+  assert.deepEqual(forward, {
+    detectedMajor: 16,
+    model: {
+      tables: [],
+      sequences: [],
+      views: [],
+      extensions: [
+        { name: 'a', schema: 'z', comment: "a's comment" },
+        { name: 'b', schema: 'a' },
+      ],
+    },
+    diagnostics: [],
+  });
+  assert.deepEqual(
+    forward.model.extensions.map((extension) => `${extension.name}.${extension.schema}`),
+    ['a.z', 'b.a'],
+    'extensions sort by name only, not by schema then name',
+  );
+  assert.equal(
+    Object.hasOwn(forward.model.extensions[1]!, 'comment'),
+    false,
+    'an extension without a comment carries no comment key',
+  );
+});
+
+test('excludes built-in extensions by the pg_dump OID boundary', async () => {
+  const read = await mapCatalog(
+    payload({
+      extensions: [
+        extensionRow('next', 'public', 16385),
+        extensionRow('plpgsql', 'pg_catalog', 16383),
+        extensionRow('first_normal', 'public', 16384),
+      ],
+    }),
+  );
+
+  assert.deepEqual(
+    read.model.extensions.map((extension) => extension.name),
+    ['first_normal', 'next'],
+    'oid 16383 is built-in and excluded; 16384 and 16385 are read',
+  );
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('drops empty extension comments and refuses NUL', async () => {
+  const read = await mapCatalog(
+    payload({
+      extensions: [
+        extensionRow('absent', 'public', 16384),
+        extensionRow('empty', 'public', 16385, { comment: '' }),
+        extensionRow('kept', 'public', 16386, { comment: 'kept verbatim' }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.extensions, [
+    { name: 'absent', schema: 'public' },
+    { name: 'empty', schema: 'public' },
+    { name: 'kept', schema: 'public', comment: 'kept verbatim' },
+  ]);
+  for (const extension of read.model.extensions.slice(0, 2)) {
+    assert.deepEqual(
+      Object.keys(extension),
+      ['name', 'schema'],
+      'a null or empty comment leaves no comment key',
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          extensions: [extensionRow('nul', 'public', 16384, { comment: 'nul\u0000inside' })],
+        }),
+      ),
+    /catalog payload\.extensions\[0\]\.comment must not contain a NUL character/,
+    'a comment containing U+0000 is a contract throw',
+  );
+});
+
+test('rejects malformed extension rows', async () => {
+  const cases: readonly (readonly [string, unknown, RegExp])[] = [
+    [
+      'an unknown extension field',
+      payload({ extensions: [{ ...extensionRow('a', 'public', 16384), extra: true }] }),
+      /catalog payload\.extensions\[0\] carries an unknown field "extra"/,
+    ],
+    [
+      'a row missing its oid',
+      payload({ extensions: [{ name: 'a', schema: 'public', comment: null }] }),
+      /catalog payload\.extensions\[0\]\.oid must be a string/,
+    ],
+    [
+      'a row missing its name',
+      payload({ extensions: [{ oid: '16384', schema: 'public', comment: null }] }),
+      /catalog payload\.extensions\[0\]\.name must be a string/,
+    ],
+    [
+      'a row missing its schema',
+      payload({ extensions: [{ oid: '16384', name: 'a', comment: null }] }),
+      /catalog payload\.extensions\[0\]\.schema must be a string/,
+    ],
+    [
+      'a row missing its comment',
+      payload({ extensions: [{ oid: '16384', name: 'a', schema: 'public' }] }),
+      /catalog payload\.extensions\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a numeric oid',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { oid: 16384 })] }),
+      /catalog payload\.extensions\[0\]\.oid must be a string/,
+    ],
+    [
+      'a numeric name',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { name: 7 })] }),
+      /catalog payload\.extensions\[0\]\.name must be a string/,
+    ],
+    [
+      'a numeric schema',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { schema: 7 })] }),
+      /catalog payload\.extensions\[0\]\.schema must be a string/,
+    ],
+    [
+      'a numeric comment',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { comment: 7 })] }),
+      /catalog payload\.extensions\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a zero-padded oid',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { oid: '016384' })] }),
+      /catalog payload\.extensions\[0\]\.oid must be a canonical decimal string/,
+    ],
+    [
+      'a non-numeric oid',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { oid: 'abc' })] }),
+      /catalog payload\.extensions\[0\]\.oid must be a canonical decimal string/,
+    ],
+    [
+      'a negative oid',
+      payload({ extensions: [extensionRow('a', 'public', 16384, { oid: '-1' })] }),
+      /catalog payload\.extensions\[0\]\.oid must be a canonical decimal string/,
+    ],
+  ];
+  for (const [label, malformed, pattern] of cases) {
+    await assert.rejects(() => mapCatalog(malformed), pattern, label);
+  }
+
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          extensions: [extensionRow('dup', 'a', 16384), extensionRow('dup', 'b', 16385)],
+        }),
+      ),
+    /catalog payload: duplicate extension "dup"/,
+    'two extension rows with one name, different schemas included',
+  );
+});
+
+test('attaches a primary-key comment on a stored non-conventional name', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [column('public', 'accounts', 1, 'account_id', { type: 'uuid', attnotnull: true })],
+      primaryKeys: [
+        key('public', 'accounts', 'accounts_primary', 1, 'account_id', {
+          comment: "the account's primary key",
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.primaryKey, {
+    name: 'accounts_primary',
+    columns: ['account_id'],
+    comment: "the account's primary key",
+  });
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('attaches unique-constraint comments, kept and conventional-stripped', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [
+        column('public', 'accounts', 1, 'email', { attnotnull: true }),
+        column('public', 'accounts', 2, 'handle', { attnotnull: true }),
+      ],
+      constraints: [
+        uniqueConstraint('public', 'accounts', 'accounts_email_key', ['email'], {
+          comment: 'one account per email',
+        }),
+        uniqueConstraint('public', 'accounts', 'accounts_handle_unique', ['handle'], {
+          comment: "the account's handle",
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.uniqueConstraints, [
+    { columns: ['email'], comment: 'one account per email' },
+    {
+      name: 'accounts_handle_unique',
+      columns: ['handle'],
+      comment: "the account's handle",
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('attaches a check-constraint comment', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [column('public', 'accounts', 1, 'balance', { type: 'integer' })],
+      constraints: [
+        checkConstraint('public', 'accounts', 'accounts_nonnegative', 'balance >= 0', {
+          comment: 'balances cannot go negative',
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.checkConstraints, [
+    {
+      name: 'accounts_nonnegative',
+      expression: 'balance >= 0',
+      comment: 'balances cannot go negative',
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('attaches a foreign-key comment', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts'), table('public', 'orders')],
+      columns: [
+        column('public', 'accounts', 1, 'account_id', { type: 'uuid', attnotnull: true }),
+        column('public', 'orders', 1, 'account_id', { type: 'uuid' }),
+      ],
+      constraints: [
+        foreignKey(
+          'public',
+          'orders',
+          'orders_account_fk',
+          ['account_id'],
+          'public',
+          'accounts',
+          ['account_id'],
+          { comment: 'the owning account' },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(
+    read.model.tables.find((candidate) => candidate.name === 'orders')?.foreignKeys,
+    [
+      {
+        name: 'orders_account_fk',
+        columns: ['account_id'],
+        referencedTable: { schema: 'public', name: 'accounts' },
+        referencedColumns: ['account_id'],
+        comment: 'the owning account',
+      },
+    ],
+  );
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('attaches a named index comment at the initial push site', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [column('public', 'accounts', 1, 'handle')],
+      indexes: [
+        index(
+          'public',
+          'accounts',
+          'accounts_handle_lookup',
+          definition('public', 'accounts', 'accounts_handle_lookup', 'handle'),
+          { comment: 'fast handle lookup' },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.indexes, [
+    {
+      name: 'accounts_handle_lookup',
+      unique: false,
+      columns: ['handle'],
+      comment: 'fast handle lookup',
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('carries an index comment through the conventional-name strip', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [column('public', 'accounts', 1, 'email')],
+      indexes: [
+        index(
+          'public',
+          'accounts',
+          'accounts_email_idx',
+          definition('public', 'accounts', 'accounts_email_idx', 'email'),
+          {
+            comment: 'covers email lookups',
+          },
+        ),
+      ],
+    }),
+  );
+
+  const mappedIndex = read.model.tables[0]?.indexes[0];
+  assert.deepEqual(mappedIndex, {
+    unique: false,
+    columns: ['email'],
+    comment: 'covers email lookups',
+  });
+  assert.equal(
+    Object.hasOwn(mappedIndex, 'name'),
+    false,
+    'the conventional index name strips while the comment stays',
+  );
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('omits the comment key when a row states none, never an empty string or undefined', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't'), table('public', 'parent')],
+      columns: [
+        column('public', 't', 1, 'a', { type: 'integer', attnotnull: true }),
+        column('public', 't', 2, 'b', { type: 'integer' }),
+        column('public', 't', 3, 'ref', { type: 'integer' }),
+        column('public', 'parent', 1, 'id', { type: 'integer' }),
+      ],
+      primaryKeys: [key('public', 't', 't_primary', 1, 'a')],
+      constraints: [
+        uniqueConstraint('public', 't', 't_b_unique', ['b']),
+        checkConstraint('public', 't', 't_b_positive', 'b > 0'),
+        foreignKey('public', 't', 't_ref_fk', ['ref'], 'public', 'parent', ['id']),
+      ],
+      indexes: [index('public', 't', 't_b_lookup', definition('public', 't', 't_b_lookup', 'b'))],
+    }),
+  );
+
+  const mapped = read.model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(mapped, 'the table is mapped');
+  assert.deepEqual(mapped.primaryKey, { name: 't_primary', columns: ['a'] });
+  assert.deepEqual(mapped.uniqueConstraints, [{ name: 't_b_unique', columns: ['b'] }]);
+  assert.deepEqual(mapped.checkConstraints, [{ name: 't_b_positive', expression: 'b > 0' }]);
+  assert.deepEqual(mapped.foreignKeys, [
+    {
+      name: 't_ref_fk',
+      columns: ['ref'],
+      referencedTable: { schema: 'public', name: 'parent' },
+      referencedColumns: ['id'],
+    },
+  ]);
+  assert.deepEqual(mapped.indexes, [{ name: 't_b_lookup', unique: false, columns: ['b'] }]);
+  const entries = [
+    ['primary key', mapped.primaryKey, ['columns', 'name']],
+    ['unique constraint', mapped.uniqueConstraints[0], ['columns', 'name']],
+    ['check constraint', mapped.checkConstraints[0], ['expression', 'name']],
+    [
+      'foreign key',
+      mapped.foreignKeys[0],
+      ['columns', 'name', 'referencedColumns', 'referencedTable'],
+    ],
+    ['index', mapped.indexes[0], ['columns', 'name', 'unique']],
+  ] as const;
+  for (const [label, entry, expectedKeys] of entries) {
+    assert.ok(entry, `the ${label} is mapped`);
+    assert.equal(
+      Object.hasOwn(entry, 'comment'),
+      false,
+      `an uncommented ${label} carries no comment key`,
+    );
+    assert.deepEqual(Object.keys(entry).sort(), expectedKeys, `the ${label} key set is exact`);
+  }
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('normalizes empty comment text and refuses NUL in every catalog comment family', async () => {
+  type CatalogRead = Awaited<ReturnType<typeof mapCatalog>>;
+  type CommentCase = {
+    readonly name: string;
+    readonly path: string;
+    readonly modelKey: string;
+    readonly build: (comment: string) => ReturnType<typeof payload>;
+    readonly entry: (read: CatalogRead) => object;
+  };
+  const cases: readonly CommentCase[] = [
+    {
+      name: 'table',
+      path: 'catalog payload.tables[0].comment',
+      modelKey: 'comment',
+      build: (comment) => payload({ tables: [table('public', 't', { comment })] }),
+      entry: (read) => read.model.tables[0]!,
+    },
+    {
+      name: 'column',
+      path: 'catalog payload.columns[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a', { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.columns[0]!,
+    },
+    {
+      name: 'primary key',
+      path: 'catalog payload.primaryKeys[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 'users')],
+          columns: [column('public', 'users', 1, 'id')],
+          primaryKeys: [key('public', 'users', 'users_primary', 1, 'id', { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.primaryKey!,
+    },
+    {
+      name: 'constraint',
+      path: 'catalog payload.constraints[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a')],
+          constraints: [uniqueConstraint('public', 't', 't_a_unique', ['a'], { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.uniqueConstraints[0]!,
+    },
+    {
+      name: 'not-null constraint',
+      path: 'catalog payload.notNullConstraints[0].comment',
+      modelKey: 'notNullComment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a', { attnotnull: true })],
+          notNullConstraints: [notNull('public', 't', 'a', 't_a_not_null', { comment })],
+        }),
+      entry: (read) => read.model.tables[0]!.columns[0]!,
+    },
+    {
+      name: 'index',
+      path: 'catalog payload.indexes[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'a')],
+          indexes: [
+            index('public', 't', 't_a_idx', definition('public', 't', 't_a_idx', 'a'), { comment }),
+          ],
+        }),
+      entry: (read) => read.model.tables[0]!.indexes[0]!,
+    },
+    {
+      name: 'sequence',
+      path: 'catalog payload.sequences[0].comment',
+      modelKey: 'comment',
+      build: (comment) => payload({ sequences: [sequence('public', 's', { comment })] }),
+      entry: (read) => read.model.sequences[0]!,
+    },
+    {
+      name: 'view',
+      path: 'catalog payload.views[0].comment',
+      modelKey: 'comment',
+      build: (comment) => payload({ views: [viewRow('public', 'v', { comment })] }),
+      entry: (read) => read.model.views[0]!,
+    },
+    {
+      name: 'identity sequence',
+      path: 'catalog payload.sequences[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          tables: [table('public', 't')],
+          columns: [column('public', 't', 1, 'id', { type: 'integer', attidentity: 'a' })],
+          sequences: [
+            sequence('public', 't_id_seq', {
+              dataType: 'integer',
+              maxValue: '2147483647',
+              ownerKind: 'identity',
+              ownerSchema: 'public',
+              ownerTable: 't',
+              ownerColumn: 'id',
+              comment,
+            }),
+          ],
+        }),
+      entry: (read) => read.model.tables[0]!.columns[0]!.identity!,
+    },
+    {
+      name: 'view output column',
+      path: 'catalog payload.views[0].columns[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({
+          views: [
+            viewRow('public', 'v', {
+              columns: [{ attnum: 1, name: 'one', type: 'integer', comment }],
+            }),
+          ],
+        }),
+      entry: (read) => read.model.views[0]!.columns![0]!,
+    },
+    {
+      name: 'extension',
+      path: 'catalog payload.extensions[0].comment',
+      modelKey: 'comment',
+      build: (comment) =>
+        payload({ extensions: [extensionRow('a', 'public', 16384, { comment })] }),
+      entry: (read) => read.model.extensions[0]!,
+    },
+  ];
+
+  for (const { name, path, modelKey, build, entry } of cases) {
+    const empty = await mapCatalog(build(''));
+    assert.equal(
+      Object.hasOwn(entry(empty), modelKey),
+      false,
+      `${name}: an empty comment leaves no ${modelKey} key`,
+    );
+    const kept = await mapCatalog(build('kept'));
+    assert.equal(
+      (entry(kept) as Record<string, unknown>)[modelKey],
+      'kept',
+      `${name}: a non-empty comment is kept verbatim`,
+    );
+    await assert.rejects(
+      () => mapCatalog(build('nul\u0000inside')),
+      (error: unknown) =>
+        error instanceof Error && error.message === `${path} must not contain a NUL character`,
+      `${name}: a NUL is a contract throw at ${path}`,
+    );
+  }
+
+  // Both backing-index comment fields: empty is absent, non-empty is the exact dropped flag.
+  const backingBase = () => ({
+    tables: [table('public', 't')],
+    columns: [column('public', 't', 1, 'a')],
+  });
+  const primaryKeyBacking = (comment: string) =>
+    payload({
+      ...backingBase(),
+      primaryKeys: [key('public', 't', 't_pkey', 1, 'a', { backingIndexComment: comment })],
+    });
+  const uniqueBacking = (comment: string) =>
+    payload({
+      ...backingBase(),
+      constraints: [
+        uniqueConstraint('public', 't', 't_a_key', ['a'], { backingIndexComment: comment }),
+      ],
+    });
+  for (const [label, build, indexName, path] of [
+    [
+      'primary key',
+      primaryKeyBacking,
+      't_pkey',
+      'catalog payload.primaryKeys[0].backingIndexComment',
+    ],
+    [
+      'unique constraint',
+      uniqueBacking,
+      't_a_key',
+      'catalog payload.constraints[0].backingIndexComment',
+    ],
+  ] as const) {
+    const empty = await mapCatalog(build(''));
+    assert.deepEqual(empty.diagnostics, [], `${label}: an empty backing comment emits no finding`);
+    const kept = await mapCatalog(build('kept'));
+    assert.deepEqual(
+      kept.diagnostics,
+      [
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: `public.${indexName}`,
+          message: `dropped comment from public.${indexName}`,
+        },
+      ],
+      `${label}: a non-empty backing comment emits the dropped-comment flag`,
+    );
+    await assert.rejects(
+      () => mapCatalog(build('nul\u0000inside')),
+      (error: unknown) =>
+        error instanceof Error && error.message === `${path} must not contain a NUL character`,
+      `${label}: a NUL backing comment is a contract throw at ${path}`,
+    );
+  }
+
+  // An empty and a null comment on two rows of one primary key are the same absent state.
+  const mixed = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a'), column('public', 't', 2, 'b')],
+      primaryKeys: [
+        key('public', 't', 't_pkey', 1, 'a', { comment: '' }),
+        key('public', 't', 't_pkey', 2, 'b', { comment: null }),
+      ],
+    }),
+  );
+  assert.deepEqual(
+    mixed.model.tables[0]?.primaryKey,
+    { columns: ['a', 'b'] },
+    'an empty and a null primary-key comment agree after normalization',
+  );
+  assert.deepEqual(mixed.diagnostics, []);
+});
+
+test('preserves constraint comments through conventional-name canonicalization', () => {
+  const accounts: TableIdentity = { schema: 'public', name: 'accounts' };
+  const canonical = canonicalizeConstraintNames(accounts, {
+    primaryKey: { name: 'accounts_pkey', columns: ['id'], comment: 'primary key comment' },
+    uniqueConstraints: [
+      { name: 'accounts_email_key', columns: ['email'], comment: 'unique comment' },
+      { name: 'accounts_handle_unique', columns: ['handle'], comment: 'kept name comment' },
+    ],
+    checkConstraints: [],
+    foreignKeys: [],
+  });
+  assert.deepEqual(canonical.primaryKey, { columns: ['id'], comment: 'primary key comment' });
+  assert.deepEqual(canonical.uniqueConstraints, [
+    { columns: ['email'], comment: 'unique comment' },
+    { name: 'accounts_handle_unique', columns: ['handle'], comment: 'kept name comment' },
+  ]);
+
+  const orders: TableIdentity = { schema: 'public', name: 'orders' };
+  const canonicalOrders = canonicalizeConstraintNames(orders, {
+    uniqueConstraints: [],
+    checkConstraints: [],
+    foreignKeys: [
+      {
+        name: 'orders_account_id_fkey',
+        columns: ['account_id'],
+        referencedTable: { schema: 'public', name: 'accounts' },
+        referencedColumns: ['id'],
+        comment: 'foreign key comment',
+      },
+      {
+        name: 'orders_billing_fk',
+        columns: ['billing_id'],
+        referencedTable: { schema: 'public', name: 'accounts' },
+        referencedColumns: ['id'],
+        comment: 'kept foreign key comment',
+      },
+    ],
+  });
+  assert.deepEqual(canonicalOrders.foreignKeys, [
+    {
+      columns: ['account_id'],
+      referencedTable: { schema: 'public', name: 'accounts' },
+      referencedColumns: ['id'],
+      comment: 'foreign key comment',
+    },
+    {
+      name: 'orders_billing_fk',
+      columns: ['billing_id'],
+      referencedTable: { schema: 'public', name: 'accounts' },
+      referencedColumns: ['id'],
+      comment: 'kept foreign key comment',
+    },
+  ]);
+});
+
+test('flags a comment on the primary key backing index without modeling it', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [column('public', 'accounts', 1, 'account_id', { type: 'uuid', attnotnull: true })],
+      primaryKeys: [
+        key('public', 'accounts', 'accounts_pkey', 1, 'account_id', {
+          backingIndexComment: 'the primary key index comment',
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.primaryKey, { columns: ['account_id'] });
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.accounts_pkey',
+      message: 'dropped comment from public.accounts_pkey',
+    },
+  ]);
+});
+
+test('flags a comment on a unique constraint backing index without modeling it', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'accounts')],
+      columns: [column('public', 'accounts', 1, 'email', { attnotnull: true })],
+      constraints: [
+        uniqueConstraint('public', 'accounts', 'accounts_email_key', ['email'], {
+          backingIndexComment: 'the unique index comment',
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.uniqueConstraints, [{ columns: ['email'] }]);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.accounts_email_key',
+      message: 'dropped comment from public.accounts_email_key',
+    },
+  ]);
+});
+
+test('models an exclusion constraint with its own comment and flags its backing-index comment', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a')],
+      constraints: [
+        {
+          ...exclusionConstraint('public', 't', 't_excl'),
+          comment: 'comment on the constraint itself',
+          backingIndexName: 't_excl',
+          backingIndexComment: 'comment on the backing index',
+        },
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.exclusionConstraints, [
+    { name: 't_excl', elements: 'a WITH =', comment: 'comment on the constraint itself' },
+  ]);
+  assert.deepEqual(read.model.tables[0]?.indexes, []);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_excl',
+      message: 'dropped comment from public.t_excl',
+    },
+  ]);
+});
+
+test('models catalog exclusion clauses identically to the dump canonicalization', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a')],
+      constraints: [
+        exclusionConstraint('public', 't', 't_excl', {
+          definition:
+            'EXCLUDE USING gist (a text_pattern_ops WITH =,(lower(a)) WITH <>) WHERE (b > 0)',
+          deferrable: true,
+          deferred: true,
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.exclusionConstraints, [
+    {
+      name: 't_excl',
+      elements: 'a text_pattern_ops WITH =,(lower(a)) WITH <>',
+      where: '(b > 0)',
+      deferrable: true,
+      initiallyDeferred: true,
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('models catalog exclusion WHERE predicates that contain NOT as an operator', async () => {
+  const predicates = [
+    { definition: '(a IS NOT NULL)', expected: '(a IS NOT NULL)' },
+    { definition: '(a NOT IN (1, 2))', expected: '(a NOT IN(1,2))' },
+  ];
+  for (const { definition, expected } of predicates) {
+    const read = await mapCatalog(
+      payload({
+        tables: [table('public', 't')],
+        columns: [column('public', 't', 1, 'a')],
+        constraints: [
+          exclusionConstraint('public', 't', 't_excl', {
+            definition: `EXCLUDE USING gist (a WITH =) WHERE ${definition}`,
+          }),
+        ],
+      }),
+    );
+
+    assert.deepEqual(read.model.tables[0]?.exclusionConstraints, [
+      { name: 't_excl', elements: 'a WITH =', where: expected },
+    ]);
+    assert.deepEqual(read.diagnostics, []);
+  }
+});
+
+test('skips an exclusion row whose definition is absent or unparseable', async () => {
+  for (const definition of [null, 'NO EXCLUSION HERE']) {
+    const read = await mapCatalog(
+      payload({
+        tables: [table('public', 't')],
+        columns: [column('public', 't', 1, 'a')],
+        constraints: [exclusionConstraint('public', 't', 't_excl', { definition })],
+      }),
+    );
+    assert.equal(Object.hasOwn(read.model.tables[0]!, 'exclusionConstraints'), false);
+    assert.deepEqual(read.diagnostics, [
+      {
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object: 'public.t',
+        message: 'skipped exclusion constraint t_excl',
+      },
+    ]);
+  }
+});
+
+test('sorts an exclusion backing-index comment with the p/u dropped comments by index name', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a'), column('public', 't', 2, 'b')],
+      primaryKeys: [key('public', 't', 't_pkey', 1, 'a', { backingIndexComment: 'pk comment' })],
+      constraints: [
+        uniqueConstraint('public', 't', 'z_key', ['b'], {
+          backingIndexComment: 'unique comment',
+        }),
+        {
+          ...exclusionConstraint('public', 't', 'a_excl'),
+          backingIndexName: 'a_excl',
+          backingIndexComment: 'exclusion comment',
+        },
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.a_excl',
+      message: 'dropped comment from public.a_excl',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_pkey',
+      message: 'dropped comment from public.t_pkey',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.z_key',
+      message: 'dropped comment from public.z_key',
+    },
+  ]);
+});
+
+test('sorts dropped constraint-backed index comments into the index phase by index name', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a'), column('public', 't', 2, 'b')],
+      primaryKeys: [
+        key('public', 't', 't_pkey', 1, 'a', { backingIndexComment: 'pk index comment' }),
+      ],
+      constraints: [
+        checkConstraint('public', 't', 'c_inherit', 'a > 0', { noInherit: true }),
+        uniqueConstraint('public', 't', 'z_key', ['b'], {
+          backingIndexComment: 'unique index comment',
+        }),
+      ],
+      indexes: [
+        index('public', 't', 'u_idx', definition('public', 't', 'u_idx', 'b'), {
+          tablespace: 'fastspace',
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'dropped NO INHERIT on check constraint c_inherit from public.t',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_pkey',
+      message: 'dropped comment from public.t_pkey',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.u_idx',
+      message: 'index public.u_idx is on tablespace fastspace; tablespaces are not represented yet',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.z_key',
+      message: 'dropped comment from public.z_key',
+    },
+  ]);
+});
+
+test('rejects rows that misstate or disagree on the backing index contract', async () => {
+  const base = {
+    tables: [table('public', 't'), table('public', 'parent')],
+    columns: [
+      column('public', 't', 1, 'a'),
+      column('public', 't', 2, 'b'),
+      column('public', 'parent', 1, 'id'),
+    ],
+  };
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          constraints: [uniqueConstraint('public', 't', 'u', ['a'], { backingIndexName: null })],
+        }),
+      ),
+    /catalog payload: unique constraint "public\.t\.u" is missing backingIndexName/,
+    'a unique row without its backing index name',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          constraints: [
+            checkConstraint('public', 't', 'c', 'a > 0', { backingIndexName: 'c_idx' }),
+          ],
+        }),
+      ),
+    /catalog payload: check constraint "public\.t\.c" carries backingIndexName outside its kind/,
+    'a check row naming a backing index',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          constraints: [
+            foreignKey('public', 't', 'f', ['a'], 'public', 'parent', ['id'], {
+              backingIndexComment: 'referenced index comment',
+            }),
+          ],
+        }),
+      ),
+    /catalog payload: foreign-key constraint "public\.t\.f" carries backingIndexComment outside its kind/,
+    'a foreign key row carrying the referenced index comment',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          primaryKeys: [
+            key('public', 't', 't_pkey', 1, 'a'),
+            key('public', 't', 't_pkey', 2, 'b', { backingIndexName: 'other_idx' }),
+          ],
+        }),
+      ),
+    /catalog payload: primary-key rows of "public\.t" disagree on their attributes/,
+    'primary-key rows disagreeing on the backing index name',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          primaryKeys: [
+            key('public', 't', 't_pkey', 1, 'a'),
+            key('public', 't', 't_pkey', 2, 'b', { backingIndexComment: 'commented' }),
+          ],
+        }),
+      ),
+    /catalog payload: primary-key rows of "public\.t" disagree on their attributes/,
+    'primary-key rows disagreeing on the backing index comment',
+  );
+});
+
+test('keeps a tablespace index comment and drops comments on skipped rows without diagnostics', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [column('public', 't', 1, 'a')],
+      constraints: [{ ...exclusionConstraint('public', 't', 't_excl'), comment: 'excluded rows' }],
+      indexes: [
+        index('public', 't', 't_a_idx', definition('public', 't', 't_a_idx', 'a'), {
+          tablespace: 'fastspace',
+          comment: 'kept on the tablespace index',
+        }),
+        index('public', 't', 't_invalid_idx', definition('public', 't', 't_invalid_idx', 'a'), {
+          valid: false,
+          comment: 'invalid index comment',
+        }),
+        index('public', 't', 't_notready_idx', definition('public', 't', 't_notready_idx', 'a'), {
+          ready: false,
+          comment: 'not-ready index comment',
+        }),
+      ],
+    }),
+  );
+
+  const mappedIndex = read.model.tables[0]?.indexes[0];
+  assert.deepEqual(mappedIndex, {
+    unique: false,
+    columns: ['a'],
+    comment: 'kept on the tablespace index',
+  });
+  assert.equal(
+    Object.hasOwn(mappedIndex, 'name'),
+    false,
+    'the conventional tablespace index name strips while the comment stays',
+  );
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_idx',
+      message:
+        'index public.t_a_idx is on tablespace fastspace; tablespaces are not represented yet',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.t_invalid_idx',
+      message:
+        'index public.t_invalid_idx is not valid and ready; invalid indexes are not represented yet',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.t_notready_idx',
+      message:
+        'index public.t_notready_idx is not valid and ready; invalid indexes are not represented yet',
+    },
+  ]);
 });
 
 test('reads defaults whitespace-normalized, only with atthasdef and an attrdef row', async () => {
@@ -1533,6 +2883,40 @@ test('maps default, collation, storage, and compression together on one column',
     },
   ]);
   assert.deepEqual(read.diagnostics, []);
+});
+
+test('canonicalizes statistics targets: -1 and null are absent, 0 is preserved', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [
+        column('public', 't', 1, 'pg13-default', { attstattarget: -1 }),
+        column('public', 't', 2, 'pg18-default', { attstattarget: null }),
+        column('public', 't', 3, 'zero', { attstattarget: 0 }),
+        column('public', 't', 4, 'stated', { attstattarget: 500 }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.columns, [
+    { name: 'pg13-default', type: 'text', notNull: false },
+    { name: 'pg18-default', type: 'text', notNull: false },
+    { name: 'zero', type: 'text', notNull: false, statisticsTarget: 0 },
+    { name: 'stated', type: 'text', notNull: false, statisticsTarget: 500 },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('rejects a non-integer statistics target from the catalog payload', async () => {
+  await assert.rejects(
+    mapCatalog(
+      payload({
+        tables: [table('public', 't')],
+        columns: [column('public', 't', 1, 'c', { attstattarget: 1.5 })],
+      }),
+    ),
+    /catalog payload\.columns\[0\]\.attstattarget must be an integer or null/,
+  );
 });
 
 test('reads unlogged persistence, keeps temporary flagged, and skips partitioned relations', async () => {
@@ -1714,19 +3098,7 @@ test('skips out-of-envelope indexes with the pinned grammar', async () => {
           't_desc_idx',
           'CREATE INDEX t_desc_idx ON public.t USING btree (a DESC)',
         ),
-        index(
-          'public',
-          't',
-          't_expr_idx',
-          'CREATE INDEX t_expr_idx ON public.t USING btree (((a + 1)))',
-        ),
         index('public', 't', 't_hash_idx', 'CREATE INDEX t_hash_idx ON public.t USING hash (a)'),
-        index(
-          'public',
-          't',
-          't_include_idx',
-          'CREATE INDEX t_include_idx ON public.t USING btree (a) INCLUDE (b)',
-        ),
         index(
           'public',
           't',
@@ -1744,12 +3116,6 @@ test('skips out-of-envelope indexes with the pinned grammar', async () => {
           't',
           't_opclass_idx',
           'CREATE INDEX t_opclass_idx ON public.t USING btree (c text_pattern_ops)',
-        ),
-        index(
-          'public',
-          't',
-          't_partial_idx',
-          'CREATE INDEX t_partial_idx ON public.t USING btree (a) WHERE (a > 0)',
         ),
         index(
           'public',
@@ -1780,20 +3146,8 @@ test('skips out-of-envelope indexes with the pinned grammar', async () => {
     {
       kind: 'skip',
       code: 'unsupported-statement',
-      object: 'public.t_expr_idx',
-      message: 'skipped CREATE INDEX public.t_expr_idx (expression element)',
-    },
-    {
-      kind: 'skip',
-      code: 'unsupported-statement',
       object: 'public.t_hash_idx',
       message: 'skipped CREATE INDEX public.t_hash_idx (access method hash)',
-    },
-    {
-      kind: 'skip',
-      code: 'unsupported-statement',
-      object: 'public.t_include_idx',
-      message: 'skipped CREATE INDEX public.t_include_idx (INCLUDE)',
     },
     {
       kind: 'skip',
@@ -1816,12 +3170,6 @@ test('skips out-of-envelope indexes with the pinned grammar', async () => {
     {
       kind: 'skip',
       code: 'unsupported-statement',
-      object: 'public.t_partial_idx',
-      message: 'skipped CREATE INDEX public.t_partial_idx (partial WHERE)',
-    },
-    {
-      kind: 'skip',
-      code: 'unsupported-statement',
       object: 'public.t_storage_idx',
       message: 'skipped CREATE INDEX public.t_storage_idx (storage parameters)',
     },
@@ -1829,6 +3177,141 @@ test('skips out-of-envelope indexes with the pinned grammar', async () => {
   for (const diagnostic of read.diagnostics) {
     assert.equal('position' in diagnostic, false, 'introspection diagnostics carry no position');
   }
+});
+
+test('maps a matview-owned index into model.views with its conventional name stripped', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [viewRow('public', 'mv', { materialized: true })],
+      indexes: [index('public', 'mv', 'mv_id_idx', definition('public', 'mv', 'mv_id_idx', 'id'))],
+    }),
+  );
+
+  assert.deepEqual(read.model.views[0]?.indexes, [{ unique: false, columns: ['id'] }]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+// Shipped-behavior guard, NOT red-first evidence: ADR 0055 already reads matview-owned index
+// comments (the index query's `relkind IN ('r','m')` and `mapIndexRows`' `comment` copy), so this
+// pin is expected to pass before any change in this workstream.
+test('shipped-behavior guard: maps a matview-owned index comment through Index.comment', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [viewRow('public', 'mv', { materialized: true })],
+      indexes: [
+        index('public', 'mv', 'mv_id_idx', definition('public', 'mv', 'mv_id_idx', 'id'), {
+          comment: 'matview index comment',
+        }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.views[0]?.indexes, [
+    { unique: false, columns: ['id'], comment: 'matview index comment' },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('skips a matview index outside the view envelope with the importer reason', async () => {
+  const read = await mapCatalog(
+    payload({
+      views: [viewRow('public', 'mv', { materialized: true })],
+      indexes: [
+        index(
+          'public',
+          'mv',
+          'mv_expr_idx',
+          'CREATE INDEX mv_expr_idx ON public.mv USING btree ((id + 1))',
+        ),
+        index(
+          'public',
+          'mv',
+          'mv_include_idx',
+          'CREATE INDEX mv_include_idx ON public.mv USING btree (id) INCLUDE (label)',
+        ),
+      ],
+    }),
+  );
+
+  // Both rows fall outside the view envelope, so the catalog names each skip with the same
+  // fully qualified grammar it uses for table indexes and leaves the view index-less, matching
+  // the dump importer's shape.
+  const view = read.model.views[0]!;
+  assert.equal(Object.hasOwn(view, 'indexes'), false);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.mv_expr_idx',
+      message: 'skipped CREATE INDEX public.mv_expr_idx (expression element)',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.mv_include_idx',
+      message: 'skipped CREATE INDEX public.mv_include_idx (INCLUDE)',
+    },
+  ]);
+  for (const diagnostic of read.diagnostics) {
+    assert.equal('position' in diagnostic, false, 'introspection diagnostics carry no position');
+  }
+
+  const dumped = await importDump(
+    [
+      'CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS one;',
+      'CREATE INDEX mv_expr_idx ON public.mv USING btree ((id + 1));',
+      'CREATE INDEX mv_include_idx ON public.mv USING btree (id) INCLUDE (label);',
+    ].join('\n'),
+  );
+  assert.equal(Object.hasOwn(dumped.model.views[0]!, 'indexes'), false);
+});
+
+test('catalog and dump imports agree on expression, partial, and covering index shapes', async () => {
+  const clauses = [
+    ['t_expr_idx', 'lower(b)', ''],
+    ['t_partial_idx', 'a', ' WHERE (a > 0)'],
+    ['t_include_idx', 'a', ' INCLUDE (b)'],
+    ['t_all_idx', 'a, (a + 1)', ' INCLUDE (b, c) WHERE (a > 0)'],
+  ] as const;
+  const definitions = clauses.map(
+    ([name, keys, tail]) => `CREATE INDEX ${name} ON public.t USING btree (${keys})${tail}`,
+  );
+
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [
+        column('public', 't', 1, 'a', { type: 'integer' }),
+        column('public', 't', 2, 'b', { type: 'integer' }),
+        column('public', 't', 3, 'c', { type: 'integer' }),
+      ],
+      indexes: clauses.map(([name], position) =>
+        index('public', 't', name, definitions[position]!),
+      ),
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.indexes, [
+    {
+      name: 't_all_idx',
+      unique: false,
+      columns: ['a', { expression: '(a + 1)' }],
+      include: ['b', 'c'],
+      where: '(a > 0)',
+    },
+    { name: 't_expr_idx', unique: false, columns: [{ expression: 'lower(b)' }] },
+    { name: 't_include_idx', unique: false, columns: ['a'], include: ['b'] },
+    { name: 't_partial_idx', unique: false, columns: ['a'], where: '(a > 0)' },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+
+  const dumped = await importDump(
+    [
+      `CREATE TABLE public.t (a integer, b integer, c integer);`,
+      ...definitions.map((statement) => `${statement};`),
+    ].join('\n'),
+  );
+  assert.deepEqual(diff(dumped.model, read.model), []);
 });
 
 test('skips indexes that are not valid and ready', async () => {
@@ -1921,6 +3404,7 @@ test('never sets concurrently, even when a definition states it', async () => {
 
 test('maps an empty catalog to the empty model with no diagnostics', async () => {
   assert.deepEqual(await mapCatalog(payload({})), {
+    detectedMajor: 16,
     model: { tables: [], sequences: [], views: [], extensions: [] },
     diagnostics: [],
   });
@@ -2286,6 +3770,11 @@ test('throws on duplicate rows', async () => {
     /catalog payload: duplicate index "public\.shared_idx"/,
     'one index name on two tables of one schema',
   );
+  await assert.rejects(
+    () => mapCatalog(payload({ views: [viewRow('public', 'v'), viewRow('public', 'v')] })),
+    /catalog payload: duplicate view "public\.v"/,
+    'two view rows for one identity',
+  );
 });
 
 test('maps every constraint kind with its attributes and strips every conventional name', async () => {
@@ -2338,6 +3827,39 @@ test('maps every constraint kind with its attributes and strips every convention
       deferrable: true,
       initiallyDeferred: true,
     },
+  ]);
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('reads a not-null constraint comment onto its column', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't')],
+      columns: [
+        column('public', 't', 1, 'a', { attnotnull: true }),
+        column('public', 't', 2, 'b', { attnotnull: true }),
+        column('public', 't', 3, 'c', { attnotnull: true }),
+      ],
+      notNullConstraints: [
+        notNull('public', 't', 'a', 't_a_not_null', { comment: 'generated' }),
+        notNull('public', 't', 'b', 'custom_b_nn', { comment: 'explicit' }),
+        notNull('public', 't', 'c', 't_c_not_null', { comment: null }),
+      ],
+    }),
+  );
+
+  const t = read.model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(t, 'the table is mapped');
+  assert.deepEqual(t.columns, [
+    { name: 'a', type: 'text', notNull: true, notNullComment: 'generated' },
+    {
+      name: 'b',
+      type: 'text',
+      notNull: true,
+      notNullName: 'custom_b_nn',
+      notNullComment: 'explicit',
+    },
+    { name: 'c', type: 'text', notNull: true },
   ]);
   assert.deepEqual(read.diagnostics, []);
 });
@@ -2727,12 +4249,6 @@ test('reports every constraint diagnostic with the exact line, object, and order
       code: 'unsupported-attribute',
       object: 'public.t',
       message: 'dropped NO INHERIT on check constraint c_inherit from public.t',
-    },
-    {
-      kind: 'skip',
-      code: 'unsupported-statement',
-      object: 'public.ex_skip',
-      message: 'skipped exclusion constraint public.ex_skip',
     },
     {
       kind: 'flag',
@@ -3143,6 +4659,7 @@ test('rejects primary-key rows that disagree on their attributes', async () => {
     ['deferrability', key('public', 't', 't_pkey', 2, 'b', { deferrable: true })],
     ['deferred', key('public', 't', 't_pkey', 2, 'b', { deferred: true })],
     ['period', key('public', 't', 't_pkey', 2, 'b', { period: true })],
+    ['comment', key('public', 't', 't_pkey', 2, 'b', { comment: 'commented' })],
   ] as const) {
     await assert.rejects(
       () =>
@@ -3158,7 +4675,7 @@ test('rejects primary-key rows that disagree on their attributes', async () => {
   }
 });
 
-test('rejects malformed constraint and not-null rows', async () => {
+test('rejects malformed constraint, primary-key, index, and not-null rows', async () => {
   const base = {
     tables: [table('public', 't')],
     columns: [column('public', 't', 1, 'a', { attnotnull: true })],
@@ -3214,8 +4731,1218 @@ test('rejects malformed constraint and not-null rows', async () => {
       }),
       /catalog payload\.primaryKeys\[0\]\.deferrable must be a boolean/,
     ],
+    [
+      'a primary-key row missing its comment',
+      payload({
+        ...base,
+        primaryKeys: [withoutComment(key('public', 't', 't_pkey', 1, 'a'))],
+      }),
+      /catalog payload\.primaryKeys\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a wrong-typed primary-key comment',
+      payload({
+        ...base,
+        primaryKeys: [key('public', 't', 't_pkey', 1, 'a', { comment: 7 })],
+      }),
+      /catalog payload\.primaryKeys\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a constraint row missing its comment',
+      payload({
+        ...base,
+        constraints: [withoutComment(uniqueConstraint('public', 't', 'u', ['a']))],
+      }),
+      /catalog payload\.constraints\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a wrong-typed constraint comment',
+      payload({
+        ...base,
+        constraints: [uniqueConstraint('public', 't', 'u', ['a'], { comment: [] })],
+      }),
+      /catalog payload\.constraints\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a not-null row missing its comment',
+      payload({
+        ...base,
+        notNullConstraints: [withoutComment(notNull('public', 't', 'a', 'nn'))],
+      }),
+      /catalog payload\.notNullConstraints\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a wrong-typed not-null comment',
+      payload({
+        ...base,
+        notNullConstraints: [notNull('public', 't', 'a', 'nn', { comment: 7 })],
+      }),
+      /catalog payload\.notNullConstraints\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'an index row missing its comment',
+      payload({
+        ...base,
+        indexes: [
+          withoutComment(
+            index('public', 't', 't_a_idx', definition('public', 't', 't_a_idx', 'a')),
+          ),
+        ],
+      }),
+      /catalog payload\.indexes\[0\]\.comment must be a string or null/,
+    ],
+    [
+      'a wrong-typed index comment',
+      payload({
+        ...base,
+        indexes: [
+          index('public', 't', 't_a_idx', definition('public', 't', 't_a_idx', 'a'), {
+            comment: false,
+          }),
+        ],
+      }),
+      /catalog payload\.indexes\[0\]\.comment must be a string or null/,
+    ],
   ];
   for (const [label, malformed, pattern] of cases) {
     await assert.rejects(() => mapCatalog(malformed), pattern, label);
   }
+});
+
+/**
+ * Feeds a recorded catalog document through the live read's injectable text reader, so the
+ * detection path is exercised without a `psql` binary. The seam is exported from `catalog.ts`
+ * for this suite but is deliberately absent from the package barrel.
+ */
+const liveRead = (document: unknown) => {
+  const catalog = catalogModule as unknown as {
+    introspectLiveWith: (
+      connection: string,
+      read: (connection: string) => Promise<string>,
+    ) => Promise<{
+      readonly detectedMajor?: number;
+      readonly diagnostics: readonly Diagnostic[];
+    }>;
+  };
+  return catalog.introspectLiveWith('postgresql://localhost/schemamill', () =>
+    Promise.resolve(JSON.stringify(document)),
+  );
+};
+
+/** A one-column compression reset, for the recorded-payload → detected-major → renderer pin. */
+const compressionResetModel = (compression?: 'pglz'): Model => ({
+  tables: [
+    {
+      schema: 'public',
+      name: 't',
+      columns: [
+        {
+          name: 'c',
+          type: 'text',
+          notNull: false,
+          ...(compression === undefined ? {} : { compression }),
+        },
+      ],
+      foreignKeys: [],
+      uniqueConstraints: [],
+      checkConstraints: [],
+      indexes: [],
+      policies: [],
+    },
+  ],
+  sequences: [],
+  views: [],
+  extensions: [],
+});
+
+test('a live catalog read exposes a recorded detected major', async () => {
+  const read = await liveRead({ ...payload({}), detected_major: 16 });
+  assert.equal(read.detectedMajor, 16);
+  assert.deepEqual(read.diagnostics, []);
+
+  // The recorded payload crosses both committed seams: the major the live read exposes becomes
+  // the renderer's guidance-only input, while the declared target still decides to refuse. No SQL
+  // is emitted, and the conditional clause names the major the recorded catalog reported.
+  let refusal: unknown;
+  try {
+    renderSql(plan(compressionResetModel('pglz'), compressionResetModel()), {
+      targetVersion: 13,
+      detectedMajor: read.detectedMajor,
+    });
+  } catch (error) {
+    refusal = error;
+  }
+  assert.ok(refusal instanceof RenderRefusalError, 'the compression reset is refused by name');
+  assert.equal(
+    refusal.message,
+    'refusing to render for PostgreSQL 13: SET COMPRESSION default on public.t column c needs PostgreSQL 14 or newer; connected server 16 could accept this form',
+  );
+});
+
+test('a live catalog read flags a missing or non-integer detected major', async () => {
+  // JSON.stringify drops the undefined key, so the recorded document genuinely omits it.
+  const missing: Record<string, unknown> = { ...payload({}), detected_major: undefined };
+  for (const document of [missing, { ...payload({}), detected_major: '16' }]) {
+    const read = await liveRead(document);
+    assert.equal('detectedMajor' in read, false);
+    assert.deepEqual(read.diagnostics, [
+      {
+        kind: 'flag',
+        code: 'unsupported-attribute',
+        object: 'catalog payload',
+        message:
+          'catalog read carried no integer detected_major; version-sensitive guidance cannot be determined',
+      },
+    ]);
+  }
+});
+
+test('a live catalog read reports a detected major below the supported floor', async () => {
+  const read = await liveRead({ ...payload({}), detected_major: 12 });
+  assert.equal('detectedMajor' in read, false);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'error',
+      code: 'parse-failure',
+      message: 'catalog read detected unsupported PostgreSQL major 12 (floor is 13)',
+    },
+  ]);
+});
+
+test('maps a routine from its canonical definition with owner, ACL, and comment attached', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'f',
+          'CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS integer LANGUAGE sql AS $function$ SELECT a $function$',
+          {
+            owner: 'app',
+            aclIsNull: false,
+            privileges: [
+              { grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: false },
+              { grantee: 'app', privilege: 'EXECUTE', grantOption: false },
+              { grantee: 'app_user', privilege: 'EXECUTE', grantOption: true },
+            ],
+            comment: 'ef',
+          },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  assert.deepEqual(read.model.routines, [
+    {
+      schema: 'public',
+      name: 'f',
+      args: ['pg_catalog.int4'],
+      kind: 'function',
+      parameters: [{ mode: 'in', type: 'integer', name: 'a' }],
+      body: '$$ SELECT a $$',
+      bodyKind: 'as',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+      language: 'sql',
+      owner: 'app',
+      privileges: [
+        { grantee: 'app_user', privileges: ['execute'], action: 'grant', grantOption: true },
+      ],
+      comment: 'ef',
+    },
+  ]);
+  const [mapped] = read.model.routines ?? [];
+  assert.ok(mapped !== undefined, 'the routine is mapped');
+  assert.equal('replace' in mapped, false, 'replace is never catalog state');
+});
+
+test('the default ACL states nothing while a revoked PUBLIC or owner EXECUTE records the marker', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'default_acl',
+          'CREATE OR REPLACE FUNCTION public.default_acl() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+        ),
+        routineRow(
+          'public',
+          'revoked',
+          'CREATE OR REPLACE FUNCTION public.revoked() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            aclIsNull: false,
+            privileges: [{ grantee: 'postgres', privilege: 'EXECUTE', grantOption: false }],
+          },
+        ),
+        routineRow(
+          'public',
+          'public_grant_option',
+          'CREATE OR REPLACE FUNCTION public.public_grant_option() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            aclIsNull: false,
+            privileges: [
+              { grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: true },
+              { grantee: 'postgres', privilege: 'EXECUTE', grantOption: false },
+            ],
+          },
+        ),
+        routineRow(
+          'public',
+          'owner_revoked',
+          'CREATE OR REPLACE FUNCTION public.owner_revoked() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+          {
+            owner: 'app',
+            aclIsNull: false,
+            privileges: [{ grantee: 'PUBLIC', privilege: 'EXECUTE', grantOption: false }],
+          },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  const byName = new Map(read.model.routines!.map((routine) => [routine.name, routine]));
+  assert.equal('privileges' in byName.get('default_acl')!, false, 'the default ACL states nothing');
+  assert.deepEqual(byName.get('revoked')!.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+  ]);
+  const granted = byName.get('public_grant_option')!;
+  assert.deepEqual(granted.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'grant', grantOption: true },
+  ]);
+  assert.equal(
+    granted.privileges?.some((privilege) => privilege.action === 'revoke'),
+    false,
+    'PUBLIC still holds EXECUTE, so no revoke marker is recorded',
+  );
+  assert.deepEqual(byName.get('owner_revoked')!.privileges, [
+    { grantee: 'app', privileges: ['execute'], action: 'revoke' },
+  ]);
+});
+
+test('folds the default COST and ROWS exactly as the importer does', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'folded',
+          'CREATE OR REPLACE FUNCTION public.folded() RETURNS integer LANGUAGE sql COST 100 ROWS 1000 AS $$ SELECT 1 $$',
+        ),
+        routineRow(
+          'public',
+          'explicit',
+          'CREATE OR REPLACE FUNCTION public.explicit() RETURNS integer LANGUAGE sql COST 50 ROWS 10 AS $$ SELECT 1 $$',
+        ),
+        routineRow(
+          'public',
+          'c_default',
+          "CREATE OR REPLACE FUNCTION public.c_default() RETURNS integer AS 'x', 'y' LANGUAGE c COST 1",
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  const [folded, explicit, cDefault] = read.model.routines!;
+  assert.equal(folded!.cost, undefined);
+  assert.equal(folded!.rows, undefined);
+  assert.equal(explicit!.cost, 50);
+  assert.equal(explicit!.rows, 10);
+  assert.equal(cDefault!.cost, undefined, "a C function's default COST is 1");
+});
+
+test('names and skips aggregates and window functions; a SQL-standard body keeps its refusal', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow('public', 'agg', '', {
+          prokind: 'a',
+          definition: null,
+          owner: null,
+          aclIsNull: null,
+          privileges: null,
+          hasSqlBody: null,
+        }),
+        routineRow(
+          'public',
+          'win',
+          'CREATE OR REPLACE FUNCTION public.win() RETURNS integer LANGUAGE sql WINDOW AS $$ SELECT 1 $$',
+          {
+            prokind: 'w',
+            definition: null,
+            owner: null,
+            aclIsNull: null,
+            privileges: null,
+            hasSqlBody: null,
+          },
+        ),
+        routineRow(
+          'public',
+          'sqlbody',
+          'CREATE OR REPLACE FUNCTION public.sqlbody() RETURNS integer LANGUAGE sql RETURN 1',
+          { hasSqlBody: true },
+        ),
+      ],
+    }),
+  );
+
+  const sqlBodyDetail =
+    'SQL-standard body on public.sqlbody() is not represented yet; the routine is marked unsupported';
+  assert.deepEqual(read.model.routines, [
+    {
+      schema: 'public',
+      name: 'sqlbody',
+      args: [],
+      kind: 'function',
+      body: '',
+      bodyKind: 'as',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      language: 'sql',
+      returnType: 'integer',
+      owner: 'postgres',
+      unsupportedForms: [
+        { form: 'sql_body', detail: sqlBodyDetail, position: { offset: 0, line: 1, column: 1 } },
+      ],
+    },
+  ]);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.agg',
+      message: 'aggregate public.agg is not represented; only functions and procedures are read',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.win',
+      message:
+        'window function public.win is not represented; only functions and procedures are read',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.sqlbody()',
+      message: sqlBodyDetail,
+    },
+  ]);
+});
+
+test('skips a multi-statement SQL-standard body by name instead of failing the read', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'multi',
+          'CREATE OR REPLACE FUNCTION public.multi() RETURNS integer LANGUAGE sql\nBEGIN ATOMIC\n SELECT 1;\n SELECT 2;\nEND',
+          { hasSqlBody: true },
+        ),
+      ],
+    }),
+  );
+
+  assert.equal(read.model.routines, undefined);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.multi',
+      message:
+        'routine public.multi has a multi-statement SQL-standard body; SQL-standard bodies are not represented yet',
+    },
+  ]);
+});
+
+test('maps a trigger with its comment and keeps the arguments refusal', async () => {
+  const read = await mapCatalog(
+    payload({
+      triggers: [
+        triggerRow(
+          'public',
+          't',
+          'trg',
+          "CREATE TRIGGER trg AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.trg('a')",
+          { comment: 'tee' },
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.triggers, [
+    {
+      table: { schema: 'public', name: 't' },
+      name: 'trg',
+      timing: 'after',
+      events: ['insert'],
+      level: 'row',
+      function: { schema: 'public', name: 'trg' },
+      unsupportedForms: [
+        {
+          form: 'arguments',
+          detail:
+            'trigger arguments on public.t.trg are not represented yet; the trigger is marked unsupported',
+          position: { offset: 0, line: 1, column: 1 },
+        },
+      ],
+      comment: 'tee',
+    },
+  ]);
+  assert.deepEqual(
+    read.diagnostics.map((diagnostic) => diagnostic.message),
+    [
+      'trigger arguments on public.t.trg are not represented yet; the trigger is marked unsupported',
+    ],
+  );
+});
+
+test('maps a DO NOTHING rule and refuses an action rule by name', async () => {
+  const read = await mapCatalog(
+    payload({
+      rules: [
+        ruleRow(
+          'public',
+          't',
+          'r_nothing',
+          'CREATE RULE r_nothing AS ON INSERT TO public.t DO INSTEAD NOTHING;',
+          { comment: 'rn' },
+        ),
+        ruleRow(
+          'public',
+          't',
+          'r_action',
+          'CREATE RULE r_action AS ON INSERT TO public.t DO INSERT INTO public.t VALUES (1);',
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.model.rules, [
+    {
+      table: { schema: 'public', name: 't' },
+      name: 'r_action',
+      event: 'insert',
+      unsupportedForms: [
+        {
+          form: 'rule-action',
+          detail:
+            'actions on rule public.t.r_action are not represented yet; the rule is marked unsupported',
+          position: { offset: 0, line: 1, column: 1 },
+        },
+      ],
+    },
+    {
+      table: { schema: 'public', name: 't' },
+      name: 'r_nothing',
+      event: 'insert',
+      comment: 'rn',
+    },
+  ]);
+  assert.deepEqual(
+    read.diagnostics.map((diagnostic) => diagnostic.message),
+    ['actions on rule public.t.r_action are not represented yet; the rule is marked unsupported'],
+  );
+});
+
+test('a view-targeted trigger or rule keeps the importer refusal on its draft', async () => {
+  const read = await mapCatalog(
+    payload({
+      triggers: [
+        triggerRow(
+          'public',
+          'v',
+          'trg',
+          'CREATE TRIGGER trg INSTEAD OF INSERT ON public.v FOR EACH ROW EXECUTE FUNCTION public.trg()',
+          { targetKind: 'v' },
+        ),
+      ],
+      rules: [
+        ruleRow('app', 'mv', 'r', 'CREATE RULE r AS ON INSERT TO app.mv DO INSTEAD NOTHING;', {
+          targetKind: 'm',
+        }),
+      ],
+    }),
+  );
+
+  const [trigger] = read.model.triggers!;
+  assert.equal(trigger!.table.name, 'v');
+  assert.deepEqual(
+    trigger!.unsupportedForms?.map((form) => form.form),
+    ['instead-of', 'view-target'],
+  );
+  assert.equal(
+    trigger!.unsupportedForms?.[1]?.detail,
+    'trigger public.v.trg targets view public.v, which is not a modeled table',
+  );
+  const [rule] = read.model.rules!;
+  assert.deepEqual(
+    rule!.unsupportedForms?.map((form) => form.form),
+    ['view-target'],
+  );
+  assert.equal(
+    rule!.unsupportedForms?.[0]?.detail,
+    'rule app.mv.r targets view app.mv, which is not a modeled table',
+  );
+});
+
+test('skips triggers on partitioned, partition, and foreign targets by name', async () => {
+  const read = await mapCatalog(
+    payload({
+      triggers: [
+        triggerRow(
+          'public',
+          'part',
+          'trg_part',
+          'CREATE TRIGGER trg_part AFTER INSERT ON public.part FOR EACH STATEMENT EXECUTE FUNCTION public.trg()',
+          { targetKind: 'p' },
+        ),
+        triggerRow(
+          'public',
+          'child',
+          'trg_child',
+          'CREATE TRIGGER trg_child AFTER INSERT ON public.child FOR EACH STATEMENT EXECUTE FUNCTION public.trg()',
+          { targetIsPartition: true },
+        ),
+        triggerRow(
+          'public',
+          'ft',
+          'trg_ft',
+          'CREATE TRIGGER trg_ft AFTER INSERT ON public.ft FOR EACH STATEMENT EXECUTE FUNCTION public.trg()',
+          { targetKind: 'f' },
+        ),
+      ],
+    }),
+  );
+
+  assert.equal('triggers' in read.model, false);
+  assert.deepEqual(
+    read.diagnostics.map((diagnostic) => diagnostic.message),
+    [
+      'trigger public.part.trg_part targets partitioned table public.part; it is not represented',
+      'trigger public.child.trg_child targets partition public.child; it is not represented',
+      'trigger public.ft.trg_ft targets foreign table public.ft; it is not represented',
+    ],
+  );
+});
+
+test('rejects malformed programmable rows', async () => {
+  await assert.rejects(
+    () =>
+      mapCatalog(payload({ routines: [routineRow('public', 'x', 'SELECT 1', { prokind: 'x' })] })),
+    /catalog payload\.routines\[0\]\.prokind must be "f", "p", "a", or "w"/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(payload({ routines: [routineRow('public', 'x', 'SELECT 1', { owner: null })] })),
+    /catalog payload\.routines\[0\]\.owner must be a string for a function or procedure/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          routines: [
+            routineRow('public', 'x', 'SELECT 1', {
+              privileges: [{ grantee: 'PUBLIC', privilege: 'SELECT', grantOption: false }],
+            }),
+          ],
+        }),
+      ),
+    /catalog payload\.routines\[0\]\.privileges\[0\]\.privilege must be "EXECUTE"/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          routines: [
+            routineRow('public', 'x', '', {
+              prokind: 'a',
+              definition: 'CREATE FUNCTION x() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$',
+            }),
+          ],
+        }),
+      ),
+    /catalog payload\.routines\[0\]: an aggregate or window function carries no modeled fields/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          triggers: [
+            triggerRow(
+              'public',
+              't',
+              'trg',
+              'CREATE TRIGGER trg AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.trg()',
+              { targetKind: 'rr' },
+            ),
+          ],
+        }),
+      ),
+    /catalog payload\.triggers\[0\]\.targetKind must be one relation-kind letter/,
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          rules: [
+            ruleRow('public', 't', 'r', 'CREATE RULE r AS ON INSERT TO public.t DO NOTHING;', {
+              comment: 'a\u0000b',
+            }),
+          ],
+        }),
+      ),
+    /catalog payload\.rules\[0\]\.comment must not contain a NUL character/,
+  );
+});
+
+test('re-tags a routine body with the dollar quote pg_dump would choose', async () => {
+  const read = await mapCatalog(
+    payload({
+      routines: [
+        routineRow(
+          'public',
+          'plain',
+          'CREATE OR REPLACE FUNCTION public.plain() RETURNS text LANGUAGE sql AS $outer$ SELECT 1 $outer$',
+        ),
+        routineRow(
+          'public',
+          'has_dollar',
+          `CREATE OR REPLACE FUNCTION public.has_dollar() RETURNS text LANGUAGE sql AS $outer$ SELECT '$$' $outer$`,
+        ),
+        routineRow(
+          'public',
+          'has_tag_prefix',
+          `CREATE OR REPLACE FUNCTION public.has_tag_prefix() RETURNS text LANGUAGE sql AS $outer$ SELECT '$_' $outer$`,
+        ),
+        routineRow(
+          'public',
+          'has_next_tag',
+          `CREATE OR REPLACE FUNCTION public.has_next_tag() RETURNS text LANGUAGE sql AS $outer$ SELECT '$_X' $outer$`,
+        ),
+      ],
+    }),
+  );
+
+  assert.deepEqual(read.diagnostics, []);
+  const bodies = Object.fromEntries(
+    read.model.routines!.map((routine) => [routine.name, routine.body]),
+  );
+  // pg_dump extends its opening delimiter ($_, $_X, $_XX, ...) until the body lacks it.
+  assert.deepEqual(bodies, {
+    plain: '$$ SELECT 1 $$',
+    has_dollar: `$_$ SELECT '$$' $_$`,
+    has_tag_prefix: `$_X$ SELECT '$_' $_X$`,
+    has_next_tag: `$_XX$ SELECT '$_X' $_XX$`,
+  });
+});
+
+test('maps policies with canonical names, commands, roles, and normalized expressions', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 'users')],
+      policies: [
+        policyRow('public', 'users', 'zeta', { command: 'd', permissive: false }),
+        policyRow('public', 'users', 'alpha', { command: '*', roles: ['PUBLIC'] }),
+        policyRow('public', 'users', 'select_own', {
+          command: 'r',
+          roles: ['alice', 'bob', 'alice'],
+          using: '  (id > 1)  ',
+        }),
+        policyRow('public', 'users', 'insert_one', {
+          command: 'a',
+          roles: ['PUBLIC', 'alice'],
+          withCheck: '/* comment */ (id > 0)',
+        }),
+        policyRow('public', 'users', 'update_one', {
+          command: 'w',
+          roles: ['carol'],
+          using: '-- lead\n(id > 1)',
+          withCheck: 'id > 0',
+        }),
+      ],
+    }),
+  );
+
+  const policies = read.model.tables[0]?.policies ?? [];
+  assert.deepEqual(policies, [
+    { name: 'alpha', command: 'all', permissive: true, roles: [] },
+    { name: 'insert_one', command: 'insert', permissive: true, roles: [], withCheck: '(id > 0)' },
+    {
+      name: 'select_own',
+      command: 'select',
+      permissive: true,
+      roles: ['alice', 'bob'],
+      using: '(id > 1)',
+    },
+    {
+      name: 'update_one',
+      command: 'update',
+      permissive: true,
+      roles: ['carol'],
+      using: '(id > 1)',
+      withCheck: 'id > 0',
+    },
+    { name: 'zeta', command: 'delete', permissive: false, roles: [] },
+  ]);
+  assert.equal(Object.hasOwn(policies[0]!, 'using'), false, 'absent USING leaves no key');
+  assert.equal(Object.hasOwn(policies[0]!, 'withCheck'), false, 'absent WITH CHECK leaves no key');
+  assert.deepEqual(read.diagnostics, []);
+});
+
+test('maps row-level-security flags, absent when both are false', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [
+        table('public', 'enabled', { relrowsecurity: true }),
+        table('public', 'forced_only', { relforcerowsecurity: true }),
+        table('public', 'both', { relrowsecurity: true, relforcerowsecurity: true }),
+        table('public', 'off'),
+      ],
+    }),
+  );
+
+  const byName = new Map(read.model.tables.map((entry) => [entry.name, entry]));
+  assert.deepEqual(byName.get('enabled')?.rowLevelSecurity, { enabled: true, forced: false });
+  assert.deepEqual(byName.get('forced_only')?.rowLevelSecurity, {
+    enabled: false,
+    forced: true,
+  });
+  assert.deepEqual(byName.get('both')?.rowLevelSecurity, { enabled: true, forced: true });
+  assert.equal(
+    Object.hasOwn(byName.get('off')!, 'rowLevelSecurity'),
+    false,
+    'both-false state leaves no rowLevelSecurity key',
+  );
+});
+
+test('sorts policies independently of payload order', async () => {
+  const policies = [
+    policyRow('public', 'b', 'z_policy'),
+    policyRow('public', 'a', 'm_policy'),
+    policyRow('public', 'a', 'a_policy'),
+    policyRow('public', 'b', 'a_policy', { command: 'r' }),
+  ];
+  const forward = await mapCatalog(
+    payload({ tables: [table('public', 'a'), table('public', 'b')], policies }),
+  );
+  const reversed = await mapCatalog(
+    payload({
+      tables: [table('public', 'b'), table('public', 'a')],
+      policies: [...policies].reverse(),
+    }),
+  );
+
+  assert.deepEqual(forward, reversed, 'the mapper does not depend on policy payload order');
+  assert.deepEqual(
+    forward.model.tables.map((entry) => entry.policies.map((policy) => policy.name)),
+    [
+      ['a_policy', 'm_policy'],
+      ['a_policy', 'z_policy'],
+    ],
+    'policies follow canonical name order per table',
+  );
+});
+
+test('parses a policy row on a temporary-flagged table row', async () => {
+  const read = await mapCatalog(
+    payload({
+      tables: [table('public', 't', { relpersistence: 't' })],
+      policies: [policyRow('public', 't', 'temp_policy')],
+    }),
+  );
+
+  assert.deepEqual(read.model.tables[0]?.policies, [
+    { name: 'temp_policy', command: 'all', permissive: true, roles: [] },
+  ]);
+  assert.deepEqual(read.diagnostics, [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'table public.t is temporary; persistence is not represented yet',
+    },
+  ]);
+});
+
+test('rejects policy contract drift', async () => {
+  const base = { tables: [table('public', 't')] };
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          policies: [policyRow('public', 't', 'p'), policyRow('public', 't', 'p')],
+        }),
+      ),
+    /catalog payload: duplicate policy "public\.t\.p"/,
+    'two policy rows for one name on a table',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          policies: [policyRow('public', 'missing', 'p')],
+        }),
+      ),
+    /catalog payload: policy row for "public\.missing" references an unknown table/,
+    'a policy row without its table',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          tables: [{ ...table('public', 't'), relkind: 'p' }],
+          policies: [policyRow('public', 't', 'p')],
+        }),
+      ),
+    /catalog payload: policy row for "public\.t" belongs to a partitioned relation/,
+    'a policy row for a partitioned relation',
+  );
+  await assert.rejects(
+    () =>
+      mapCatalog(
+        payload({
+          ...base,
+          policies: [policyRow('public', 't', 'p', { command: 'x' })],
+        }),
+      ),
+    /catalog payload\.policies\[0\]\.command must be "\*", "r", "a", "w", or "d"/,
+    'an unknown policy command',
+  );
+
+  const cases: readonly (readonly [string, unknown, RegExp])[] = [
+    [
+      'an unknown policy field',
+      policyRow('public', 't', 'p', { extra: true }),
+      /catalog payload\.policies\[0\] carries an unknown field "extra"/,
+    ],
+    [
+      'a missing policy name',
+      {
+        schema: 'public',
+        tableName: 't',
+        command: '*',
+        permissive: true,
+        roles: ['PUBLIC'],
+        using: null,
+        withCheck: null,
+      },
+      /catalog payload\.policies\[0\]\.policyName must be a string/,
+    ],
+    [
+      'a non-string schema',
+      policyRow('public', 't', 'p', { schema: 7 }),
+      /catalog payload\.policies\[0\]\.schema must be a string/,
+    ],
+    [
+      'a non-boolean permissive',
+      policyRow('public', 't', 'p', { permissive: 'yes' }),
+      /catalog payload\.policies\[0\]\.permissive must be a boolean/,
+    ],
+    [
+      'non-array roles',
+      policyRow('public', 't', 'p', { roles: 'PUBLIC' }),
+      /catalog payload\.policies\[0\]\.roles must be an array of strings/,
+    ],
+    [
+      'a non-string role',
+      policyRow('public', 't', 'p', { roles: ['alice', 7] }),
+      /catalog payload\.policies\[0\]\.roles must be an array of strings/,
+    ],
+    [
+      'an empty roles array',
+      policyRow('public', 't', 'p', { roles: [] }),
+      /catalog payload\.policies\[0\]\.roles must not be empty/,
+    ],
+    [
+      'an empty role name',
+      policyRow('public', 't', 'p', { roles: [''] }),
+      /catalog payload\.policies\[0\]\.roles must not carry an empty role name/,
+    ],
+    [
+      'a non-string using clause',
+      policyRow('public', 't', 'p', { using: 1 }),
+      /catalog payload\.policies\[0\]\.using must be a string or null/,
+    ],
+    [
+      'a non-string withCheck clause',
+      policyRow('public', 't', 'p', { withCheck: false }),
+      /catalog payload\.policies\[0\]\.withCheck must be a string or null/,
+    ],
+    [
+      'an empty using clause',
+      policyRow('public', 't', 'p', { using: '' }),
+      /catalog payload\.policies\[0\]\.using must be a non-empty string or null/,
+    ],
+    [
+      'an empty withCheck clause',
+      policyRow('public', 't', 'p', { withCheck: '' }),
+      /catalog payload\.policies\[0\]\.withCheck must be a non-empty string or null/,
+    ],
+    [
+      'a whitespace-only using clause',
+      policyRow('public', 't', 'p', { using: '  \n\t ' }),
+      /catalog payload\.policies\[0\]\.using must not normalize to an empty expression/,
+    ],
+    [
+      'a comment-only withCheck clause',
+      policyRow('public', 't', 'p', { withCheck: '/* nothing */' }),
+      /catalog payload\.policies\[0\]\.withCheck must not normalize to an empty expression/,
+    ],
+  ];
+  for (const [label, malformed, pattern] of cases) {
+    await assert.rejects(
+      () => mapCatalog(payload({ ...base, policies: [malformed] })),
+      pattern,
+      label,
+    );
+  }
+});
+
+/** The `CATALOG_SQL` section for `name`, sliced from its top-level `json_build_object` key. */
+function catalogSection(name: string): string {
+  const sql = catalogModule.CATALOG_SQL;
+  const marker = `\n  '${name}', COALESCE((`;
+  const start = sql.indexOf(marker);
+  assert.notEqual(start, -1, `CATALOG_SQL has no section '${name}'`);
+  const next = sql.indexOf(`\n  '`, start + marker.length);
+  return sql.slice(start, next === -1 ? sql.length : next);
+}
+
+/** The inline `NOT EXISTS` predicate a section uses to exclude extension members. */
+function extensionMemberPredicate(catalog: string, alias: string): string {
+  return (
+    `AND NOT EXISTS ( SELECT 1 FROM pg_catalog.pg_depend AS dependency ` +
+    `WHERE dependency.classid = '${catalog}'::regclass ` +
+    `AND dependency.objid = ${alias}.oid AND dependency.deptype = 'e' )`
+  );
+}
+
+test('CATALOG_SQL excludes extension members in every member section', () => {
+  const normalize = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+
+  const sections: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['tables', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['columns', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['primaryKeys', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['constraints', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['notNullConstraints', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['indexes', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['sequences', [extensionMemberPredicate('pg_class', 'sequence_relation')]],
+    ['views', [extensionMemberPredicate('pg_class', 'relation')]],
+    ['routines', [extensionMemberPredicate('pg_proc', 'proc')]],
+    [
+      'policies',
+      [
+        extensionMemberPredicate('pg_class', 'relation'),
+        extensionMemberPredicate('pg_catalog.pg_policy', 'policy'),
+      ],
+    ],
+    [
+      'triggers',
+      [
+        extensionMemberPredicate('pg_trigger', 'trigger'),
+        extensionMemberPredicate('pg_class', 'relation'),
+      ],
+    ],
+    [
+      'rules',
+      [
+        extensionMemberPredicate('pg_rewrite', 'rewrite'),
+        extensionMemberPredicate('pg_class', 'relation'),
+      ],
+    ],
+  ];
+
+  for (const [name, predicates] of sections) {
+    const section = normalize(catalogSection(name));
+    for (const predicate of predicates) {
+      assert.ok(
+        section.includes(predicate),
+        `section '${name}' is missing predicate: ${predicate}\n--- section ---\n${section}`,
+      );
+    }
+  }
+
+  const extensions = normalize(catalogSection('extensions'));
+  assert.ok(
+    !extensions.includes(`deptype = 'e'`),
+    `the extensions section must not filter extension members:\n${extensions}`,
+  );
+
+  const total = catalogModule.CATALOG_SQL.split(`deptype = 'e'`).length - 1;
+  assert.equal(total, 15, 'CATALOG_SQL must carry 15 extension-member predicates');
+});
+
+/** The `PGOPTIONS` value the child environment must always carry. */
+const expectedPgOptions = '-c search_path= -c default_transaction_read_only=on';
+
+test('runPsqlWith strips an inline URI password off argv and delivers it via PGPASSWORD', async () => {
+  let capturedArgs: readonly string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv = {};
+  const stdout = await runPsqlWith(
+    'postgresql://user:SENTINEL@host/db?sslmode=require',
+    (args, env) => {
+      capturedArgs = args;
+      capturedEnv = env;
+      return Promise.resolve({ stdout: '{"tables":[]}' });
+    },
+    {
+      PATH: '/x',
+      PGPASSWORD: 'inherited',
+      PgPassword: 'case-variant',
+      PgOptions: '-c bogus',
+      pgoptions: '-c other',
+      PGPASSFILE: '/x/pgpass',
+    },
+  );
+
+  assert.equal(stdout, '{"tables":[]}');
+  assert.deepEqual(capturedArgs, [
+    '-X',
+    '-q',
+    '-w',
+    '-tA',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-d',
+    'postgresql://user@host/db?sslmode=require',
+    '-c',
+    catalogModule.CATALOG_SQL,
+  ]);
+  const args = capturedArgs;
+  for (const arg of args) {
+    assert.equal(arg.includes('SENTINEL'), false, 'no argument carries the password');
+  }
+  assert.equal(args.join(' ').includes('SENTINEL'), false, 'the joined argv carries no password');
+  assert.equal(capturedEnv.PGPASSWORD, 'SENTINEL');
+  assert.equal(capturedEnv.PGOPTIONS, expectedPgOptions);
+  assert.equal(capturedEnv.PATH, '/x', 'other env keys are preserved');
+  assert.equal(capturedEnv.PGPASSFILE, '/x/pgpass', 'caller credential-file env is preserved');
+  assert.equal(
+    Object.hasOwn(capturedEnv, 'PgPassword'),
+    false,
+    'case-variant PGPASSWORD is removed',
+  );
+  assert.equal(Object.hasOwn(capturedEnv, 'PgOptions'), false, 'case-variant PGOPTIONS is removed');
+  assert.equal(Object.hasOwn(capturedEnv, 'pgoptions'), false, 'lowercase PGOPTIONS is removed');
+});
+
+test('runPsqlWith strips a keyword/value password off argv and delivers it via PGPASSWORD', async () => {
+  let capturedArgs: readonly string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv = {};
+  await runPsqlWith(
+    'host=h user=u password=SENTINEL dbname=db',
+    (args, env) => {
+      capturedArgs = args;
+      capturedEnv = env;
+      return Promise.resolve({ stdout: '' });
+    },
+    {},
+  );
+
+  assert.deepEqual(capturedArgs, [
+    '-X',
+    '-q',
+    '-w',
+    '-tA',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-d',
+    'host=h user=u dbname=db',
+    '-c',
+    catalogModule.CATALOG_SQL,
+  ]);
+  assert.equal(capturedArgs.join(' ').includes('SENTINEL'), false);
+  assert.equal(capturedEnv.PGPASSWORD, 'SENTINEL');
+  assert.equal(capturedEnv.PGOPTIONS, expectedPgOptions);
+});
+
+test('runPsqlWith leaves a password-free connection and inherited credential env untouched', async () => {
+  let capturedArgs: readonly string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv = {};
+  const connection = 'postgresql://user@host/db?sslmode=require';
+  await runPsqlWith(
+    connection,
+    (args, env) => {
+      capturedArgs = args;
+      capturedEnv = env;
+      return Promise.resolve({ stdout: '' });
+    },
+    { PATH: '/x', PGPASSWORD: 'inherited', PGSERVICE: 'svc' },
+  );
+
+  assert.deepEqual(capturedArgs, [
+    '-X',
+    '-q',
+    '-w',
+    '-tA',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-d',
+    connection,
+    '-c',
+    catalogModule.CATALOG_SQL,
+  ]);
+  assert.equal(capturedEnv.PGPASSWORD, 'inherited', 'an inherited PGPASSWORD is preserved');
+  assert.equal(capturedEnv.PGSERVICE, 'svc');
+  assert.equal(capturedEnv.PATH, '/x');
+  assert.equal(capturedEnv.PGOPTIONS, expectedPgOptions);
+  assert.deepEqual(capturedEnv, {
+    PATH: '/x',
+    PGPASSWORD: 'inherited',
+    PGSERVICE: 'svc',
+    PGOPTIONS: expectedPgOptions,
+  });
+});
+
+test('runPsqlWith refuses a malformed connection string before the executor runs', async () => {
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      runPsqlWith(
+        'postgresql://user:SENTINEL@host/db?password=x&',
+        () => {
+          calls += 1;
+          return Promise.resolve({ stdout: '' });
+        },
+        {},
+      ),
+    (thrown: unknown) => {
+      assert.ok(thrown instanceof Error);
+      assert.match(thrown.message, /^connection string:/);
+      assert.equal(thrown.message.includes('psql failed'), false);
+      assert.equal(thrown.message.includes('SENTINEL'), false, 'the secret is redacted');
+      assert.equal(thrown.cause, undefined, 'no cause carries the raw input');
+      return true;
+    },
+  );
+  assert.equal(calls, 0, 'the executor is never invoked');
+});
+
+test('runPsqlWith maps an executor failure to psql failed without echoing a secret', async () => {
+  const failure = Object.assign(new Error('spawn failed'), {
+    code: 2,
+    stderr: 'FATAL: no such database\n',
+  });
+  await assert.rejects(
+    () => runPsqlWith('postgresql://user:SENTINEL@host/db', () => Promise.reject(failure), {}),
+    (thrown: unknown) => {
+      assert.ok(thrown instanceof Error);
+      assert.equal(thrown.message, 'psql failed: exit 2: FATAL: no such database');
+      assert.equal(thrown.message.includes('SENTINEL'), false);
+      assert.equal(String(thrown.cause).includes('SENTINEL'), false);
+      assert.equal(thrown.cause, failure);
+      return true;
+    },
+  );
 });

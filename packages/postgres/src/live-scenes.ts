@@ -1,20 +1,33 @@
 import { isDeepStrictEqual } from 'node:util';
 
-import { diff, effectiveIdentity, effectiveSequence } from '@schemamill/core';
+import {
+  diff,
+  effectiveIdentity,
+  effectiveSequence,
+  plan,
+  serializeIndexElement,
+} from '@schemamill/core';
 import type {
   CheckConstraint,
   Column,
   CommentTarget,
   Diagnostic,
+  ExclusionConstraint,
   Extension,
   ForeignKey,
+  Grant,
   Identity,
   IdentityInput,
   Index,
+  IndexElement,
   Model,
   Plan,
+  Policy,
   PrimaryKey,
   ReadResult,
+  RowLevelSecurity,
+  Routine,
+  Rule,
   Sequence,
   SequenceDataType,
   SequenceIdentity,
@@ -23,11 +36,28 @@ import type {
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
+  UnsupportedForm,
   View,
+  ViewDependency,
+  ViewOutputColumn,
 } from '@schemamill/core';
 
-import { renderSql } from './render.ts';
+import { RenderRefusalError, renderSql } from './render.ts';
+import type { RenderOptions } from './render.ts';
+
+/** The one display/join rule for index elements: plain columns and `{"expression": …}` text. */
+function joinIndexElements(elements: readonly IndexElement[], separator = ','): string {
+  return elements.map(serializeIndexElement).join(separator);
+}
+
+/** The `schema.name` a refused step names when its target is a table; undefined otherwise. */
+function refusedTableName(
+  step: Extract<Step, { kind: 'refuse-unsupported-form' }>,
+): string | undefined {
+  return 'kind' in step.identity ? undefined : `${step.identity.schema}.${step.identity.name}`;
+}
 
 /**
  * Scenes for the live-PostgreSQL harness (`live-pg.test.ts`).
@@ -69,13 +99,13 @@ import { renderSql } from './render.ts';
  *
  * The constraint and index scenes cover this slice's shapes: named and unnamed primary-key,
  * unique, foreign-key, and check constraints on a new table (`constraint-create`), a plain and
- * a unique standalone
- * index beside a partial and an expression index the model cannot declare (`index-create`),
+ * a unique standalone index beside a partial and an expression index that now round-trip through
+ * the model (`index-create`),
  * a multi-group migration whose standalone `CREATE INDEX CONCURRENTLY` sits between
  * transactional steps (`index-concurrently`), a target whose unnamed single-column,
  * multi-column, and concurrent indexes are server-named on apply and canonicalized back to
  * unnamed on import (`unnamed-index-round-trip`), and a non-public-schema index drop whose
- * schema qualification is real only because the scene's setup SQL creates the `app` schema
+ * schema qualification is real because the model build creates the `app` schema
  * (`non-public-index-drop`).
  *
  * The constraint-attribute scenes cover the PostgreSQL 18 shapes: enforcement and deferrability
@@ -89,8 +119,9 @@ import { renderSql } from './render.ts';
  * `introspection-flags-constraints-18`.
  *
  * The introspection scenes are the tracer bullet for the `CatalogReader` seam:
- * `introspection-tracer` builds two raw schemas beside `public` and a model exercising the
- * covered catalog surface — quoted and mixed-case identifiers, a composite primary key
+ * `introspection-tracer` builds two non-public schemas beside `public` as modeled table schemas
+ * created by the build, and a model exercising the covered catalog surface — quoted and
+ * mixed-case identifiers, a composite primary key
  * declared out of name order, an unnamed conventional `<table>_pkey` beside an explicitly
  * named one, a spread of type spellings, and a column the baseline declares and the target
  * drops so the migrated database physically holds the `attisdropped` row the read must filter —
@@ -98,17 +129,23 @@ import { renderSql } from './render.ts';
  * same for the covered index surface — a constraint-backed primary-key index the read must
  * consume through `conindid`, a named index, two unnamed indexes whose tie order is the
  * stored-name order, a standalone unique index, and an unnamed index whose generated name
- * exceeds the 63-byte limit and strips only in its server form; `introspection-sequences-identity`
+ * exceeds the 63-byte limit and strips only in its server form; `introspection-index-family`
+ * does the same for the partial, expression, covering, and unnamed index family; `introspection-sequences-identity`
  * does the same for the covered sequence and identity surface — a standalone sequence with
  * non-default options including the bigint bound, an owned sequence behind a `nextval` default,
  * and both identity generation modes, the `ALWAYS` one with non-default options and a custom
  * `SEQUENCE NAME`; `column-attributes` is the
  * attribute round trip on PostgreSQL 16 or newer — defaults, a system and a user collation,
  * storage, compression, and persistence — with the physical catalog state pinned so a
- * renderer omission cannot hide behind the two dumps agreeing; `introspection-flags` pins the
+ * renderer omission cannot hide behind the two dumps agreeing; `statistics-targets` does the
+ * same for column statistics targets from PostgreSQL 13 up — a stated target, the server
+ * default, the `-1` reset, target `0`, and both type-change shapes — with the NULL default of
+ * PostgreSQL 18 normalized to `-1` in the physical check so one scene spans both server paths;
+ * `introspection-flags` pins the
  * exact deferred-state diagnostics the read still reports (generation, the partitioned-table
- * skip, and the invalid, expression, partial, and `INCLUDE` index skips)
- * while the covered states read back instead of flagging; and
+ * skip, and the invalid-index skip)
+ * while the covered states — expression, partial, and `INCLUDE` indexes among them — read back
+ * instead of flagging; and
  * `introspection-flags-nulls-not-distinct` pins the `NULLS NOT DISTINCT` skip gated on
  * PostgreSQL 15 or newer.
  *
@@ -141,8 +178,8 @@ import { renderSql } from './render.ts';
  * materialized. Its `crossImportChecks` compare the applied database's import with the target
  * database's import — both produced by the same server from its own dumps — so no
  * `pg_get_viewdef` spelling is pinned and a PostgreSQL 16-authored definition cannot fail a
- * PostgreSQL 18 run. The target build adds a unique index on the materialized view through raw
- * SQL, which the import must skip by name because a materialized view is not a table.
+ * PostgreSQL 18 run. The target model carries a unique index on the materialized view, so the
+ * migration creates it with the matview as its owner and both dumps import it.
  *
  * `comment-introspection` is the five-family comment read's server-derived equality evidence:
  * the table (with a changed special-character comment), a column comment changed and another
@@ -151,10 +188,9 @@ import { renderSql } from './render.ts';
  * structure is otherwise identical, so the plan carries comment steps only. `matches-import`
  * compares the catalog read with the applied dump's import, the catalog checks pin the stored
  * text and the `check_option=local` reloption on both sides, and the plan check proves a
- * comment-only change never rebuilds a view. `comment-round-trip` still declares no
- * `introspection` assertion: its target also carries constraint and index comments, which
- * catalog introspection does not read until slice 2 (#146 follow-up), so a comment-carrying
- * model is intentionally not what it returns.
+ * comment-only change never rebuilds a view. `comment-round-trip` declares the same
+ * `matches-import` assertion now that slice 2 (#146 follow-up) reads constraint and index
+ * comments too, so the whole comment-carrying model must come back from the catalog.
  *
  * The comment scene carries `comment` through every modeled family: the table (with a changed
  * special-character comment), columns (changed, removed, added), sequences (changed, removed),
@@ -175,17 +211,18 @@ import { renderSql } from './render.ts';
  * create the target-only `hs2` — so the scene needs no `setupSql`. Its plan check pins the
  * global phase order — the schema create, the extension create, then the two terminal comments,
  * then the move and the drop — and its catalog checks pin `extnamespace` through `pg_namespace`
- * and the comment through `obj_description(oid, 'pg_extension')`. It declares no `introspection`
- * assertion either: the catalog reader returns `extensions: []` until the follow-up, so a model
- * carrying extensions is intentionally not what it returns.
+ * and the comment through `obj_description(oid, 'pg_extension')`. Its `introspection` assertion is
+ * `matches-import`: the catalog read returns the target's extensions and excludes built-in
+ * `plpgsql` by the OID rule.
  *
  * The export scene is the apply-to-a-fresh-database probe: `export-round-trip` has an empty
  * baseline and no `setupSql` or `targetExtraSql`, so its baseline build is empty and both the
- * target build and the migration are exactly `renderSql(plan(empty, target))` — the DDL
- * `schemamill export --format ddl` prints. Both non-public schemas, including a quoted
- * mixed-case name, hold at least two tables, and one schema also hosts a sequence, a view, and
- * the scene's comments, so the database that starts with only `public` can only reach the
- * target through the export's own `CREATE SCHEMA` steps.
+ * target build and the migration are exactly `renderSql(plan(empty, target))`. The CLI Export
+ * artifact prefixes that SQL with a generated DDL banner; this scene replays the rendered SQL
+ * without the banner, whose importability is pinned in the CLI tests. Both non-public schemas,
+ * including a quoted mixed-case name, hold at least two tables, and one schema also hosts a
+ * sequence, a view, and the scene's comments, so the database that starts with only `public` can
+ * only reach the target through the export's own `CREATE SCHEMA` steps.
  *
  * Every primary-key column is marked `NOT NULL`, as a real `pg_dump` reports it: PostgreSQL
  * sets `attnotnull` when it creates a primary key, and dropping the key leaves the attribute
@@ -213,7 +250,17 @@ interface TableParts {
   foreignKeys?: readonly ForeignKey[];
   uniqueConstraints?: readonly UniqueConstraint[];
   checkConstraints?: readonly CheckConstraint[];
+  exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
+  rowLevelSecurity?: RowLevelSecurity;
+  storageParameters?: Readonly<Record<string, string>>;
+  owner?: string;
+  privileges?: readonly Grant[];
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
 }
 
 /** A table with the given identity: empty unless parts are supplied. */
@@ -227,7 +274,19 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   foreignKeys: parts.foreignKeys ?? [],
   uniqueConstraints: parts.uniqueConstraints ?? [],
   checkConstraints: parts.checkConstraints ?? [],
+  ...(parts.exclusionConstraints === undefined
+    ? {}
+    : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
+  ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
+  ...(parts.storageParameters === undefined ? {} : { storageParameters: parts.storageParameters }),
+  ...(parts.owner === undefined ? {} : { owner: parts.owner }),
+  ...(parts.privileges === undefined ? {} : { privileges: parts.privileges }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
 });
 
 /** A foreign key on `columns`: unnamed with no referenced columns unless overridden. */
@@ -288,6 +347,63 @@ const view = (name: string, fields: Partial<Omit<View, 'name'>> = {}): View => (
   ...fields,
 });
 
+/** A routine named `name`: a public SQL function with an empty argument list unless overridden. */
+const routine = (name: string, fields: Partial<Omit<Routine, 'name'>> = {}): Routine => ({
+  schema: 'public',
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A trigger on `tableName` named `name`: AFTER INSERT, statement level, unless overridden. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fn: TableIdentity,
+  fields: Partial<Omit<Trigger, 'table' | 'name' | 'function'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: fn,
+  ...fields,
+});
+
+/** A rule on `tableName` named `name`: a DO INSTEAD NOTHING insert rule unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'insert',
+  ...fields,
+});
+
+/** A model of `base` with the given programmable arrays appended. */
+const withProgrammable = (
+  base: Model,
+  parts: {
+    readonly routines?: readonly Routine[];
+    readonly triggers?: readonly Trigger[];
+    readonly rules?: readonly Rule[];
+  },
+): Model => ({
+  ...base,
+  ...(parts.routines === undefined ? {} : { routines: parts.routines }),
+  ...(parts.triggers === undefined ? {} : { triggers: parts.triggers }),
+  ...(parts.rules === undefined ? {} : { rules: parts.rules }),
+});
+
 /** The owner link for a sequence: `tableName.columnName`, `public` unless overridden. */
 const sequenceOwner = (
   tableName: string,
@@ -310,11 +426,20 @@ const identityColumn = (
   fields: Partial<IdentityInput> = {},
 ): Identity => effectiveIdentity(dataType, { generated: 'always', ...fields });
 
-/** One catalog fact: `sql` is read with `psql -tA` and compared exactly to `expected`. */
+/**
+ * One catalog fact: `sql` is read with `psql -tA` and compared exactly to `expected`.
+ *
+ * A check may instead capture its scalar result with `captureAs` and no `expected`, so a later
+ * check on the same scene can compare against the earlier value through an `expected` callback.
+ * The captured value lives in the harness, not in the database, so nothing is written to either
+ * database and the dumps and imports stay untouched. This is how a before/after catalog identity
+ * (a `pg_policy.oid`, say) is proved across the two phases of one live scene.
+ */
 export interface SceneCheck {
   readonly description: string;
   readonly sql: string;
-  readonly expected: string;
+  readonly expected?: string | ((captured: ReadonlyMap<string, string>) => string);
+  readonly captureAs?: string;
 }
 
 /**
@@ -327,11 +452,19 @@ export interface SceneCheck {
  * `serverMajor` is the major of the server the harness applies the SQL to. A check that
  * renders the plan passes it through as `renderSql`'s `targetVersion`, so the probe sees the
  * same SQL the server will, and a synthesized form the server cannot accept refuses here
- * rather than on apply.
+ * rather than on apply. The optional fourth argument carries the full render options — the
+ * server major, the scene's baseline, and its target model — so a refusal scene can render with
+ * the same occupancy guard and declarations the harness applies to its migration. A twin that
+ * deliberately differs from the scene target must pass its own model explicitly.
  */
 export interface ScenePlanCheck {
   readonly description: string;
-  readonly failure: (steps: readonly Step[], plan: Plan, serverMajor: number) => string | undefined;
+  readonly failure: (
+    steps: readonly Step[],
+    plan: Plan,
+    serverMajor: number,
+    options?: RenderOptions,
+  ) => string | undefined;
 }
 
 /**
@@ -378,6 +511,30 @@ export type SceneIntrospection =
   | { readonly assert: 'matches-import' }
   | { readonly assert: 'flags'; readonly expected: readonly Diagnostic[] };
 
+/**
+ * A fact a scene deliberately excludes from `matches-import`: the catalog reports typed view
+ * output columns and dependency facts that a dump import cannot reproduce ([#71](https://github.com/osama784/schemamill/issues/71)), routine owners and ACLs that a
+ * `--no-owner --no-privileges` dump does not carry, and policy role order that a `pg_dump`
+ * round trip cannot reproduce — the catalog reports `polroles` order while `pg_dump` emits the
+ * `TO` list through an unordered `pg_roles` subquery. Both sides are normalized before the
+ * deep-equality, so no parity is claimed for the named facts; for `policy.roleOrder` both sides'
+ * policy role lists are sorted first, so role membership is still compared and only order is
+ * excluded.
+ */
+export type IntrospectionIgnore =
+  'view.columns' | 'view.dependsOn' | 'routine.owner' | 'routine.privileges' | 'policy.roleOrder';
+
+/**
+ * A refused source form a scene expects a dump to preserve on both sides of the round trip.
+ * `form` and `detail` are pinned exactly; `position` is deliberately omitted because `pg_dump`
+ * deparses the statement at a different source position on each server major.
+ */
+export type ExpectedUnsupportedForm = {
+  readonly table: string;
+  readonly form: UnsupportedForm['form'];
+  readonly detail: string;
+};
+
 /** One scene of the live-PostgreSQL harness. */
 export interface LiveScene {
   /** Stable scene name; the harness derives its database names from it. */
@@ -404,9 +561,15 @@ export interface LiveScene {
    */
   readonly setupSql?: string;
   /**
-   * Raw SQL appended to the target database's build, for objects the model cannot declare,
-   * such as a partial or expression index. The plan, built from the model, never renders them;
-   * the target dump carries them, and the scene's `importChecks` pin the skip that names them.
+   * `pg_dump` flags for this scene's dumps. Absent means the corpus default
+   * `--schema-only --no-owner --no-privileges`; a privilege scene passes `['--schema-only']` so
+   * owners and ACLs are dumped and imported. The harness applies the same flags to both sides.
+   */
+  readonly dumpArgs?: readonly string[];
+  /**
+   * Raw SQL appended to the target database's build, for objects the model cannot declare.
+   * The plan, built from the model, never renders them; the target dump carries them, and the
+   * scene's `importChecks` pin whatever diagnostic names them.
    */
   readonly targetExtraSql?: string;
   /** Catalog facts to assert after the baseline build, before the migration. */
@@ -428,11 +591,29 @@ export interface LiveScene {
    */
   readonly crossImportChecks?: readonly SceneCrossImportCheck[];
   /**
+   * Refusal markers both dumps must carry. Each is pinned on both imports by table, form, and
+   * detail (never by position), then removed from both models before the final diff: an identical
+   * marker on both sides is refusal evidence, not a semantic change. The importer's refusal and
+   * the plan/render refusal checks stay untouched.
+   */
+  readonly expectedUnsupportedForms?: readonly ExpectedUnsupportedForm[];
+  /**
    * Live-introspection facts: when present, the harness reads the migrated database through
    * `catalogReader` — consumed as `CatalogReader<string, Model, Diagnostic>` — after the
    * imports and asserts the scene's claim.
    */
   readonly introspection?: SceneIntrospection;
+  /**
+   * Catalog facts this scene deliberately excludes from `matches-import` parity: typed view
+   * output columns and dependency facts a dump import cannot reproduce, routine owners and ACLs
+   * a `--no-owner --no-privileges` dump does not carry, and policy role order a `pg_dump` round
+   * trip cannot reproduce (`polroles` order versus the dump's unordered `pg_roles` subquery). The
+   * named facts are normalized out of both models before the deep-equality; for
+   * `policy.roleOrder` the role lists are sorted so membership is still compared. A scene that
+   * declares an ignore therefore makes no parity claim for that fact; it does not weaken any
+   * other check.
+   */
+  readonly introspectionIgnore?: readonly IntrospectionIgnore[];
 }
 
 /** `public` tables in name order, or the empty string when there are none. */
@@ -558,6 +739,18 @@ const compressionModesOf = (tableName: string, schema = 'public'): string =>
   ` where attribute.attrelid = '${schema}.${tableName}'::regclass` +
   ' and attribute.attnum > 0 and not attribute.attisdropped';
 
+/**
+ * One table's physical statistics targets, in attribute order, each as `name|target`: the
+ * `pg_attribute.attstattarget` value, with PostgreSQL 18's SQL NULL normalized to `-1` so one
+ * expectation pins the default on every server from 13 through 18. A stated target — including
+ * `0` — is read verbatim, so this is the physical check a renderer omission cannot hide behind.
+ */
+const statisticsOf = (tableName: string, schema = 'public'): string =>
+  `select string_agg(attribute.attname || '|' || coalesce(attribute.attstattarget, -1)::text, ' ' order by attribute.attnum)` +
+  ' from pg_catalog.pg_attribute AS attribute' +
+  ` where attribute.attrelid = '${schema}.${tableName}'::regclass` +
+  ' and attribute.attnum > 0 and not attribute.attisdropped';
+
 /** One table's `pg_class.relpersistence` letter: `p`, `u`, or `t`. */
 const relPersistenceOf = (tableName: string, schema = 'public'): string =>
   `select relpersistence::text from pg_class where oid = '${schema}.${tableName}'::regclass`;
@@ -574,6 +767,27 @@ const relIsPopulated = (relationName: string, schema = 'public'): string =>
 const relOptionsOf = (relationName: string, schema = 'public'): string =>
   `select array_to_string(reloptions, ',') from pg_class` +
   ` where oid = '${schema}.${relationName}'::regclass`;
+
+/**
+ * One table's policies, in name order, each as
+ * `name|polcmd|permissive|public-roles|has-using|has-with-check`. `polcmd` is `"char"` and is
+ * cast explicitly; every boolean renders as a stable `t`/`f`, so the check is portable across
+ * server versions. The clause flags and the PUBLIC-role check pin the catalog facts without
+ * depending on a server version's exact `pg_get_expr` deparse spelling.
+ */
+const policyFactsOf = (tableName: string, schema = 'public'): string =>
+  `select coalesce(string_agg(polname || '|' || polcmd::text || '|' ||` +
+  ` case when polpermissive then 't' else 'f' end || '|' ||` +
+  ` case when polroles = '{0}'::oid[] then 't' else 'f' end || '|' ||` +
+  ` case when polqual is not null then 't' else 'f' end || '|' ||` +
+  ` case when polwithcheck is not null then 't' else 'f' end, ',' order by polname), '')` +
+  ` from pg_catalog.pg_policy where polrelid = '${schema}.${tableName}'::regclass`;
+
+/** One table's `pg_class` row-security flags as `relrowsecurity|relforcerowsecurity`, each `t`/`f`. */
+const rowSecurityFlagsOf = (tableName: string, schema = 'public'): string =>
+  `select case when relrowsecurity then 't' else 'f' end || '|' ||` +
+  ` case when relforcerowsecurity then 't' else 'f' end from pg_class` +
+  ` where oid = '${schema}.${tableName}'::regclass`;
 
 /** Whether the relation named `name` exists, as `t` or `f`: no cast failure for an absent object. */
 const relationExists = (name: string, schema = 'public'): string =>
@@ -2777,7 +2991,10 @@ const sequenceToIdentityScene = (): LiveScene => {
  * imports back with the constraints intact: `pg_constraint` spot-checks the conventional names
  * PostgreSQL assigned, and the import check proves those names came back unnamed, the
  * constraint-backed indexes are not modeled as standalone `Index` entries, and the known miss
- * of the best-effort check formula (`EXTRACT(epoch FROM …)`) keeps its server name.
+ * of the best-effort check formula (`EXTRACT(epoch FROM …)`) keeps its server name. The other
+ * multi-column check is explicitly named: the lexical scan predicts `accounts_check` for it
+ * and for the formula miss, and two unnamed claims on one name are refused before render
+ * because the server's collision suffix cannot be predicted offline.
  *
  * PostgreSQL 14 changed `EXTRACT` to numeric and added reverse compilation; PostgreSQL 13
  * returns `double precision` and deparses as `date_part('epoch'::text, …)`, so this
@@ -2802,7 +3019,12 @@ const constraintCreateScene = (): LiveScene => {
     ],
     checkConstraints: [
       { name: 'accounts_age_check', expression: 'age >= 0' },
-      { expression: 'age >= 0 AND char_length(name) > 0' },
+      // The best-effort check-name scan predicts `accounts_check` for this expression and for
+      // the EXTRACT one below, whose name it misreads. Two unnamed claims on one predicted
+      // name are refused before render, since the server's collision suffix is not knowable
+      // offline; give this check a distinct explicit name so only the formula miss stays
+      // unnamed and keeps its live round-trip evidence.
+      { name: 'accounts_age_name_check', expression: 'age >= 0 AND char_length(name) > 0' },
       { expression: 'char_length(email) > 0' },
       { expression: 'EXTRACT(epoch FROM created_at) = 0' },
     ],
@@ -2861,7 +3083,7 @@ const constraintCreateScene = (): LiveScene => {
             .map((constraint) => `${constraint.name ?? '<unnamed>'}:${constraint.expression}`)
             .join(' ');
           const expectedChecks =
-            '<unnamed>:((age >= 0) AND(char_length(name) > 0))' +
+            'accounts_age_name_check:((age >= 0) AND(char_length(name) > 0))' +
             ' accounts_created_at_check:(EXTRACT(epoch FROM created_at) =(0)::numeric)' +
             ' <unnamed>:(age >= 0) <unnamed>:(char_length(email) > 0)';
           if (checks !== expectedChecks) return `check constraints: ${checks}`;
@@ -2887,10 +3109,10 @@ const constraintCreateScene = (): LiveScene => {
         expected: 'accounts_email_key,accounts_tenant_name_key',
       },
       {
-        description: 'check constraint names, assigned by PostgreSQL',
+        description: 'check constraint names, assigned by PostgreSQL or stated by the model',
         sql: constraintNames('accounts', 'c'),
         expected:
-          'accounts_age_check,accounts_check,accounts_created_at_check,accounts_email_check',
+          'accounts_age_check,accounts_age_name_check,accounts_created_at_check,accounts_email_check',
       },
       {
         description: 'the unnamed primary-key definition',
@@ -2918,8 +3140,8 @@ const constraintCreateScene = (): LiveScene => {
         expected: 'CHECK ((char_length(email) > 0))',
       },
       {
-        description: 'the unnamed multi-column check definition',
-        sql: constraintDef('accounts_check'),
+        description: 'the explicitly named multi-column check definition',
+        sql: constraintDef('accounts_age_name_check'),
         expected: 'CHECK (((age >= 0) AND (char_length(name) > 0)))',
       },
       {
@@ -3242,7 +3464,7 @@ const introspectionConstraintsScene = (): LiveScene => {
                 .map(
                   (index) =>
                     `${index.name ?? '<unnamed>'}:${index.unique ? 'unique' : 'plain'}:` +
-                    `${index.columns.join(',')}`,
+                    `${joinIndexElements(index.columns)}`,
                 )
                 .join(';');
               const foreign = found.foreignKeys
@@ -3473,22 +3695,31 @@ const constraintAttributesScene = (): LiveScene => {
 /**
  * The generated-not-null-name round trip: a target adding a not-null fact to a previously
  * nullable column, so the migration's `SET NOT NULL` gives PostgreSQL 18 the generated name
- * `t_c_not_null`. Raw target SQL comments that constraint, which keeps the name in the target
- * dump — pg_dump suppresses a generated name only when the constraint carries no comment —
- * while the migrated database's dump suppresses it, so the empty diff is load-bearing on the
- * import's formula strip, which reads the generated name back as unnamed. The comment itself
- * cannot be attached to a not-null fact the model does not carry: its `COMMENT ON CONSTRAINT`
- * takes the named not-null deferral flag, which the target import pins while still stripping
- * the generated name. The probes pin the catalog behavior of `DROP NOT NULL` and `SET NOT NULL`
- * on the baseline-built not-null fact of `d`, and the catalog checks pin the generated names
- * and the not-null definition.
+ * `t_c_not_null`. The target carries the not-null comment on that column, so both the target
+ * build and the migration emit `COMMENT ON CONSTRAINT t_c_not_null` through the synthesized
+ * name. pg_dump keeps a generated name only when its constraint is commented, so both dumps
+ * carry the name; the importer still strips the formula to an unnamed not-null fact and stores
+ * the text as `notNullComment`. Both dumps therefore import the same model - the comment lives
+ * on the column, not on the retained name - and the empty diff is load-bearing on that strip.
+ * The plan checks pin the name-free `alter-column` step and its following `comment` step, the
+ * import checks pin retention without the old deferral flag on both sides, and `matches-import`
+ * proves the catalog read - now projecting `obj_description` for `contype='n'` - is congruent.
+ * Acceptance: all not-null-constraint comment coverage lives in this PostgreSQL 18 scene,
+ * because a generated not-null name is a PostgreSQL 18 shape and no per-case version gate
+ * exists; `comment-round-trip` stays PostgreSQL 13-floored and carries no not-null comment.
+ * The probes pin the catalog behavior of `DROP NOT NULL` and `SET NOT NULL` on the
+ * baseline-built not-null fact of `d`, and the catalog checks pin the generated names and the
+ * not-null definition.
  */
 const notNullConstraintNamesScene = (): LiveScene => {
+  // The comment is modeled on the target column, not added as raw SQL: only a modeled comment
+  // produces a `comment` step in the migration and a `notNullComment` in the imported dumps.
+  const notNullComment = 'a comment keeps the generated name in the dump';
   const baseline = table('t', {
     columns: [column('c'), column('d', { notNull: true })],
   });
   const target = table('t', {
-    columns: [column('c', { notNull: true }), column('d', { notNull: true })],
+    columns: [column('c', { notNull: true, notNullComment }), column('d', { notNull: true })],
   });
   // `DROP NOT NULL` must remove the column's `contype = 'n'` row (PostgreSQL 18 records
   // not-null constraints in `pg_constraint`); the row is looked up by the column's attnum, so
@@ -3529,19 +3760,43 @@ const notNullConstraintNamesScene = (): LiveScene => {
     minServerMajor: 18,
     baseline: model(baseline),
     target: model(target),
-    targetExtraSql:
-      "COMMENT ON CONSTRAINT t_c_not_null ON public.t IS 'a comment keeps the generated name in the dump';",
     planChecks: [
       {
         description: 'the added not-null fact is one name-free alter-column step',
         failure: (steps) => {
-          if (steps.length !== 1) return `steps: ${steps.map((step) => step.kind).join(',')}`;
+          if (steps.length !== 2) return `steps: ${steps.map((step) => step.kind).join(',')}`;
           const step = steps[0]!;
           if (step.kind !== 'alter-column') return `step kind: ${step.kind}`;
+          const asText = (value: unknown): string => {
+            if (value === undefined) return 'undefined';
+            if (
+              typeof value === 'string' ||
+              typeof value === 'number' ||
+              typeof value === 'bigint' ||
+              typeof value === 'boolean'
+            ) {
+              return String(value);
+            }
+            return JSON.stringify(value);
+          };
           const fields = step.fields
-            .map((field) => `${field.field}:${String(field.before)}:${String(field.after)}`)
+            .map((field) => `${field.field}:${asText(field.before)}:${asText(field.after)}`)
             .join(',');
           return fields === 'notNull:false:true' ? undefined : `fields: ${fields}`;
+        },
+      },
+      {
+        description: 'the not-null comment is one terminal step naming the synthesized constraint',
+        failure: (steps, migration, serverMajor) => {
+          const step = steps[1]!;
+          if (step.kind !== 'comment') return `step 2 kind: ${step.kind}`;
+          if (step.target.kind !== 'not-null') return `target kind: ${step.target.kind}`;
+          const identity = `${step.target.table.schema}.${step.target.table.name}.${step.target.column.name}`;
+          if (identity !== 'public.t.c') return `target: ${identity}`;
+          if (step.text !== notNullComment) return `text: ${String(step.text)}`;
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const expected = `COMMENT ON CONSTRAINT t_c_not_null ON public.t IS '${notNullComment}';`;
+          return sql.includes(expected) ? undefined : `sql: ${JSON.stringify(sql)}`;
         },
       },
     ],
@@ -3566,39 +3821,30 @@ const notNullConstraintNamesScene = (): LiveScene => {
     importChecks: [
       {
         description:
-          'both dumps import the columns as unnamed not-null facts; the target carries the comment flag',
+          'both dumps import unnamed not-null facts with the comment retained on c and no flag',
         failure: (imported, source) => {
           const t = imported.model.tables.find((candidate) => candidate.name === 't');
           if (t === undefined) return 't is not imported';
           const facts = t.columns
             .map(
-              (column) => `${column.name}:${String(column.notNull)}:${String(column.notNullName)}`,
+              (column) =>
+                `${column.name}:${String(column.notNull)}:${String(column.notNullName)}:${String(
+                  column.notNullComment,
+                )}`,
             )
             .join(' ');
-          if (facts !== 'c:true:undefined d:true:undefined') return `columns: ${facts}`;
+          const expected = `c:true:undefined:${notNullComment} d:true:undefined:undefined`;
+          if (facts !== expected) return `columns: ${facts}`;
           const comments = imported.diagnostics.filter(
             (diagnostic) =>
               diagnostic.message.startsWith('dropped comment') ||
               diagnostic.message.startsWith('skipped COMMENT ON'),
           );
-          if (source === 'applied') {
-            return comments.length === 0
-              ? undefined
-              : `the migrated database's dump carries comments: ${comments
-                  .map((diagnostic) => diagnostic.message)
-                  .join('; ')}`;
-          }
-          const shape = comments
-            .map((diagnostic) =>
-              diagnostic.kind === 'error'
-                ? `error:${diagnostic.code}:${diagnostic.message}`
-                : `${diagnostic.kind}:${diagnostic.code}:${diagnostic.object}:${diagnostic.message}`,
-            )
-            .join('; ');
-          const expected =
-            'flag:unsupported-attribute:public.t.t_c_not_null:' +
-            'dropped comment on a not-null constraint from public.t.t_c_not_null';
-          return shape === expected ? undefined : `comment diagnostics: ${shape}`;
+          return comments.length === 0
+            ? undefined
+            : `the ${source} dump carries comment diagnostics: ${comments
+                .map((diagnostic) => diagnostic.message)
+                .join('; ')}`;
         },
       },
     ],
@@ -3755,10 +4001,109 @@ const enforcementInPlaceScene = (): LiveScene => {
 };
 
 /**
- * The standalone-index round trip: a target adding a plain and a unique index, plus raw target
- * SQL declaring a partial and an expression index the model cannot represent. The plan renders
- * only the two modeled indexes; the target dump carries all four, and the import skips the two
- * unmodelable ones whole and by name, so the migrated and target imports still agree exactly.
+ * The exclusion-constraint round trip: a target adding a named constraint with a non-default
+ * operator class and its own comment, plus an unnamed one whose generated `_excl` name must strip
+ * back to unnamed. `pg_trgm` supplies the `gist_trgm_ops` operator class on every server the suite
+ * runs (the PostgreSQL 13 floor included), and `btree_gist` supplies the default GiST `=` operator
+ * class the plain-integer exclusion needs. Both imports must model the canonical element text
+ * identically to the catalog read; any new skip fails the scene.
+ */
+const exclusionConstraintRoundTripScene = (): LiveScene => {
+  const columns = [
+    column('note', { notNull: true }),
+    column('a', { type: 'integer', notNull: true }),
+  ];
+  const baseline = table('reservations', { columns });
+  const target = table('reservations', {
+    columns,
+    exclusionConstraints: [
+      {
+        name: 'res_no_similar',
+        elements: 'note gist_trgm_ops WITH %',
+        comment: 'no similar notes',
+      },
+      { elements: 'a WITH =' },
+    ],
+  });
+
+  return {
+    name: 'exclusion-constraint-round-trip',
+    baseline: model(baseline),
+    target: model(target),
+    setupSql: [
+      'CREATE EXTENSION IF NOT EXISTS pg_trgm;',
+      'CREATE EXTENSION IF NOT EXISTS btree_gist;',
+    ].join('\n'),
+    baselineChecks: [
+      {
+        description: 'baseline reservations has no exclusion constraint',
+        sql: "select count(*) from pg_constraint where contype = 'x' and conrelid = 'public.reservations'::regclass",
+        expected: '0',
+      },
+    ],
+    planChecks: [
+      {
+        description: 'the plan adds two exclusion constraints and one comment',
+        failure: (steps) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          return kinds === 'add-exclusion-constraint,add-exclusion-constraint,comment'
+            ? undefined
+            : `unexpected steps: ${kinds}`;
+        },
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both imports model both exclusion constraints and carry the own comment',
+        failure: (imported) => {
+          const table = imported.model.tables.find(
+            (candidate) => candidate.name === 'reservations',
+          );
+          if (table === undefined) return 'reservations is not imported';
+          const exclusions = table.exclusionConstraints ?? [];
+          if (exclusions.length !== 2) return `modeled exclusions: ${exclusions.length}`;
+          const opclass = exclusions.find((entry) => entry.elements.includes('gist_trgm_ops'));
+          if (opclass === undefined) return 'the non-default operator class was not modeled';
+          if (opclass.name !== 'res_no_similar' || opclass.comment !== 'no similar notes') {
+            return `the named constraint lost its name or comment: ${JSON.stringify(opclass)}`;
+          }
+          const unnamed = exclusions.find((entry) => entry.name === undefined);
+          if (unnamed === undefined || !unnamed.elements.includes('a WITH =')) {
+            return 'the generated exclusion name was not stripped back to unnamed';
+          }
+          const skips = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'skip' && diagnostic.message.includes('exclusion constraint'),
+          );
+          return skips.length === 0
+            ? undefined
+            : `new exclusion skip: ${skips.map((diagnostic) => diagnostic.message).join(',')}`;
+        },
+      },
+    ],
+    checks: [
+      { description: 'tables', sql: TABLES, expected: 'reservations' },
+      {
+        description: 'the two exclusion constraints are physically present',
+        sql: "select string_agg(conname, ',' order by conname) from pg_constraint where contype = 'x' and conrelid = 'public.reservations'::regclass",
+        expected: 'res_no_similar,reservations_a_excl',
+      },
+      {
+        description: 'the constraint comment is on pg_constraint',
+        sql: "select obj_description((select oid from pg_constraint where conname = 'res_no_similar' and conrelid = 'public.reservations'::regclass), 'pg_constraint')",
+        expected: 'no similar notes',
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * The standalone-index round trip: a target adding a plain, a unique, a partial, and an expression
+ * index. The plan renders all four, both databases build them, and both imports model their
+ * shapes — the conventional plain and unique names canonicalize back to unnamed while the partial
+ * and expression indexes keep their names and carry their `WHERE` and expression text — so the
+ * migrated and target imports agree exactly with no skip.
  */
 const indexCreateScene = (): LiveScene => {
   const accounts = table('accounts', {
@@ -3776,6 +4121,8 @@ const indexCreateScene = (): LiveScene => {
     indexes: [
       { name: 'accounts_age_idx', unique: false, columns: ['age'] },
       { name: 'accounts_email_idx', unique: true, columns: ['email'] },
+      { name: 'accounts_partial_idx', unique: false, columns: ['age'], where: '(age >= 18)' },
+      { name: 'accounts_lower_name_idx', unique: false, columns: [{ expression: 'lower(name)' }] },
     ],
   });
 
@@ -3783,9 +4130,6 @@ const indexCreateScene = (): LiveScene => {
     name: 'index-create',
     baseline: model(accounts),
     target: model(target),
-    targetExtraSql:
-      'CREATE INDEX accounts_partial_idx ON public.accounts USING btree (age) WHERE (age >= 18);\n' +
-      'CREATE INDEX accounts_lower_name_idx ON public.accounts USING btree (lower(name));',
     baselineChecks: [
       {
         description: 'baseline accounts has only its primary-key index',
@@ -3795,14 +4139,17 @@ const indexCreateScene = (): LiveScene => {
     ],
     planChecks: [
       {
-        description: 'the plan renders only the two modeled indexes',
+        description: 'the plan renders all four modeled indexes',
         failure: (steps) => {
           const kinds = steps.map((step) => step.kind).join(',');
-          if (kinds !== 'create-index,create-index') return `unexpected steps: ${kinds}`;
+          if (kinds !== 'create-index,create-index,create-index,create-index') {
+            return `unexpected steps: ${kinds}`;
+          }
           const created = steps.map((step) =>
             step.kind === 'create-index' ? (step.index.name ?? '<unnamed>') : '',
           );
-          return created.join(',') === 'accounts_age_idx,accounts_email_idx'
+          return created.join(',') ===
+            'accounts_age_idx,accounts_email_idx,accounts_lower_name_idx,accounts_partial_idx'
             ? undefined
             : `created: ${created.join(',')}`;
         },
@@ -3810,44 +4157,33 @@ const indexCreateScene = (): LiveScene => {
     ],
     importChecks: [
       {
-        description: 'the modeled indexes round-trip and the unmodelable ones are skipped by name',
+        description: 'both imports model the partial and expression indexes without a skip',
         failure: (imported, source) => {
           const table = imported.model.tables.find((candidate) => candidate.name === 'accounts');
-          if (table === undefined) return 'accounts is not imported';
+          if (table === undefined) return `${source}: accounts is not imported`;
           const indexes = table.indexes
             .map(
               (index) =>
-                `${index.name ?? '<unnamed>'}|${index.unique ? 'unique' : 'plain'}|${index.columns.join(',')}`,
+                `${index.name ?? '<unnamed>'}|${index.unique ? 'unique' : 'plain'}|${joinIndexElements(index.columns)}|${index.include?.join(',') ?? '-'}|${index.where ?? '-'}`,
             )
             .join('; ');
-          if (indexes !== '<unnamed>|plain|age; <unnamed>|unique|email') {
-            return `modeled indexes: ${indexes}`;
-          }
+          const expected =
+            '<unnamed>|plain|age|-|-; <unnamed>|unique|email|-|-; ' +
+            'accounts_lower_name_idx|plain|{"expression":"lower(name)"}|-|-; ' +
+            'accounts_partial_idx|plain|age|-|(age >= 18)';
+          if (indexes !== expected) return `${source}: modeled indexes: ${indexes}`;
           const skips = imported.diagnostics
             .filter((diagnostic) => diagnostic.kind === 'skip')
             .filter(
               (diagnostic) =>
-                diagnostic.object === 'accounts_partial_idx' ||
-                diagnostic.object === 'accounts_lower_name_idx',
+                diagnostic.object === 'public.accounts_partial_idx' ||
+                diagnostic.object === 'public.accounts_lower_name_idx',
             );
-          if (source === 'applied') {
-            return skips.length === 0
-              ? undefined
-              : `the migrated database carries unmodelable indexes: ${skips
-                  .map((diagnostic) => diagnostic.object)
-                  .join(',')}`;
-          }
-          const partial = skips.find((diagnostic) => diagnostic.object === 'accounts_partial_idx');
-          if (partial === undefined || !partial.message.includes('(partial WHERE)')) {
-            return 'the partial index was not skipped and named';
-          }
-          const expression = skips.find(
-            (diagnostic) => diagnostic.object === 'accounts_lower_name_idx',
-          );
-          if (expression === undefined || !expression.message.includes('(expression element)')) {
-            return 'the expression index was not skipped and named';
-          }
-          return undefined;
+          return skips.length === 0
+            ? undefined
+            : `${source}: indexes were skipped: ${skips
+                .map((diagnostic) => diagnostic.object)
+                .join(',')}`;
         },
       },
     ],
@@ -3856,7 +4192,8 @@ const indexCreateScene = (): LiveScene => {
       {
         description: 'indexes after the migration',
         sql: indexesOf('accounts'),
-        expected: 'accounts_age_idx,accounts_email_idx,accounts_pkey',
+        expected:
+          'accounts_age_idx,accounts_email_idx,accounts_lower_name_idx,accounts_partial_idx,accounts_pkey',
       },
       {
         description: 'the standalone unique index is unique',
@@ -3869,11 +4206,11 @@ const indexCreateScene = (): LiveScene => {
         expected: 'f',
       },
       {
-        description: 'the unmodelable indexes were never planned',
+        description: 'the modeled partial and expression indexes were created',
         sql:
           "select count(*) from pg_indexes where schemaname = 'public' and tablename = 'accounts'" +
           " and indexname in ('accounts_partial_idx', 'accounts_lower_name_idx')",
-        expected: '0',
+        expected: '2',
       },
     ],
   };
@@ -3948,7 +4285,7 @@ const indexConcurrentlyScene = (): LiveScene => {
             .map(
               (index) =>
                 `${index.name ?? '<unnamed>'}|${index.unique ? 'unique' : 'plain'}|` +
-                `${index.columns.join(',')}|${index.concurrently === true ? 'concurrently' : 'ordinary'}`,
+                `${joinIndexElements(index.columns)}|${index.concurrently === true ? 'concurrently' : 'ordinary'}`,
             )
             .join('; ');
           return indexes === '<unnamed>|plain|email|ordinary; <unnamed>|plain|note|ordinary'
@@ -4017,7 +4354,7 @@ const unnamedIndexRoundTripScene = (): LiveScene => {
           const columnsCreated = steps
             .map((step) =>
               step.kind === 'create-index' || step.kind === 'create-index-concurrently'
-                ? step.index.columns.join('+')
+                ? joinIndexElements(step.index.columns, '+')
                 : '<other>',
             )
             .join(',');
@@ -4061,7 +4398,9 @@ const unnamedIndexRoundTripScene = (): LiveScene => {
               .join(',')}`;
           }
           const structures = table.indexes
-            .map((index) => `${index.unique ? 'unique' : 'plain'}|${index.columns.join(',')}`)
+            .map(
+              (index) => `${index.unique ? 'unique' : 'plain'}|${joinIndexElements(index.columns)}`,
+            )
             .join('; ');
           return structures === 'plain|a,b; plain|age; plain|note'
             ? undefined
@@ -4094,7 +4433,6 @@ const nonPublicIndexDropScene = (): LiveScene => {
 
   return {
     name: 'non-public-index-drop',
-    setupSql: 'CREATE SCHEMA app;',
     baseline,
     target,
     baselineChecks: [
@@ -4154,7 +4492,7 @@ const nonPublicIndexDropScene = (): LiveScene => {
 
 /**
  * The live-introspection tracer: a database whose model exercises the covered catalog surface
- * — two raw schemas beside `public`, quoted and mixed-case identifiers, a composite primary
+ * — two non-public schemas of modeled tables created by the build, quoted and mixed-case identifiers, a composite primary
  * key declared out of name order, an unnamed conventional `<table>_pkey` that must strip and an
  * explicitly named primary key that must stay, nullable and `NOT NULL` columns, a spread of
  * type spellings, and a column the baseline declares and the target drops so the migrated
@@ -4211,7 +4549,6 @@ const introspectionTracerScene = (): LiveScene => {
 
   return {
     name: 'introspection-tracer',
-    setupSql: 'CREATE SCHEMA app;\nCREATE SCHEMA "Weird Schema";',
     baseline: model(
       accounts,
       report,
@@ -4318,6 +4655,110 @@ const introspectionIndexesScene = (): LiveScene => {
         description: 'the standalone unique index is unique in the catalog',
         sql: indexIsUnique('accounts_email_uniq_idx'),
         expected: 't',
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * The live introspection round trip for the index family the model now carries: a partial index,
+ * an expression index, a covering (`INCLUDE`) index, and a plain index. The conventional
+ * `<table>_<key>_idx` names, including the expression index's, canonicalize back to unnamed on
+ * import, so the import check pins a sorted shape inventory rather than name-keyed entries. The
+ * scene declares `matches-import` — no diagnostics, an empty `diff`, and a deep-equal model
+ * against the applied dump's import — and its import check asserts no skip on any of its indexes.
+ * The catalog check proves the plain index really carries the server's conventional name before
+ * it is stripped.
+ */
+const introspectionIndexFamilyScene = (): LiveScene => {
+  const columns = [
+    column('a', { type: 'integer' }),
+    column('b', { type: 'integer' }),
+    column('c', { type: 'integer' }),
+  ];
+  const target = table('idx_family', {
+    columns,
+    indexes: [
+      { name: 'idx_family_partial_idx', unique: false, columns: ['a'], where: '(a > 0)' },
+      { name: 'idx_family_expr_idx', unique: false, columns: [{ expression: '(a + b)' }] },
+      { name: 'idx_family_cover_idx', unique: false, columns: ['a'], include: ['b'] },
+      { unique: false, columns: ['c'] },
+    ],
+  });
+
+  return {
+    name: 'introspection-index-family',
+    baseline: model(table('idx_family', { columns })),
+    target: model(target),
+    planChecks: [
+      {
+        description: 'the migration creates all four index shapes',
+        failure: (steps) => {
+          const kinds = steps
+            .map((step) => step.kind)
+            .sort()
+            .join(',');
+          return kinds === 'create-index,create-index,create-index,create-index'
+            ? undefined
+            : `unexpected steps: ${kinds}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the unnamed index carries its server-generated name',
+        sql:
+          "select count(*) from pg_indexes where schemaname = 'public' and tablename = 'idx_family'" +
+          " and indexname = 'idx_family_c_idx'",
+        expected: '1',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both imports model every index shape without a skip',
+        failure: (imported, source) => {
+          const table = imported.model.tables.find((candidate) => candidate.name === 'idx_family');
+          if (table === undefined) return `${source}: idx_family is not imported`;
+          const shapeOf = (index: Index): string =>
+            JSON.stringify({
+              name: index.name ?? '<unnamed>',
+              unique: index.unique,
+              columns: index.columns.map(serializeIndexElement),
+              ...(index.include === undefined ? {} : { include: [...index.include] }),
+              ...(index.where === undefined ? {} : { where: index.where }),
+            });
+          const shapes = table.indexes.map(shapeOf).sort();
+          // The conventional `<table>_<key>_idx` names strip on import, including the
+          // expression index's, so two unnamed shapes share the key and the comparison is
+          // a sorted shape inventory rather than a name-keyed map. The expression's
+          // server deparse carries both parenthesis levels.
+          const expected = [
+            { name: '<unnamed>', unique: false, columns: ['c'] },
+            { name: '<unnamed>', unique: false, columns: ['{"expression":"((a + b))"}'] },
+            { name: 'idx_family_cover_idx', unique: false, columns: ['a'], include: ['b'] },
+            { name: 'idx_family_partial_idx', unique: false, columns: ['a'], where: '(a > 0)' },
+          ]
+            .map((shape) => JSON.stringify(shape))
+            .sort();
+          if (!isDeepStrictEqual(shapes, expected)) {
+            return `${source}: index shapes: ${shapes.join('; ')}`;
+          }
+          const indexObjects = [
+            'idx_family_cover_idx',
+            'idx_family_expr_idx',
+            'idx_family_partial_idx',
+            'idx_family_c_idx',
+          ];
+          const skips = imported.diagnostics
+            .filter((diagnostic) => diagnostic.kind === 'skip')
+            .filter((diagnostic) =>
+              indexObjects.some((name) => diagnostic.object === `public.${name}`),
+            );
+          return skips.length === 0
+            ? undefined
+            : `${source}: stale skips: ${skips.map((diagnostic) => diagnostic.message).join('; ')}`;
+        },
       },
     ],
     introspection: { assert: 'matches-import' },
@@ -4736,6 +5177,183 @@ const columnAttributesScene = (): LiveScene => {
 };
 
 /**
+ * Column statistics targets end to end, floored at PostgreSQL 13 so both the `-1` default of
+ * 13–17 and the SQL NULL default of 18 run in CI. Six tables carry the six congruence cases: a
+ * stated target, the server default, a reset to absent, target `0`, a type change that preserves
+ * a stated target, and a type change that also changes the target. Each case pins the physical
+ * `attstattarget` (NULL normalized to `-1` so one expectation covers every server), the rendered
+ * SQL golden, and the dump/catalog congruence through `matches-import` and the empty import diff.
+ */
+const statisticsTargetsScene = (): LiveScene => {
+  const stated = table('st_stated', { columns: [column('c', { type: 'integer' })] });
+  const statedTarget = table('st_stated', {
+    columns: [column('c', { type: 'integer', statisticsTarget: 500 })],
+  });
+  const defaulted = table('st_default', { columns: [column('c', { type: 'integer' })] });
+  const reset = table('st_reset', {
+    columns: [column('c', { type: 'integer', statisticsTarget: 250 })],
+  });
+  const resetTarget = table('st_reset', { columns: [column('c', { type: 'integer' })] });
+  const zero = table('st_zero', { columns: [column('c', { type: 'integer' })] });
+  const zeroTarget = table('st_zero', {
+    columns: [column('c', { type: 'integer', statisticsTarget: 0 })],
+  });
+  const typeOnly = table('st_type_only', {
+    columns: [column('c', { type: 'integer', statisticsTarget: 300 })],
+  });
+  const typeOnlyTarget = table('st_type_only', {
+    columns: [column('c', { type: 'bigint', statisticsTarget: 300 })],
+  });
+  const typeAndTarget = table('st_type_target', {
+    columns: [column('c', { type: 'integer' })],
+  });
+  const typeAndTargetTarget = table('st_type_target', {
+    columns: [column('c', { type: 'bigint', statisticsTarget: 600 })],
+  });
+
+  const baseline = model(stated, defaulted, reset, zero, typeOnly, typeAndTarget);
+  const target = model(
+    statedTarget,
+    defaulted,
+    resetTarget,
+    zeroTarget,
+    typeOnlyTarget,
+    typeAndTargetTarget,
+  );
+
+  return {
+    name: 'statistics-targets',
+    minServerMajor: 13,
+    baseline,
+    target,
+    planChecks: [
+      {
+        description: 'a stated target renders one post-data SET STATISTICS',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const expected = 'ALTER TABLE ONLY public.st_stated ALTER COLUMN c SET STATISTICS 500;';
+          return sql.includes(expected) ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'an omitted target renders no SET STATISTICS',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          return sql.includes('public.st_default') ? `sql: ${JSON.stringify(sql)}` : undefined;
+        },
+      },
+      {
+        description: 'a reset to absent renders SET STATISTICS -1',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const expected = 'ALTER TABLE ONLY public.st_reset ALTER COLUMN c SET STATISTICS -1;';
+          return sql.includes(expected) ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'target 0 renders SET STATISTICS 0 and is not treated as absent',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const expected = 'ALTER TABLE ONLY public.st_zero ALTER COLUMN c SET STATISTICS 0;';
+          return sql.includes(expected) ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'a type-only change preserves the stated target with one restatement',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const type = 'ALTER TABLE public.st_type_only ALTER COLUMN c TYPE bigint;';
+          const target = 'ALTER TABLE ONLY public.st_type_only ALTER COLUMN c SET STATISTICS 300;';
+          return sql.includes(type) && sql.includes(target)
+            ? undefined
+            : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'a type-and-target change renders the merged TYPE and the new target',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const type = 'ALTER TABLE public.st_type_target ALTER COLUMN c TYPE bigint;';
+          const target =
+            'ALTER TABLE ONLY public.st_type_target ALTER COLUMN c SET STATISTICS 600;';
+          return sql.includes(type) && sql.includes(target)
+            ? undefined
+            : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'stated: the physical target is 500',
+        sql: statisticsOf('st_stated'),
+        expected: 'c|500',
+      },
+      {
+        description: 'default: the physical target is the server default, -1 on every server',
+        sql: statisticsOf('st_default'),
+        expected: 'c|-1',
+      },
+      {
+        description: 'reset: the physical target is back to the server default',
+        sql: statisticsOf('st_reset'),
+        expected: 'c|-1',
+      },
+      {
+        description: 'zero: the physical target is 0, not the default',
+        sql: statisticsOf('st_zero'),
+        expected: 'c|0',
+      },
+      {
+        description: 'type-only: TYPE preserved the physical target at 300',
+        sql: statisticsOf('st_type_only'),
+        expected: 'c|300',
+      },
+      {
+        description: 'type-and-target: the new physical target is 600',
+        sql: statisticsOf('st_type_target'),
+        expected: 'c|600',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import every statistics target exactly',
+        failure: (imported, source) => {
+          const facts = (name: string): string => {
+            const found = imported.model.tables.find((candidate) => candidate.name === name);
+            if (found === undefined) return 'not imported';
+            return (found.columns[0]?.statisticsTarget ?? '(none)').toString();
+          };
+          const actual = [
+            'st_stated',
+            'st_default',
+            'st_reset',
+            'st_zero',
+            'st_type_only',
+            'st_type_target',
+          ]
+            .map((name) => `${name}|${facts(name)}`)
+            .join(' ');
+          const expected =
+            'st_stated|500 st_default|(none) st_reset|(none) st_zero|0' +
+            ' st_type_only|300 st_type_target|600';
+          return actual === expected ? undefined : `${source}: ${actual}`;
+        },
+      },
+      {
+        description: 'each dump imports to the authored target model, statistics targets and all',
+        failure: (imported, source) => {
+          const changes = diff(target, imported.model);
+          return changes.length === 0
+            ? undefined
+            : `${source}: the import diffs as ${changes.map((change) => change.kind).join(',')}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
  * The live-introspection flags scene: the covered column and table states now read back
  * instead of flagging, and the deferred states stay flagged, each asserted as an exact
  * diagnostic. The model declares `flag_covered` — a default, an explicit collation, storage,
@@ -4744,9 +5362,9 @@ const columnAttributesScene = (): LiveScene => {
  * setup SQL adds an unlogged table whose persistence reads back, a generated column whose flag
  * must suppress its `atthasdef` default flag, a partitioned table with one partition — both partitioned relations skipped and
  * named, and neither mapped — and a table carrying expression, partial, and `INCLUDE` indexes
- * plus an index marked invalid by a catalog write (a model cannot declare an invalid index),
- * each outside the model's envelope and skipped whole with the read's reason. The covered
- * states produce no diagnostic, so the exact list is the pin that their flags stayed gone.
+ * that now read back with their shapes, beside an index marked invalid by a catalog write (a
+ * model cannot declare an invalid index) that stays skipped whole with the read's reason. The
+ * covered states produce no diagnostic, so the exact list is the pin that their flags stayed gone.
  */
 const introspectionFlagsScene = (): LiveScene => {
   const target = model(
@@ -4783,6 +5401,44 @@ const introspectionFlagsScene = (): LiveScene => {
     ].join('\n'),
     baseline: model(),
     target,
+    importChecks: [
+      {
+        description: 'the expression, partial, and covering indexes read back with their shapes',
+        failure: (imported, source) => {
+          const table = imported.model.tables.find(
+            (candidate) => candidate.name === 'flag_indexed',
+          );
+          if (table === undefined) return `${source}: flag_indexed is not imported`;
+          const shapes = new Map(
+            table.indexes.map((index) => [
+              index.name ?? '<unnamed>',
+              {
+                columns: index.columns.map(serializeIndexElement),
+                ...(index.include === undefined ? {} : { include: [...index.include] }),
+                ...(index.where === undefined ? {} : { where: index.where }),
+              },
+            ]),
+          );
+          const expected = new Map<string, unknown>([
+            ['flag_expr_idx', { columns: ['{"expression":"((a + b))"}'] }],
+            ['flag_include_idx', { columns: ['a'], include: ['b'] }],
+            ['flag_partial_idx', { columns: ['a'], where: '(a > 0)' }],
+          ]);
+          for (const [name, shape] of expected) {
+            if (!isDeepStrictEqual(shapes.get(name), shape)) {
+              return `${source}: ${name}: ${JSON.stringify(shapes.get(name))}`;
+            }
+          }
+          const names = [...expected.keys()];
+          const skips = imported.diagnostics
+            .filter((diagnostic) => diagnostic.kind === 'skip')
+            .filter((diagnostic) => names.some((name) => diagnostic.object === `public.${name}`));
+          return skips.length === 0
+            ? undefined
+            : `${source}: stale skips: ${skips.map((diagnostic) => diagnostic.message).join('; ')}`;
+        },
+      },
+    ],
     introspection: {
       assert: 'flags',
       expected: [
@@ -4795,27 +5451,9 @@ const introspectionFlagsScene = (): LiveScene => {
         {
           kind: 'skip',
           code: 'unsupported-statement',
-          object: 'public.flag_expr_idx',
-          message: 'skipped CREATE INDEX public.flag_expr_idx (expression element)',
-        },
-        {
-          kind: 'skip',
-          code: 'unsupported-statement',
-          object: 'public.flag_include_idx',
-          message: 'skipped CREATE INDEX public.flag_include_idx (INCLUDE)',
-        },
-        {
-          kind: 'skip',
-          code: 'unsupported-statement',
           object: 'public.flag_invalid_idx',
           message:
             'index public.flag_invalid_idx is not valid and ready; invalid indexes are not represented yet',
-        },
-        {
-          kind: 'skip',
-          code: 'unsupported-statement',
-          object: 'public.flag_partial_idx',
-          message: 'skipped CREATE INDEX public.flag_partial_idx (partial WHERE)',
         },
         {
           kind: 'skip',
@@ -4867,10 +5505,11 @@ const introspectionFlagsNullsNotDistinctScene = (): LiveScene => ({
 /**
  * The constraint flags scene: the constraint states the model cannot carry stay flagged, one
  * per table so the canonical table order is part of the pin. Raw setup SQL creates an
- * exclusion constraint (no model shape, skipped whole and named by its constraint object), a
- * check marked `NO INHERIT`, a unique constraint with an `INCLUDE` column list, and a foreign
- * key with `MATCH FULL`; the model and target are empty, so the diagnostics are the whole
- * claim. The generated names are PostgreSQL 16.15's conventional ones, pinned exactly.
+ * exclusion constraint that now round-trips through the model, a check marked `NO INHERIT`,
+ * a unique constraint with an `INCLUDE` column list, and a foreign key with `MATCH FULL`;
+ * the model and target are empty, so the diagnostics are the whole claim, while the import
+ * check pins the modeled exclusion shape. The generated names are PostgreSQL 16.15's
+ * conventional ones, pinned exactly.
  */
 const introspectionFlagsConstraintsScene = (): LiveScene => ({
   name: 'introspection-flags-constraints',
@@ -4884,6 +5523,26 @@ const introspectionFlagsConstraintsScene = (): LiveScene => ({
   ].join('\n'),
   baseline: model(),
   target: model(),
+  importChecks: [
+    {
+      description: 'both imports model the exclusion constraint without a skip',
+      failure: (imported, source) => {
+        const table = imported.model.tables.find((candidate) => candidate.name === 'flag_excl');
+        if (table === undefined) return `${source}: flag_excl is not imported`;
+        const exclusions = table.exclusionConstraints ?? [];
+        if (exclusions.length !== 1) return `${source}: modeled exclusions: ${exclusions.length}`;
+        if (!exclusions[0]!.elements.includes('during WITH &&')) {
+          return `${source}: exclusion shape: ${JSON.stringify(exclusions[0])}`;
+        }
+        const skips = imported.diagnostics.filter(
+          (diagnostic) => diagnostic.kind === 'skip' && diagnostic.object === 'public.flag_excl',
+        );
+        return skips.length === 0
+          ? undefined
+          : `${source}: stale skips: ${skips.map((diagnostic) => diagnostic.message).join('; ')}`;
+      },
+    },
+  ],
   introspection: {
     assert: 'flags',
     expected: [
@@ -4892,12 +5551,6 @@ const introspectionFlagsConstraintsScene = (): LiveScene => ({
         code: 'unsupported-attribute',
         object: 'public.flag_check',
         message: 'dropped NO INHERIT on check constraint flag_check_a_check from public.flag_check',
-      },
-      {
-        kind: 'skip',
-        code: 'unsupported-statement',
-        object: 'public.flag_excl_during_excl',
-        message: 'skipped exclusion constraint public.flag_excl_during_excl',
       },
       {
         kind: 'flag',
@@ -5105,6 +5758,634 @@ const partitionChildGuardsScene = (): LiveScene => ({
 });
 
 /**
+ * The partition round trip: the baseline already has a range-partitioned parent and one range
+ * child; the migration adds a DEFAULT child through a valid `CREATE TABLE` plus `ATTACH
+ * PARTITION` pair. The plan check pins that SQL, and the build check pins the `PARTITION BY`
+ * create suffix on a new parent. A `PARTITION OF` child is created on both databases after the
+ * build (through `probes` on the applied side and `targetExtraSql` on the target side), so the
+ * applied and target dumps both carry that server form and the round trip proves both attach
+ * spellings import to the same `partitionOf` model. PostgreSQL's `PARTITION OF` takes no typed
+ * column list — the child takes the parent's columns — so the raw statement must name only the
+ * parent and the bound. Adding a partition strategy to an existing table is refused instead:
+ * PostgreSQL has no `ALTER TABLE ... PARTITION BY` form.
+ */
+const partitionRoundTripScene = (): LiveScene => {
+  const eventColumns = () => [
+    column('id', { type: 'integer' }),
+    column('region', { type: 'text' }),
+    column('occurred', { type: 'date' }),
+  ];
+  const parent = () =>
+    table('events', {
+      columns: eventColumns(),
+      partition: { strategy: 'range', key: ['occurred'] },
+    });
+  const firstChild = () =>
+    table('events_2026', {
+      columns: eventColumns(),
+      partitionOf: {
+        parent: identity('events'),
+        bound: {
+          kind: 'range',
+          lower: [{ kind: 'literal', text: "'2026-01-01'" }],
+          upper: [{ kind: 'literal', text: "'2027-01-01'" }],
+        },
+      },
+    });
+  const baseline = model(parent(), firstChild());
+  const target = model(
+    parent(),
+    firstChild(),
+    table('events_rest', {
+      columns: eventColumns(),
+      partitionOf: { parent: identity('events'), bound: { kind: 'default' } },
+    }),
+  );
+  const directChild =
+    'CREATE TABLE public.events_direct PARTITION OF public.events' +
+    " FOR VALUES FROM ('2027-01-01') TO ('2028-01-01');";
+
+  return {
+    name: 'partition-round-trip',
+    baseline,
+    target,
+    targetExtraSql: directChild,
+    probes: [directChild],
+    planChecks: [
+      {
+        description: 'the migration creates a DEFAULT child and attaches it to the parent',
+        failure: (steps, migration, serverMajor, options) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'create-table,attach-partition') {
+            return `unexpected steps: ${kinds}`;
+          }
+          if (migration.groups.length !== 1 || migration.groups[0]?.transactional !== true) {
+            return 'the partition migration must be one transactional group';
+          }
+          const sql = renderSql(migration, {
+            ...options,
+            baseline,
+            targetModel: target,
+            targetVersion: serverMajor,
+          });
+          const expected = [
+            'BEGIN;',
+            'CREATE TABLE public.events_rest (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ');',
+            'ALTER TABLE public.events ATTACH PARTITION public.events_rest DEFAULT;',
+            'COMMIT;',
+            '',
+          ].join('\n');
+          return sql === expected ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'the build renders the PARTITION BY suffix on the parent create',
+        failure: (_steps, _migration, serverMajor) => {
+          const empty: Model = { tables: [], sequences: [], views: [], extensions: [] };
+          const sql = renderSql(plan(empty, target), {
+            baseline: empty,
+            targetModel: target,
+            targetVersion: serverMajor,
+          });
+          const expected = [
+            'BEGIN;',
+            'CREATE TABLE public.events (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ') PARTITION BY RANGE (occurred);',
+            'CREATE TABLE public.events_2026 (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ');',
+            'CREATE TABLE public.events_rest (',
+            '    id integer,',
+            '    region text,',
+            '    occurred date',
+            ');',
+            'ALTER TABLE public.events ATTACH PARTITION public.events_2026' +
+              " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');",
+            'ALTER TABLE public.events ATTACH PARTITION public.events_rest DEFAULT;',
+            'COMMIT;',
+            '',
+          ].join('\n');
+          return sql === expected ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+    ],
+    baselineChecks: [
+      {
+        description: 'the baseline parent is already partitioned',
+        sql: relKindOf('events'),
+        expected: 'p',
+      },
+      {
+        description: 'the baseline parent partition key',
+        sql: "select pg_get_partkeydef('public.events'::regclass)",
+        expected: 'RANGE (occurred)',
+      },
+      {
+        description: 'the baseline parent has its range child attached',
+        sql: "select count(*) from pg_inherits where inhparent = 'public.events'::regclass",
+        expected: '1',
+      },
+    ],
+    checks: [
+      {
+        description: 'the parent is a partitioned relation',
+        sql: relKindOf('events'),
+        expected: 'p',
+      },
+      {
+        description: 'the children are partitions',
+        sql:
+          "select string_agg(case when relispartition then 't' else 'f' end, ',' order by relname)" +
+          ' from pg_class' +
+          " where oid in ('public.events_2026'::regclass, 'public.events_rest'::regclass," +
+          " 'public.events_direct'::regclass)",
+        expected: 't,t,t',
+      },
+      {
+        description: 'the parent partition key',
+        sql: "select pg_get_partkeydef('public.events'::regclass)",
+        expected: 'RANGE (occurred)',
+      },
+      {
+        description: 'the parent has three attached partitions',
+        sql: "select count(*) from pg_inherits where inhparent = 'public.events'::regclass",
+        expected: '3',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'every dump carries the parent strategy and all three bounds',
+        failure: (imported, source) => {
+          const events = imported.model.tables.find((candidate) => candidate.name === 'events');
+          if (
+            events?.partition?.strategy !== 'range' ||
+            events.partition.key.join(',') !== 'occurred'
+          ) {
+            return `${source}: parent partition: ${JSON.stringify(events?.partition)}`;
+          }
+          const bounds = imported.model.tables
+            .filter((candidate) => candidate.name.startsWith('events_'))
+            .map((candidate) => {
+              const bound = candidate.partitionOf?.bound;
+              return bound === undefined
+                ? `${candidate.name}:<none>`
+                : `${candidate.name}:${JSON.stringify(bound)}`;
+            })
+            .sort()
+            .join('; ');
+          const expected = [
+            'events_2026:{"kind":"range","lower":[{"kind":"literal","text":"\'2026-01-01\'"}],"upper":[{"kind":"literal","text":"\'2027-01-01\'"}]}',
+            'events_direct:{"kind":"range","lower":[{"kind":"literal","text":"\'2027-01-01\'"}],"upper":[{"kind":"literal","text":"\'2028-01-01\'"}]}',
+            'events_rest:{"kind":"default"}',
+          ]
+            .sort()
+            .join('; ');
+          return bounds === expected ? undefined : `${source}: bounds: ${bounds}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * The LIKE refusal scene: raw setup SQL builds a LIKE table on both databases, and its catalog
+ * facts pin that the copied columns physically exist. `pg_dump` expands `LIKE` into explicit
+ * columns, so the refusal evidence is the plan fact: a twin model carrying the LIKE marker —
+ * the exact diagnostic the importer attaches — produces a `refuse-unsupported-form` step and
+ * refuses rendering by name. The exact import diagnostic is pinned by a locally runnable test
+ * against a crafted dump, since a live dump cannot carry the clause.
+ */
+const likeRefusalScene = (): LiveScene => {
+  const plain = model(table('plain_probe', { columns: [column('id', { type: 'integer' })] }));
+  const detail =
+    'LIKE clause on public.like_copy is not represented yet; the table is marked unsupported';
+  const marked = model(
+    table('like_copy', {
+      columns: [column('id', { type: 'integer' })],
+      unsupportedForms: [{ form: 'like', detail, position: { offset: 0, line: 1, column: 1 } }],
+    }),
+  );
+
+  return {
+    name: 'like-refusal',
+    setupSql: [
+      'CREATE TABLE public.like_source (id integer, label text);',
+      'CREATE TABLE public.like_copy (LIKE public.like_source);',
+    ].join('\n'),
+    baseline: plain,
+    target: plain,
+    planChecks: [
+      {
+        description: 'a LIKE marker plans a refusal step with the exact import diagnostic',
+        failure: () => {
+          const refusalPlan = plan(plain, marked);
+          const steps = refusalPlan.steps;
+          const step = steps.find((candidate) => candidate.kind === 'refuse-unsupported-form');
+          if (step === undefined || step.kind !== 'refuse-unsupported-form') {
+            return `no refuse-unsupported-form step: ${steps.map((candidate) => candidate.kind).join(',')}`;
+          }
+          if (
+            step.form !== 'like' ||
+            step.detail !== detail ||
+            refusedTableName(step) !== 'public.like_copy' ||
+            step.position.line !== 1 ||
+            step.position.column !== 1
+          ) {
+            return `refusal step: ${JSON.stringify(step)}`;
+          }
+          if (refusalPlan.groups.length !== 1 || refusalPlan.groups[0]?.transactional !== true) {
+            return 'the refusal step must be one transactional group';
+          }
+          return undefined;
+        },
+      },
+      {
+        description: 'the LIKE marker refuses rendering with the pinned message',
+        failure: (_steps, _plan, serverMajor, options) => {
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(plain, marked), {
+              ...options,
+              baseline: plain,
+              targetModel: marked,
+              targetVersion: serverMajor,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected = 'unsupported member on public.like_copy cannot be planned or rendered';
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the LIKE table physically carries both copied columns',
+        sql: columnsByPosition('like_copy'),
+        expected: 'id,label',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'the dump imports the copied columns without a LIKE marker',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === 'like_copy');
+          const columns = entry?.columns.map((candidate) => candidate.name).join(',');
+          if (columns !== 'id,label') return `${source}: like_copy columns: ${String(columns)}`;
+          if (entry?.unsupportedForms !== undefined) {
+            return `${source}: the dump carries a LIKE marker: ${JSON.stringify(entry.unsupportedForms)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * The INHERITS refusal scene: raw setup SQL builds an old-style inheritance child, and its
+ * catalog facts pin the `pg_inherits` row and the inherited-first column order. A twin model
+ * carrying the inheritance marker — the exact diagnostic the importer attaches — plans a
+ * `refuse-unsupported-form` step and refuses rendering by name. The exact import diagnostic is
+ * pinned by a locally runnable test so the scene does not depend on a server's dump spelling.
+ */
+const inheritsRefusalScene = (): LiveScene => {
+  const plain = model(table('plain_probe', { columns: [column('id', { type: 'integer' })] }));
+  const detail =
+    'inheritance on public.inh_child is not represented yet; the table is marked unsupported';
+  const marked = model(
+    table('inh_child', {
+      columns: [column('id', { type: 'integer' }), column('payload', { type: 'text' })],
+      unsupportedForms: [{ form: 'inherits', detail, position: { offset: 0, line: 1, column: 1 } }],
+    }),
+  );
+
+  return {
+    name: 'inherits-refusal',
+    setupSql: [
+      'CREATE TABLE public.inh_parent (id integer);',
+      'CREATE TABLE public.inh_child (payload text) INHERITS (public.inh_parent);',
+    ].join('\n'),
+    baseline: plain,
+    target: plain,
+    // `pg_dump` preserves the inheritance clause, so both dumps carry the marker; pinning it
+    // here keeps the refusal as evidence and keeps the final model diff from reporting it.
+    expectedUnsupportedForms: [{ table: 'public.inh_child', form: 'inherits', detail }],
+    planChecks: [
+      {
+        description: 'an inheritance marker plans a refusal step with the exact import diagnostic',
+        failure: () => {
+          const refusalPlan = plan(plain, marked);
+          const steps = refusalPlan.steps;
+          const step = steps.find((candidate) => candidate.kind === 'refuse-unsupported-form');
+          if (step === undefined || step.kind !== 'refuse-unsupported-form') {
+            return `no refuse-unsupported-form step: ${steps.map((candidate) => candidate.kind).join(',')}`;
+          }
+          if (
+            step.form !== 'inherits' ||
+            step.detail !== detail ||
+            refusedTableName(step) !== 'public.inh_child'
+          ) {
+            return `refusal step: ${JSON.stringify(step)}`;
+          }
+          if (refusalPlan.groups.length !== 1 || refusalPlan.groups[0]?.transactional !== true) {
+            return 'the refusal step must be one transactional group';
+          }
+          return undefined;
+        },
+      },
+      {
+        description: 'the inheritance marker refuses rendering with the pinned message',
+        failure: (_steps, _plan, serverMajor, options) => {
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(plain, marked), {
+              ...options,
+              baseline: plain,
+              targetModel: marked,
+              targetVersion: serverMajor,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected = 'unsupported member on public.inh_child cannot be planned or rendered';
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the child inherits from the parent',
+        sql:
+          'select count(*) from pg_inherits where inhrelid = ' +
+          "'public.inh_child'::regclass and inhparent = 'public.inh_parent'::regclass",
+        expected: '1',
+      },
+      {
+        description: 'the inherited column comes first in the child',
+        sql: columnsByPosition('inh_child'),
+        expected: 'id,payload',
+      },
+    ],
+  };
+};
+
+/**
+ * The plan/render refusal scene: all three refused source forms — `like`, `inherits`, and
+ * `alter-partition-by` — carry the exact import diagnostic on a `refuse-unsupported-form` step,
+ * including when the marker sits on an unchanged table, and each refuses rendering with one
+ * message. A clean control plan emits no refusal step, so the guard cannot be firing on every
+ * table. No `minServerMajor` floor: every form is refused on PostgreSQL 13 and 18 alike.
+ */
+const planRenderRefusalScene = (): LiveScene => {
+  const baseline = model(table('t', { columns: [column('id', { type: 'integer' })] }));
+  const forms = [
+    {
+      form: 'like' as const,
+      detail: 'LIKE clause on public.t is not represented yet; the table is marked unsupported',
+    },
+    {
+      form: 'inherits' as const,
+      detail: 'inheritance on public.t is not represented yet; the table is marked unsupported',
+    },
+    {
+      form: 'alter-partition-by' as const,
+      detail:
+        'ALTER TABLE PARTITION BY on public.t is not represented yet; the table is marked unsupported',
+    },
+  ];
+  const marked = (form: (typeof forms)[number]): Model =>
+    model(
+      table('t', {
+        columns: [column('id', { type: 'integer' })],
+        unsupportedForms: [
+          { form: form.form, detail: form.detail, position: { offset: 0, line: 1, column: 1 } },
+        ],
+      }),
+    );
+
+  return {
+    name: 'plan-render-refusal',
+    baseline,
+    target: baseline,
+    planChecks: [
+      {
+        description: 'a clean plan carries no refusal step',
+        failure: (steps) =>
+          steps.some((step) => step.kind === 'refuse-unsupported-form')
+            ? 'a clean plan must not refuse'
+            : undefined,
+      },
+      ...forms.map((form): ScenePlanCheck => ({
+        description: `${form.form} refuses in the plan and at render, changed and unchanged`,
+        failure: (_steps, _plan, serverMajor, options) => {
+          const target = marked(form);
+          const added = plan(baseline, target);
+          const unchanged = plan(target, target);
+          for (const candidate of [added, unchanged]) {
+            const step = candidate.steps[0];
+            if (
+              step?.kind !== 'refuse-unsupported-form' ||
+              step.form !== form.form ||
+              step.detail !== form.detail ||
+              refusedTableName(step) !== 'public.t' ||
+              step.position.line !== 1 ||
+              step.position.column !== 1
+            ) {
+              return `${form.form}: bad refusal step: ${JSON.stringify(candidate.steps)}`;
+            }
+          }
+          let refusal: string | undefined;
+          try {
+            renderSql(added, {
+              ...options,
+              baseline,
+              targetModel: target,
+              targetVersion: serverMajor,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected = 'unsupported member on public.t cannot be planned or rendered';
+          return refusal === expected ? undefined : `${form.form}: refusal: ${String(refusal)}`;
+        },
+      })),
+    ],
+    checks: [{ description: 'the probe table exists', sql: tableExists('t'), expected: 't|1' }],
+  };
+};
+
+/**
+ * The constraint-backed index comment parity scene: the model has no slot for a comment on a
+ * primary-key or unique constraint's backing index, so both read paths must drop it and flag
+ * it in the same grammar. Raw setup SQL creates two unmodeled tables on both databases. `cbi`
+ * is declared with a primary key and a unique constraint, and both backing indexes are
+ * commented — the generated names are PostgreSQL's conventional `cbi_pkey` and `cbi_b_key`,
+ * so the flag exercises the primary-key and unique-constraint row paths. `cbu` is built the
+ * `USING INDEX` way: a unique index is created and commented first, then consumed by a named
+ * unique constraint, which PostgreSQL renames to the constraint's name (`cbu_a_idx` becomes
+ * `cbu_a_key`); pg_dump carries the renamed index and its `COMMENT ON INDEX`, never the
+ * `USING INDEX` clause, so this scene proves the catalog and the dump import agree on the
+ * post-rename object name. `cbx` adds the exclusion-constraint leg: a gist exclusion constraint
+ * whose backing index is commented, with no extension needed because the range `&&` operator
+ * class is built in. Its backing index takes the constraint name, so the dump's
+ * `COMMENT ON INDEX public.cbx_a_excl` and the catalog's `conindid` join name the same object.
+ * The models stay empty, so the diagnostics are the whole claim; `matches-import` cannot be
+ * used because the catalog now flags what the import flags, and the `flags` assertion pins the
+ * exact diagnostic list instead. pg_dump emits a late `COMMENT ON INDEX` for every one of the
+ * four, so both imports reach the same flag; the import checks sort before comparing, which
+ * keeps the pin independent of the dump's statement order.
+ */
+const constraintBackedIndexCommentsScene = (): LiveScene => {
+  /**
+   * The dropped-comment diagnostics of one import, one `kind|code|object|message` line each,
+   * sorted so the comparison pins the entries rather than the dump's statement order.
+   */
+  const droppedComments = (imported: ReadResult<Model, Diagnostic>): readonly string[] =>
+    imported.diagnostics
+      .filter((diagnostic) => diagnostic.message.startsWith('dropped comment from '))
+      .map((diagnostic) =>
+        diagnostic.kind === 'error'
+          ? `${diagnostic.kind}|${diagnostic.code}|${diagnostic.message}`
+          : `${diagnostic.kind}|${diagnostic.code}|${diagnostic.object}|${diagnostic.message}`,
+      )
+      .sort();
+
+  const expectedDroppedComments = [
+    'flag|unsupported-attribute|public.cbi_b_key|dropped comment from public.cbi_b_key',
+    'flag|unsupported-attribute|public.cbi_pkey|dropped comment from public.cbi_pkey',
+    'flag|unsupported-attribute|public.cbu_a_key|dropped comment from public.cbu_a_key',
+    'flag|unsupported-attribute|public.cbx_a_excl|dropped comment from public.cbx_a_excl',
+  ];
+
+  /** One exact `pg_description` row for an index comment, as a one-line text fact. */
+  const indexCommentCheck = (
+    description: string,
+    indexName: string,
+    expected: string,
+  ): SceneCheck => ({
+    description,
+    sql:
+      `select description from pg_description where objoid = 'public.${indexName}'::regclass` +
+      " and classoid = 'pg_class'::regclass and objsubid = 0",
+    expected,
+  });
+
+  const storedCommentChecks = (subject: string): readonly SceneCheck[] => [
+    indexCommentCheck(
+      `the ${subject} stored the primary-key backing-index comment`,
+      'cbi_pkey',
+      'pk index comment',
+    ),
+    indexCommentCheck(
+      `the ${subject} stored the unique backing-index comment`,
+      'cbi_b_key',
+      'unique index comment',
+    ),
+    indexCommentCheck(
+      `the ${subject} stored the USING INDEX comment on the renamed backing index`,
+      'cbu_a_key',
+      'using index comment',
+    ),
+    indexCommentCheck(
+      `the ${subject} stored the exclusion backing-index comment`,
+      'cbx_a_excl',
+      'exclusion index comment',
+    ),
+  ];
+
+  return {
+    name: 'constraint-backed-index-comments',
+    setupSql: [
+      'CREATE TABLE public.cbi (a integer PRIMARY KEY, b integer UNIQUE);',
+      "COMMENT ON INDEX public.cbi_pkey IS 'pk index comment';",
+      "COMMENT ON INDEX public.cbi_b_key IS 'unique index comment';",
+      'CREATE TABLE public.cbu (a integer);',
+      'CREATE UNIQUE INDEX cbu_a_idx ON public.cbu (a);',
+      "COMMENT ON INDEX public.cbu_a_idx IS 'using index comment';",
+      'ALTER TABLE public.cbu ADD CONSTRAINT cbu_a_key UNIQUE USING INDEX cbu_a_idx;',
+      'CREATE TABLE public.cbx (a int4range, CONSTRAINT cbx_a_excl EXCLUDE USING gist (a WITH &&));',
+      "COMMENT ON INDEX public.cbx_a_excl IS 'exclusion index comment';",
+    ].join('\n'),
+    baseline: model(),
+    target: model(),
+    baselineChecks: storedCommentChecks('baseline database'),
+    targetChecks: storedCommentChecks('target database'),
+    importChecks: [
+      {
+        description:
+          'the import reports no error and drops exactly the four constraint-backed index comments',
+        failure: (imported, source) => {
+          const errors = imported.diagnostics
+            .filter((diagnostic) => diagnostic.kind === 'error')
+            .map((diagnostic) => diagnostic.message);
+          if (errors.length > 0) {
+            return `${source}: the import reported errors: ${errors.join('; ')}`;
+          }
+          const dropped = droppedComments(imported);
+          return isDeepStrictEqual(dropped, expectedDroppedComments)
+            ? undefined
+            : `${source}: dropped comments: ${dropped.join('; ')}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'both dumps drop the same constraint-backed index comments',
+        failure: (applied, target) => {
+          const left = droppedComments(applied);
+          const right = droppedComments(target);
+          return isDeepStrictEqual(left, right)
+            ? undefined
+            : `applied: ${left.join('; ')} — target: ${right.join('; ')}`;
+        },
+      },
+    ],
+    introspection: {
+      assert: 'flags',
+      expected: [
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: 'public.cbi_b_key',
+          message: 'dropped comment from public.cbi_b_key',
+        },
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: 'public.cbi_pkey',
+          message: 'dropped comment from public.cbi_pkey',
+        },
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: 'public.cbu_a_key',
+          message: 'dropped comment from public.cbu_a_key',
+        },
+        {
+          kind: 'flag',
+          code: 'unsupported-attribute',
+          object: 'public.cbx_a_excl',
+          message: 'dropped comment from public.cbx_a_excl',
+        },
+      ],
+    },
+  };
+};
+
+/**
  * The truncated-name round trip: a table whose unnamed index, unique constraint, check
  * constraint, and foreign key all generate names longer than PostgreSQL's 63-byte identifier
  * limit, plus an unnamed baseline index the target drops. The sizes are qualified so the
@@ -5179,7 +6460,7 @@ const truncatedNameRoundTripScene = (): LiveScene => {
           if (drop.kind !== 'drop-index') return `first step: ${drop.kind}`;
           if (
             drop.index.name !== undefined ||
-            drop.index.columns.join(',') !== 'superseded_originator_reference_value'
+            joinIndexElements(drop.index.columns) !== 'superseded_originator_reference_value'
           ) {
             return `the drop does not name the unnamed superseded index`;
           }
@@ -5236,7 +6517,9 @@ const truncatedNameRoundTripScene = (): LiveScene => {
               .map((index) => index.name)
               .join(',')}`;
           }
-          const indexColumns = ledger.indexes.map((index) => index.columns.join(',')).join('; ');
+          const indexColumns = ledger.indexes
+            .map((index) => joinIndexElements(index.columns))
+            .join('; ');
           if (indexColumns !== 'originator_transaction_reference_number') {
             return `${source}: indexes: ${indexColumns}`;
           }
@@ -5405,12 +6688,12 @@ const unnamedFkRoundTripScene = (): LiveScene => {
  * The view round trip: a view redefined in place, a materialized view rewritten, a view removed,
  * two views added (one with a local check option), and a view changed from plain to
  * materialized. The tables are identical on both sides, so every step in the plan is a view
- * step. The target build additionally carries a unique index on the materialized view through
- * `targetExtraSql`, an object the model cannot declare; the target dump's import must skip it
- * by name, and the applied database (which never had it) must not report that skip. Neither
- * dump pins `pg_get_viewdef` text: the anchor checks only ask that the server's own deparse
- * mentions the column and table the definition names, and the cross-import check compares the
- * two server-derived imports to each other.
+ * step. The target model additionally carries a unique index on the rewritten materialized
+ * view, so the migration creates it with the matview as its owner and both dumps import it;
+ * the import pin asserts the index is present and that no `table not imported` skip remains.
+ * Neither dump pins `pg_get_viewdef` text: the anchor checks only ask that the server's own
+ * deparse mentions the column and table the definition names, and the cross-import check
+ * compares the two server-derived imports to each other.
  */
 const viewRoundTripScene = (): LiveScene => {
   const accounts = table('accounts', {
@@ -5445,6 +6728,7 @@ const viewRoundTripScene = (): LiveScene => {
       view('account_totals', {
         materialized: true,
         definition: 'SELECT id, name, balance FROM accounts WHERE active AND balance >= 0',
+        indexes: [{ name: 'account_totals_id_idx', unique: true, columns: ['id'] }],
       }),
       view('active_accounts', {
         definition: 'SELECT id, name, balance FROM accounts WHERE active AND balance > 0',
@@ -5483,7 +6767,6 @@ const viewRoundTripScene = (): LiveScene => {
     name: 'view-round-trip',
     baseline,
     target,
-    targetExtraSql: 'CREATE UNIQUE INDEX account_totals_id_idx ON public.account_totals (id);',
     baselineChecks: [
       {
         description: 'the baseline account_totals is a materialized view',
@@ -5594,37 +6877,30 @@ const viewRoundTripScene = (): LiveScene => {
         },
       },
       {
-        description: 'only the target dump reports the matview index skip, by name',
+        description: 'both dumps import the matview index with no table-not-imported skip',
         failure: (imported, source) => {
-          const named = imported.diagnostics.filter((diagnostic) =>
-            diagnostic.message.includes('account_totals_id_idx'),
-          );
-          if (source === 'target') {
-            if (named.length !== 1) {
-              return `expected exactly one account_totals_id_idx diagnostic, got ${named.length}`;
-            }
-            const [diagnostic] = named;
-            const expected = 'skipped CREATE INDEX account_totals_id_idx (table not imported)';
-            if (diagnostic?.kind !== 'skip' || diagnostic.message !== expected) {
-              return `expected skip ${JSON.stringify(expected)}, got ${String(diagnostic?.kind)} ${JSON.stringify(diagnostic?.message)}`;
-            }
-            if (diagnostic.object !== 'account_totals_id_idx') {
-              return `the skip names ${String(diagnostic.object)}, expected account_totals_id_idx`;
-            }
-          } else if (named.length !== 0) {
-            return `the applied import must not report the matview index skip: ${named
-              .map((diagnostic) => diagnostic.message)
-              .join('; ')}`;
+          const totals = findView(imported, 'account_totals');
+          if (totals === undefined) return `${source}: account_totals is not imported`;
+          const indexes = totals.indexes ?? [];
+          if (indexes.length !== 1) {
+            return `${source}: account_totals imported ${indexes.length} indexes, expected 1`;
           }
-          const otherViewSkips = imported.diagnostics.filter(
+          const [index] = indexes;
+          if (index?.name !== undefined) {
+            return `${source}: the generated index name survived as ${String(index.name)}`;
+          }
+          if (index?.unique !== true || joinIndexElements(index.columns) !== 'id') {
+            return `${source}: the imported index is ${JSON.stringify(index)}`;
+          }
+          const skips = imported.diagnostics.filter(
             (diagnostic) =>
               diagnostic.kind === 'skip' &&
-              diagnostic.message.toLowerCase().includes('view') &&
-              !diagnostic.message.includes('account_totals_id_idx'),
+              (diagnostic.message.includes('table not imported') ||
+                diagnostic.message.includes('account_totals_id_idx')),
           );
-          return otherViewSkips.length === 0
+          return skips.length === 0
             ? undefined
-            : `unexpected view skips: ${otherViewSkips
+            : `${source}: unexpected index skips: ${skips
                 .map((diagnostic) => diagnostic.message)
                 .join('; ')}`;
         },
@@ -5647,6 +6923,308 @@ const viewRoundTripScene = (): LiveScene => {
               )}`,
       },
     ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * The materialized-view index round trip: a definition rewrite that drops the old matview's
+ * indexes and re-creates all four target indexes — named plain, named unique, unnamed
+ * (canonicalized back from its server-generated name), and concurrent — on the owning matview.
+ * A second, distinctly named matview carries an index and is removed by the migration, so the
+ * post-migration `pg_indexes` read proves the index disappeared with its view under RESTRICT
+ * without confusing it with the rewrite target. Both dumps describe a database that ends in the
+ * target state, so `importChecks` pin the exact imported index inventory on each side and
+ * `crossImportChecks` compare the two server-derived imports rather than a catalog read, which still reports `view.columns` and `view.dependsOn` facts the scene declines to claim parity on.
+ */
+const matviewIndexRoundTripScene = (): LiveScene => {
+  const baseline: Model = {
+    tables: [],
+    sequences: [],
+    views: [
+      view('mv_round_trip', {
+        materialized: true,
+        definition: "SELECT 1 AS id, 'a'::text AS label",
+        indexes: [
+          { name: 'mv_rt_old_plain', unique: false, columns: ['id'] },
+          { name: 'mv_rt_old_unique', unique: true, columns: ['label'] },
+        ],
+      }),
+      view('mv_drop_probe', {
+        materialized: true,
+        definition: 'SELECT 3 AS id',
+        indexes: [{ name: 'mv_drop_probe_idx', unique: false, columns: ['id'] }],
+      }),
+    ],
+    extensions: [],
+  };
+  const target: Model = {
+    tables: [],
+    sequences: [],
+    views: [
+      view('mv_round_trip', {
+        materialized: true,
+        definition: "SELECT 2 AS id, 'b'::text AS label",
+        indexes: [
+          { name: 'mv_rt_plain', unique: false, columns: ['id'] },
+          { name: 'mv_rt_unique', unique: true, columns: ['label'] },
+          { unique: false, columns: ['id', 'label'] },
+          { name: 'mv_rt_concurrent', unique: false, columns: ['label'], concurrently: true },
+        ],
+      }),
+    ],
+    extensions: [],
+  };
+
+  /** The index inventory both dumps import, in the importer's name-first sort order. */
+  const importedIndexes: readonly Index[] = [
+    { unique: false, columns: ['id', 'label'] },
+    { name: 'mv_rt_concurrent', unique: false, columns: ['label'] },
+    { name: 'mv_rt_plain', unique: false, columns: ['id'] },
+    { name: 'mv_rt_unique', unique: true, columns: ['label'] },
+  ];
+  const roundTripIn = (imported: ReadResult<Model, Diagnostic>): View | undefined =>
+    imported.model.views.find(
+      (candidate) => candidate.schema === 'public' && candidate.name === 'mv_round_trip',
+    );
+  const indexesIn = (imported: ReadResult<Model, Diagnostic>): readonly Index[] | undefined =>
+    roundTripIn(imported)?.indexes;
+  const describeIndexes = (indexes: readonly Index[] | undefined): string =>
+    JSON.stringify(
+      indexes?.map((index) => ({
+        name: index.name ?? '<unnamed>',
+        unique: index.unique,
+        columns: index.columns,
+      })) ?? '<missing>',
+    );
+
+  return {
+    name: 'matview-index-round-trip',
+    baseline,
+    target,
+    baselineChecks: [
+      {
+        description: 'the baseline rewrite target is a materialized view',
+        sql: relKindOf('mv_round_trip'),
+        expected: 'm',
+      },
+      {
+        description: 'the separately named auto-drop probe is a materialized view',
+        sql: relKindOf('mv_drop_probe'),
+        expected: 'm',
+      },
+      {
+        description: 'the auto-drop probe carries its index before the migration',
+        sql: indexesOf('mv_drop_probe'),
+        expected: 'mv_drop_probe_idx',
+      },
+    ],
+    targetChecks: [
+      {
+        description: 'the target rebuild is a materialized view',
+        sql: relKindOf('mv_round_trip'),
+        expected: 'm',
+      },
+      {
+        description: 'the target build carries all four matview indexes',
+        sql: indexesOf('mv_round_trip'),
+        expected: 'mv_round_trip_id_label_idx,mv_rt_concurrent,mv_rt_plain,mv_rt_unique',
+      },
+      {
+        description: 'the target build has no auto-drop probe',
+        sql: relationExists('mv_drop_probe'),
+        expected: 'f',
+      },
+    ],
+    planChecks: [
+      {
+        description:
+          'the rewrite drops the old indexes, then creates all four target indexes on the matview',
+        failure: (steps, migration) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          const expectedKinds =
+            'drop-index,drop-index,drop-view,drop-view,create-view,' +
+            'create-index,create-index,create-index,create-index-concurrently';
+          if (kinds !== expectedKinds) return `unexpected steps: ${kinds}`;
+          const owner = {
+            kind: 'materialized-view',
+            view: { schema: 'public', name: 'mv_round_trip' },
+          };
+          for (const [position, step] of steps.entries()) {
+            if (!('owner' in step)) continue;
+            if (!isDeepStrictEqual(step.owner, owner)) {
+              return `step ${position + 1} owner: ${JSON.stringify(step.owner)}`;
+            }
+          }
+          const groups = migration.groups
+            .map(
+              (group) =>
+                `${group.transactional ? 'wrapped' : 'standalone'}[${group.start},${group.end})`,
+            )
+            .join(' ');
+          return groups === 'wrapped[0,8) standalone[8,9)'
+            ? undefined
+            : `unexpected groups: ${groups}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migrated rewrite target is still a materialized view',
+        sql: relKindOf('mv_round_trip'),
+        expected: 'm',
+      },
+      {
+        description: 'the migrated matview carries all four target indexes',
+        sql: indexesOf('mv_round_trip'),
+        expected: 'mv_round_trip_id_label_idx,mv_rt_concurrent,mv_rt_plain,mv_rt_unique',
+      },
+      {
+        description: 'the named target index is unique',
+        sql: indexIsUnique('mv_rt_unique'),
+        expected: 't',
+      },
+      {
+        description: 'the concurrent matview index applied as a valid index',
+        sql: indexIsValid('mv_rt_concurrent'),
+        expected: 't',
+      },
+      {
+        description: 'dropping the probe matview auto-dropped every index row',
+        sql: indexesOf('mv_drop_probe'),
+        expected: '',
+      },
+      {
+        description: 'the probe matview itself is gone',
+        sql: relationExists('mv_drop_probe'),
+        expected: 'f',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import all four matview indexes, unnamed one canonicalized',
+        failure: (imported, source) => {
+          const indexes = indexesIn(imported);
+          if (!isDeepStrictEqual(indexes, importedIndexes)) {
+            return `${source}: indexes: ${describeIndexes(indexes)}`;
+          }
+          const probe = imported.model.views.find(
+            (candidate) => candidate.name === 'mv_drop_probe',
+          );
+          if (probe !== undefined) return `${source}: the removed probe matview was imported`;
+          const skips = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'skip' &&
+              (diagnostic.message.includes('table not imported') ||
+                diagnostic.message.includes('indexes are not supported')),
+          );
+          return skips.length === 0
+            ? undefined
+            : `${source}: index skips: ${skips.map((item) => item.message).join('; ')}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports carry the same genuinely imported indexes',
+        failure: (applied, expected) => {
+          const appliedIndexes = indexesIn(applied);
+          const targetIndexes = indexesIn(expected);
+          if (!isDeepStrictEqual(appliedIndexes, importedIndexes)) {
+            return `applied: indexes: ${describeIndexes(appliedIndexes)}`;
+          }
+          if (!isDeepStrictEqual(targetIndexes, importedIndexes)) {
+            return `target: indexes: ${describeIndexes(targetIndexes)}`;
+          }
+          return isDeepStrictEqual(appliedIndexes, targetIndexes)
+            ? undefined
+            : `the two imports disagree: ${describeIndexes(appliedIndexes)} vs ${describeIndexes(targetIndexes)}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * The materialized-view index comment round trip: both models are empty; `setupSql` creates the
+ * matview, the server-synthesized-named index, and its comment on both databases. The dump
+ * import resolves the comment by stored name and then canonicalizes the synthesized name back
+ * to unnamed while preserving the comment; `matches-import` compares catalog introspection to
+ * the applied dump's import with the view ignores. Red before the #356 fix (the import dropped
+ * the comment with a flag). `pg_dump` always emits explicit index names, so the
+ * synthesized-lookup branch itself is unit-tested only.
+ */
+const matviewIndexCommentRoundTripScene = (): LiveScene => {
+  const setupSql = [
+    'CREATE MATERIALIZED VIEW public.mv_comment AS SELECT 1 AS id WITH NO DATA;',
+    'CREATE INDEX mv_comment_id_idx ON public.mv_comment (id);',
+    "COMMENT ON INDEX public.mv_comment_id_idx IS 'matview index comment';",
+  ].join('\n');
+  const expectedIndexes: readonly Index[] = [
+    { unique: false, columns: ['id'], comment: 'matview index comment' },
+  ];
+  const matviewChecks = (subject: string): readonly SceneCheck[] => [
+    {
+      description: `the ${subject} holds the commented materialized view`,
+      sql: relationExists('mv_comment'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} holds the matview index`,
+      sql: indexesOf('mv_comment'),
+      expected: 'mv_comment_id_idx',
+    },
+    {
+      description: `the ${subject} stored the matview index comment`,
+      sql: "select coalesce(pg_catalog.obj_description('public.mv_comment_id_idx'::regclass, 'pg_class'), '')",
+      expected: 'matview index comment',
+    },
+  ];
+
+  return {
+    name: 'matview-index-comment-round-trip',
+    baseline: model(),
+    target: model(),
+    setupSql,
+    baselineChecks: matviewChecks('baseline database'),
+    checks: matviewChecks('migrated database'),
+    importChecks: [
+      {
+        description:
+          'both imports carry the single materialized view with its index comment and no related diagnostic',
+        failure: (imported, source) => {
+          const views = imported.model.views;
+          if (
+            views.length !== 1 ||
+            views[0]?.name !== 'mv_comment' ||
+            views[0]?.materialized !== true
+          ) {
+            return `${source}: imported views ${JSON.stringify(
+              views.map((view) => ({ name: view.name, materialized: view.materialized })),
+            )}`;
+          }
+          if (!isDeepStrictEqual(views[0].indexes, expectedIndexes)) {
+            return `${source}: indexes ${JSON.stringify(views[0].indexes)}`;
+          }
+          const offending = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'error' ||
+              diagnostic.message.includes('mv_comment') ||
+              diagnostic.message.startsWith('dropped comment'),
+          );
+          return offending.length === 0
+            ? undefined
+            : `${source}: diagnostics: ${offending
+                .map((diagnostic) => `${diagnostic.kind}: ${diagnostic.message}`)
+                .join('; ')}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
   };
 };
 
@@ -5694,6 +7272,12 @@ const extensionCount = (name: string): string =>
  * at most one check constraint per table). The label is the relation, member, structure, or
  * extension the comment belongs to, so a mismatch names the object and both texts. Values are
  * JSON-quoted, and `absent` (never a JSON-quoted text) means the entity states no comment.
+ *
+ * Identity-sequence and view-column entries are added only when the comment is defined. Existing
+ * comment scenes hand-build target views with no `columns`, while their dump imports model the
+ * output-column names, so unconditional entries would report every present column as absent on
+ * one side; emitting only stated comments still surfaces a lost, added, or invented comment by
+ * key or value and leaves uncommented identities and view columns unchanged.
  */
 function commentInventory(model: Model): ReadonlyMap<string, string> {
   const inventory = new Map<string, string>();
@@ -5709,6 +7293,9 @@ function commentInventory(model: Model): ReadonlyMap<string, string> {
     add('table', relation, table.comment);
     for (const column of table.columns) {
       add('column', [...relation, column.name], column.comment);
+      if (column.identity?.comment !== undefined) {
+        add('identity-sequence', [...relation, column.name], column.identity.comment);
+      }
     }
     if (table.primaryKey !== undefined) {
       add('primary-key', relation, table.primaryKey.comment);
@@ -5747,6 +7334,11 @@ function commentInventory(model: Model): ReadonlyMap<string, string> {
   }
   for (const view of model.views) {
     add('view', [view.schema, view.name, view.materialized], view.comment);
+    for (const column of view.columns ?? []) {
+      if (column.comment !== undefined) {
+        add('view-column', [view.schema, view.name, column.name], column.comment);
+      }
+    }
   }
   for (const extension of model.extensions) {
     add('extension', [extension.name], extension.comment);
@@ -6008,6 +7600,7 @@ const commentIntrospectionScene = (): LiveScene => {
       },
     ],
     introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
   };
 };
 
@@ -6036,10 +7629,9 @@ interface ReassertedComment {
  * compare every entity's imported comment, keyed by its model identity, against the target model,
  * so a dump-import loss fails by object and text. The cross-import check then compares the two
  * server-derived imports — structure through `diff`, comments through the inventory — so a
- * comment mismatch fails by entity with both texts. There is no `introspection` assertion: the
- * target also carries constraint and index comments, and catalog introspection does not read
- * those until slice 2 (#146 follow-up), so a comment-carrying model is intentionally not what
- * it returns.
+ * comment mismatch fails by entity with both texts. It also declares `matches-import`: slice 2
+ * (#146 follow-up) completed the catalog's constraint and index comment reads, so the catalog
+ * read must return the whole comment-carrying model the applied dump imports.
  */
 const commentRoundTripScene = (): LiveScene => {
   const specialBaseline = "Owner's \\ draft\nline one — naïve ☃";
@@ -6589,7 +8181,7 @@ const commentRoundTripScene = (): LiveScene => {
             (candidate) =>
               candidate.name === undefined &&
               !candidate.unique &&
-              candidate.columns.join(',') === 'code',
+              joinIndexElements(candidate.columns) === 'code',
           );
           if (index === undefined) {
             return `${source}: the unnamed (code) index is missing or named: ${JSON.stringify(
@@ -6660,6 +8252,259 @@ const commentRoundTripScene = (): LiveScene => {
         },
       },
     ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * The identity-view-comments scene: an identity column's sequence comment and a plain view's
+ * output-column comments travel baseline -> migration -> target build -> both dumps, with the
+ * structure otherwise identical so the plan is comment-only. The table `counters` has an
+ * `integer` identity column whose named sequence `public.counters_id_seq` carries a comment that
+ * changes, and the plain view `counter_view` has all-aliased expression targets so `pg_dump`
+ * preserves the aliases and the importer models the output columns; `counter_id`'s comment
+ * changes, `doubled` gains a comment, and the whole-view comment stays unchanged on both sides.
+ *
+ * `baselineChecks`, `targetChecks`, and `checks` pin the server's stored descriptions through
+ * `relationComment` for the identity sequence and whole view and `columnComment` for the view's
+ * output columns. `planChecks` pin that every step is a comment step with the expected count and
+ * that rendering emits `COMMENT ON SEQUENCE public.counters_id_seq` and `COMMENT ON COLUMN
+ * public.counter_view.<column>` statements. `importChecks` compare the extended `commentInventory`
+ * of each dump's import against the target model and reject any `dropped comment` diagnostic, and
+ * `crossImportChecks` compare the applied and target imports by structure, comment inventory, and
+ * deep equality.
+ *
+ * The truthful `matches-import` split: comparing the catalog read with the dump import covers
+ * the identity comment (`column.identity.comment` is not ignored), but it does not cover the
+ * catalog `ViewOutputColumn.comment` because `withoutIgnoredFacts` deletes `view.columns`
+ * wholesale from both sides and no per-field narrowing exists. Catalog `ViewOutputColumn.comment`
+ * is pinned by the catalog unit tests, the scene's SQL checks pin the server's stored
+ * `col_description` values, and `importChecks`/`commentInventory` pin the dump import against the
+ * target model.
+ */
+const identityViewCommentsScene = (): LiveScene => {
+  const identityBaselineComment = 'counters id sequence, baseline';
+  const identityTargetComment = 'counters id sequence, target';
+  const viewComment = 'counter view comment';
+  const counterIdBaselineComment = 'counter id, baseline';
+  const counterIdTargetComment = 'counter id, target';
+  const doubledTargetComment = 'doubled value, target';
+
+  const counters = (identityComment: string): Table =>
+    table('counters', {
+      columns: [
+        column('id', {
+          type: 'integer',
+          notNull: true,
+          identity: {
+            ...identityColumn('integer', { sequenceName: sequenceIdentity('counters_id_seq') }),
+            comment: identityComment,
+          },
+        }),
+        column('label'),
+      ],
+    });
+
+  const baseline: Model = {
+    tables: [counters(identityBaselineComment)],
+    sequences: [],
+    views: [
+      view('counter_view', {
+        definition: 'SELECT id + 0 AS counter_id, id * 2 AS doubled FROM public.counters',
+        columns: [
+          { name: 'counter_id', type: '', comment: counterIdBaselineComment },
+          { name: 'doubled', type: '' },
+        ],
+        comment: viewComment,
+      }),
+    ],
+    extensions: [],
+  };
+  const target: Model = {
+    tables: [counters(identityTargetComment)],
+    sequences: [],
+    views: [
+      view('counter_view', {
+        definition: 'SELECT id + 0 AS counter_id, id * 2 AS doubled FROM public.counters',
+        columns: [
+          { name: 'counter_id', type: '', comment: counterIdTargetComment },
+          { name: 'doubled', type: '', comment: doubledTargetComment },
+        ],
+        comment: viewComment,
+      }),
+    ],
+    extensions: [],
+  };
+
+  const targetStateChecks = (subject: string): readonly SceneCheck[] => [
+    commentCheck(
+      `the ${subject} stored the changed identity-sequence comment`,
+      relationComment('counters_id_seq'),
+      identityTargetComment,
+    ),
+    commentCheck(
+      `the ${subject} stored the changed counter_view.counter_id comment`,
+      columnComment('counter_view', 'counter_id'),
+      counterIdTargetComment,
+    ),
+    commentCheck(
+      `the ${subject} stored the added counter_view.doubled comment`,
+      columnComment('counter_view', 'doubled'),
+      doubledTargetComment,
+    ),
+    commentCheck(
+      `the ${subject} kept the whole-view comment`,
+      relationComment('counter_view'),
+      viewComment,
+    ),
+  ];
+
+  return {
+    name: 'identity-view-comments',
+    baseline,
+    target,
+    baselineChecks: [
+      commentCheck(
+        'the baseline stored the identity-sequence comment',
+        relationComment('counters_id_seq'),
+        identityBaselineComment,
+      ),
+      commentCheck(
+        'the baseline stored the counter_view.counter_id comment',
+        columnComment('counter_view', 'counter_id'),
+        counterIdBaselineComment,
+      ),
+      commentCheck(
+        'the baseline counter_view.doubled carries no comment',
+        columnComment('counter_view', 'doubled'),
+        undefined,
+      ),
+      commentCheck(
+        'the baseline stored the whole-view comment',
+        relationComment('counter_view'),
+        viewComment,
+      ),
+    ],
+    targetChecks: targetStateChecks('target build'),
+    planChecks: [
+      {
+        description: 'a comment-only change plans three comment steps and no structural work',
+        failure: (steps) => {
+          const structural = steps.filter((step) => step.kind !== 'comment');
+          if (structural.length > 0) {
+            return `non-comment steps: ${structural.map((step) => step.kind).join(', ')}`;
+          }
+          const targets = steps.flatMap((step) =>
+            step.kind === 'comment' ? [step.target.kind] : [],
+          );
+          const expectedTargets = ['view-column', 'view-column', 'identity-sequence'];
+          if (!isDeepStrictEqual(targets, expectedTargets)) {
+            return `comment targets: ${JSON.stringify(targets)}, expected ${JSON.stringify(
+              expectedTargets,
+            )}`;
+          }
+          return steps.length === 3
+            ? undefined
+            : `comment steps: ${steps.length}, expected 3 (${steps
+                .map((step) => step.kind)
+                .join(', ')})`;
+        },
+      },
+      {
+        description:
+          'the rendered migration emits COMMENT ON SEQUENCE and COMMENT ON COLUMN statements',
+        failure: (_steps, migration, serverMajor) => {
+          const sql = renderSql(migration, { targetVersion: serverMajor });
+          const expected = [
+            `COMMENT ON COLUMN public.counter_view.counter_id IS '${counterIdTargetComment}';`,
+            `COMMENT ON COLUMN public.counter_view.doubled IS '${doubledTargetComment}';`,
+            `COMMENT ON SEQUENCE public.counters_id_seq IS '${identityTargetComment}';`,
+          ];
+          const missing = expected.filter((statement) => !sql.includes(statement));
+          return missing.length === 0
+            ? undefined
+            : `missing statements: ${missing.join(' | ')}; sql: ${JSON.stringify(sql)}`;
+        },
+      },
+    ],
+    checks: targetStateChecks('migrated database'),
+    importChecks: [
+      {
+        description:
+          'both imports carry every target comment, including the identity sequence and view output columns',
+        failure: (imported) => {
+          const differences = commentInventoryDifferences(
+            commentInventory(imported.model),
+            commentInventory(target),
+            'imported',
+            'target',
+          );
+          return differences.length === 0
+            ? undefined
+            : `the imported comments differ from the target model:\n${differences.join('\n')}`;
+        },
+      },
+      {
+        description: 'the import names no dropped comment and skips no modeled COMMENT ON',
+        failure: (imported, source) => {
+          const dropped = imported.diagnostics.filter((diagnostic) =>
+            diagnostic.message.startsWith('dropped comment'),
+          );
+          if (dropped.length > 0) {
+            return `${source}: dropped comments: ${dropped
+              .map((diagnostic) => diagnostic.message)
+              .join('; ')}`;
+          }
+          const skipped = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'skip' &&
+              /^skipped COMMENT ON (TABLE|COLUMN|SEQUENCE|VIEW|MATERIALIZED VIEW|INDEX|CONSTRAINT)\b/.test(
+                diagnostic.message,
+              ),
+          );
+          return skipped.length === 0
+            ? undefined
+            : `${source}: skipped modeled comments: ${skipped
+                .map((diagnostic) => diagnostic.message)
+                .join('; ')}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description:
+          'the applied and target imports agree on every identity, structure, and comment',
+        failure: (applied, expected) => {
+          const structural = diff(applied.model, expected.model);
+          if (structural.length > 0) {
+            return `the server-derived imports differ structurally:\n${JSON.stringify(
+              structural,
+              null,
+              2,
+            )}`;
+          }
+          const differences = commentInventoryDifferences(
+            commentInventory(applied.model),
+            commentInventory(expected.model),
+            'applied',
+            'target',
+          );
+          if (differences.length > 0) {
+            return `the server-derived imports differ in their comments:\n${differences.join('\n')}`;
+          }
+          return isDeepStrictEqual(applied.model, expected.model)
+            ? undefined
+            : `the server-derived imports differ beyond structure and comments:\n${JSON.stringify(
+                { applied: applied.model, target: expected.model },
+                null,
+                2,
+              )}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
   };
 };
 
@@ -6673,9 +8518,8 @@ const commentRoundTripScene = (): LiveScene => {
  *
  * The catalog checks pin `extnamespace` through `pg_namespace` and the comment through
  * `obj_description(oid, 'pg_extension')`, so a write that updates the model but not the server
- * cannot pass. The scene declares no introspection assertion: the catalog reader returns
- * `extensions: []` until the follow-up, so `matches-import` cannot hold for a model carrying
- * extensions.
+ * cannot pass. Its `introspection` assertion is `matches-import`: the catalog read returns the
+ * target's extensions and excludes built-in `plpgsql` by the OID rule.
  */
 const extensionRoundTripScene = (): LiveScene => {
   const hstoreBaselineComment = 'Key-value pairs (baseline)';
@@ -6865,14 +8709,207 @@ const extensionRoundTripScene = (): LiveScene => {
         },
       },
     ],
+    introspection: { assert: 'matches-import' },
   };
 };
 
 /**
- * The export round trip: the migrated database is built by applying exactly the SQL `export`
- * prints. `baseline` is the empty model, and there is no `setupSql` or `targetExtraSql`, so the
- * applied database starts with only `public`: its baseline build is empty, its target build is
- * `renderSql(plan(empty, target))` — the exported DDL — and the migration is the same plan.
+ * The extension-member scene: `pg_buffercache` is installed in `public` and a table with its
+ * primary key, check constraint, and a policy, a standalone index, a sequence, a trigger
+ * function, a trigger, a view, and a rule are added to it with `ALTER EXTENSION … ADD`. The
+ * policy is created on the extension-owned table without its own membership row. PostgreSQL
+ * records an own `deptype = 'e'` row only for the table, sequence, view, and function; the
+ * constraints, index, trigger, rule, and policy are member-owned child rows with no own `'e'`
+ * row. Both models are empty, so the round trip's dumps omit every member (a normal dump never
+ * emits extension members) and both imports model only the `pg_buffercache` extension in
+ * `public`; the `matches-import` introspection assertion proves the catalog read drops every
+ * member, child row, and policy on a member relation and agrees with the applied dump's import.
+ */
+const extensionMemberFilterScene = (): LiveScene => {
+  const setupSql = [
+    'CREATE EXTENSION IF NOT EXISTS pg_buffercache WITH SCHEMA public;',
+    "CREATE TABLE public.extension_member_table (id integer NOT NULL, label text NOT NULL, CONSTRAINT extension_member_table_pkey PRIMARY KEY (id), CONSTRAINT extension_member_table_label_check CHECK (label <> ''));",
+    'CREATE INDEX extension_member_table_label_idx ON public.extension_member_table (label);',
+    'CREATE SEQUENCE public.extension_member_sequence;',
+    'CREATE FUNCTION public.extension_member_trigger_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;',
+    'CREATE TRIGGER extension_member_trigger BEFORE INSERT ON public.extension_member_table FOR EACH ROW EXECUTE FUNCTION public.extension_member_trigger_fn();',
+    'CREATE VIEW public.extension_member_view AS SELECT id, label FROM public.extension_member_table;',
+    'CREATE RULE extension_member_rule AS ON INSERT TO public.extension_member_view DO INSTEAD NOTHING;',
+    'ALTER EXTENSION pg_buffercache ADD TABLE public.extension_member_table;',
+    'CREATE POLICY extension_member_policy ON public.extension_member_table USING (id > 0);',
+    'ALTER EXTENSION pg_buffercache ADD SEQUENCE public.extension_member_sequence;',
+    'ALTER EXTENSION pg_buffercache ADD VIEW public.extension_member_view;',
+    'ALTER EXTENSION pg_buffercache ADD FUNCTION public.extension_member_trigger_fn();',
+  ].join('\n');
+
+  const extensionMemberCount = (classid: string, objid: string): string =>
+    `select count(*) from pg_catalog.pg_depend` +
+    ` where classid = 'pg_catalog.${classid}'::regclass` +
+    ` and objid = ${objid} and objsubid = 0` +
+    ` and refclassid = 'pg_catalog.pg_extension'::regclass and deptype = 'e'`;
+
+  const memberChecks = (subject: string): readonly SceneCheck[] => [
+    {
+      description: `the ${subject} installed pg_buffercache in public`,
+      sql: extensionSchema('pg_buffercache'),
+      expected: 'public',
+    },
+    {
+      description: `the ${subject} physically holds the member table`,
+      sql: relationExists('extension_member_table'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member view`,
+      sql: relationExists('extension_member_view'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member sequence`,
+      sql: relationExists('extension_member_sequence'),
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member trigger function`,
+      sql: "select to_regprocedure('public.extension_member_trigger_fn()') is not null",
+      expected: 't',
+    },
+    {
+      description: `the ${subject} physically holds the member table's policy`,
+      sql: "select count(*) from pg_catalog.pg_policy where polrelid = 'public.extension_member_table'::regclass and polname = 'extension_member_policy'",
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member table`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_table'::regclass"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member sequence`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_sequence'::regclass"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member view`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_view'::regclass"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has one own 'e' row for the member function`,
+      sql: extensionMemberCount('pg_proc', "'public.extension_member_trigger_fn()'::regprocedure"),
+      expected: '1',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's primary key`,
+      sql: extensionMemberCount(
+        'pg_constraint',
+        "(select oid from pg_catalog.pg_constraint where conrelid = 'public.extension_member_table'::regclass and conname = 'extension_member_table_pkey')",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's check constraint`,
+      sql: extensionMemberCount(
+        'pg_constraint',
+        "(select oid from pg_catalog.pg_constraint where conrelid = 'public.extension_member_table'::regclass and conname = 'extension_member_table_label_check')",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's index`,
+      sql: extensionMemberCount('pg_class', "'public.extension_member_table_label_idx'::regclass"),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's trigger`,
+      sql: extensionMemberCount(
+        'pg_trigger',
+        "(select oid from pg_catalog.pg_trigger where tgrelid = 'public.extension_member_table'::regclass and tgname = 'extension_member_trigger' and not tgisinternal)",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member view's rule`,
+      sql: extensionMemberCount(
+        'pg_rewrite',
+        "(select oid from pg_catalog.pg_rewrite where ev_class = 'public.extension_member_view'::regclass and rulename = 'extension_member_rule')",
+      ),
+      expected: '0',
+    },
+    {
+      description: `the ${subject} has no own 'e' row on the member table's policy`,
+      sql: extensionMemberCount(
+        'pg_policy',
+        "(select oid from pg_catalog.pg_policy where polrelid = 'public.extension_member_table'::regclass and polname = 'extension_member_policy')",
+      ),
+      expected: '0',
+    },
+  ];
+
+  return {
+    name: 'extension-member-filter',
+    baseline: model(),
+    target: model(),
+    setupSql,
+    baselineChecks: memberChecks('baseline'),
+    checks: memberChecks('migrated database'),
+    importChecks: [
+      {
+        description:
+          'both imports model only the pg_buffercache extension in public and no member or child object',
+        failure: (imported, source) => {
+          const extensions = imported.model.extensions;
+          if (
+            extensions.length !== 1 ||
+            extensions[0]?.name !== 'pg_buffercache' ||
+            extensions[0]?.schema !== 'public'
+          ) {
+            return `${source}: imported extensions ${JSON.stringify(extensions)}`;
+          }
+          const counts: ReadonlyArray<readonly [string, number]> = [
+            ['tables', imported.model.tables.length],
+            ['views', imported.model.views.length],
+            ['sequences', imported.model.sequences.length],
+            ['routines', (imported.model.routines ?? []).length],
+            ['triggers', (imported.model.triggers ?? []).length],
+            ['rules', (imported.model.rules ?? []).length],
+          ];
+          const leaked = counts.filter(([, count]) => count !== 0);
+          return leaked.length === 0
+            ? undefined
+            : `${source}: imported member objects ${leaked
+                .map(([kind, count]) => `${kind}=${count}`)
+                .join(', ')}`;
+        },
+      },
+      {
+        description:
+          'the import reports no error diagnostic and no diagnostic naming an extension or member',
+        failure: (imported, source) => {
+          const offending = imported.diagnostics.filter(
+            (diagnostic) =>
+              diagnostic.kind === 'error' ||
+              diagnostic.message.toLowerCase().includes('extension') ||
+              diagnostic.message.toLowerCase().includes('member'),
+          );
+          return offending.length === 0
+            ? undefined
+            : `${source}: diagnostics: ${offending
+                .map((diagnostic) => `${diagnostic.kind}: ${diagnostic.message}`)
+                .join('; ')}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * The export round trip: the migrated database is built by applying the rendered SQL behind the
+ * CLI Export artifact. `baseline` is the empty model, and there is no `setupSql` or
+ * `targetExtraSql`, so the applied database starts with only `public`: its baseline build is empty,
+ * its target build is `renderSql(plan(empty, target))` — the exported DDL without the CLI's
+ * generated DDL banner — and the migration is the same plan.
  * Both non-public schemas, `app` and the quoted mixed-case `"Weird Schema"`, hold two tables;
  * `app` also hosts an exported sequence and view, and the tables carry a table comment and a
  * column comment, so the export must carry `CREATE SCHEMA`, `CREATE TABLE`, `CREATE SEQUENCE`,
@@ -7039,6 +9076,1665 @@ const exportRoundTripScene = (): LiveScene => {
         },
       },
     ],
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * The dependent-view chain: three plain views whose recorded `view` dependencies order both
+ * phases. A rename on the base view forces drop+create, and the two dependents are scheduled as
+ * replaces and converted to drop+create, so the plan drops leaf, middle, base and creates base,
+ * middle, leaf. The live apply proves that order against PostgreSQL's own `_RETURN` dependencies;
+ * the plan check names the order the round trip alone cannot see. The three refusal cases (cycle,
+ * unmodeled view, blocking dependent) are unit- and CLI-pinned only — a `plan()` throw aborts the
+ * harness before a scene's checks run — so this scene claims successful ordering only.
+ */
+const viewDependencyChainScene = (): LiveScene => {
+  const dependsOn = (name: string): ViewDependency => ({ kind: 'view', schema: 'public', name });
+  const columns = (...names: readonly string[]): readonly ViewOutputColumn[] =>
+    names.map((name) => ({ name, type: name === 'label' ? 'text' : 'integer' }));
+
+  const baseline: Model = {
+    tables: [],
+    sequences: [],
+    views: [
+      view('chain_base', {
+        definition: "SELECT 1 AS id, 'a'::text AS label",
+        columns: columns('id', 'label'),
+      }),
+      view('chain_mid', {
+        definition: 'SELECT id, label FROM chain_base',
+        columns: columns('id', 'label'),
+        dependsOn: [dependsOn('chain_base')],
+      }),
+      view('chain_leaf', {
+        definition: 'SELECT id FROM chain_mid',
+        columns: columns('id'),
+        dependsOn: [dependsOn('chain_mid')],
+      }),
+    ],
+    extensions: [],
+  };
+  const target: Model = {
+    tables: [],
+    sequences: [],
+    views: [
+      view('chain_base', {
+        definition: "SELECT 1 AS ident, 'a'::text AS label",
+        columns: columns('ident', 'label'),
+      }),
+      view('chain_mid', {
+        definition: 'SELECT ident, label FROM chain_base',
+        columns: columns('ident', 'label'),
+        dependsOn: [dependsOn('chain_base')],
+      }),
+      view('chain_leaf', {
+        definition: 'SELECT ident FROM chain_mid',
+        columns: columns('ident'),
+        dependsOn: [dependsOn('chain_mid')],
+      }),
+    ],
+    extensions: [],
+  };
+
+  const viewNames = (steps: readonly Step[], kind: 'drop-view' | 'create-view'): string[] =>
+    steps.flatMap((step) => (step.kind === kind ? [step.view.name] : []));
+
+  return {
+    name: 'view-dependency-chain',
+    baseline,
+    target,
+    planChecks: [
+      {
+        description: 'dependents drop before their base and create after it, with no replace',
+        failure: (steps) => {
+          const drops = viewNames(steps, 'drop-view').join(',');
+          const creates = viewNames(steps, 'create-view').join(',');
+          if (drops !== 'chain_leaf,chain_mid,chain_base') return `drops: ${drops}`;
+          if (creates !== 'chain_base,chain_mid,chain_leaf') return `creates: ${creates}`;
+          const replaces = steps.filter((step) => step.kind === 'replace-view').length;
+          return replaces === 0 ? undefined : `replace steps: ${replaces}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the applied database holds all three plain views',
+        sql:
+          "select string_agg(relname, ',' order by relname) from pg_class" +
+          " where relkind = 'v' and relnamespace = 'public'::regnamespace",
+        expected: 'chain_base,chain_leaf,chain_mid',
+      },
+      {
+        description: 'the applied base view carries the renamed column',
+        sql: viewDefinitionContains('chain_base', 'ident'),
+        expected: 't',
+      },
+      {
+        description: 'the applied leaf view reads the renamed column',
+        sql: viewDefinitionContains('chain_leaf', 'ident'),
+        expected: 't',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import all three views with the renamed column',
+        failure: (imported, source) => {
+          const names = imported.model.views
+            .map((candidate) => candidate.name)
+            .sort()
+            .join(',');
+          if (names !== 'chain_base,chain_leaf,chain_mid') return `${source}: views: ${names}`;
+          for (const candidate of imported.model.views) {
+            if (!candidate.definition.includes('ident')) {
+              return `${source}: ${candidate.name}: ${candidate.definition}`;
+            }
+          }
+          return undefined;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports are the same server-derived model',
+        failure: (applied, expected) =>
+          isDeepStrictEqual(applied.model, expected.model)
+            ? undefined
+            : `the server-derived imports differ:\n${JSON.stringify(
+                {
+                  changes: diff(applied.model, expected.model),
+                  applied: applied.model,
+                  target: expected.model,
+                },
+                null,
+                2,
+              )}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * The standalone view-column rewrite: one view's only output column is renamed and another's is
+ * retyped, with no dependency facts, so both changes must take the drop+create branch rather than
+ * a `CREATE OR REPLACE` PostgreSQL would reject. The catalog's typed columns provide the positive
+ * evidence; the dump imports carry names with an unknown type, which is why this scene declares
+ * `introspectionIgnore` for `view.columns`.
+ */
+const viewColumnRewriteScene = (): LiveScene => {
+  const baseline: Model = {
+    tables: [],
+    sequences: [],
+    views: [
+      view('rename_view', {
+        definition: 'SELECT 1 AS id',
+        columns: [{ name: 'id', type: 'integer' }],
+      }),
+      view('retype_view', {
+        definition: 'SELECT 1::integer AS value',
+        columns: [{ name: 'value', type: 'integer' }],
+      }),
+    ],
+    extensions: [],
+  };
+  const target: Model = {
+    tables: [],
+    sequences: [],
+    views: [
+      view('rename_view', {
+        definition: 'SELECT 1 AS ident',
+        columns: [{ name: 'ident', type: 'integer' }],
+      }),
+      view('retype_view', {
+        definition: "SELECT 'x'::text AS value",
+        columns: [{ name: 'value', type: 'text' }],
+      }),
+    ],
+    extensions: [],
+  };
+
+  const viewNames = (steps: readonly Step[], kind: 'drop-view' | 'create-view'): string[] =>
+    steps.flatMap((step) => (step.kind === kind ? [step.view.name] : []));
+
+  return {
+    name: 'view-column-rewrite',
+    baseline,
+    target,
+    planChecks: [
+      {
+        description: 'both incompatible columns plan drop+create in identity order',
+        failure: (steps) => {
+          const drops = viewNames(steps, 'drop-view').join(',');
+          const creates = viewNames(steps, 'create-view').join(',');
+          if (drops !== 'rename_view,retype_view') return `drops: ${drops}`;
+          if (creates !== 'rename_view,retype_view') return `creates: ${creates}`;
+          const replaces = steps.filter((step) => step.kind === 'replace-view').length;
+          return replaces === 0 ? undefined : `replace steps: ${replaces}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the applied rename view promotes the new column name',
+        sql: viewDefinitionContains('rename_view', 'ident'),
+        expected: 't',
+      },
+      {
+        description: 'the applied retype view promotes the text type',
+        sql: viewDefinitionContains('retype_view', '::text'),
+        expected: 't',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the renamed and retyped views',
+        failure: (imported, source) => {
+          const names = imported.model.views
+            .map((candidate) => candidate.name)
+            .sort()
+            .join(',');
+          if (names !== 'rename_view,retype_view') return `${source}: views: ${names}`;
+          const rename = imported.model.views.find((candidate) => candidate.name === 'rename_view');
+          if (!rename?.definition.includes('ident')) {
+            return `${source}: rename_view: ${JSON.stringify(rename?.definition)}`;
+          }
+          const retype = imported.model.views.find((candidate) => candidate.name === 'retype_view');
+          if (!retype?.definition.includes('::text')) {
+            return `${source}: retype_view: ${JSON.stringify(retype?.definition)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports are the same server-derived model',
+        failure: (applied, expected) =>
+          isDeepStrictEqual(applied.model, expected.model)
+            ? undefined
+            : `the server-derived imports differ:\n${JSON.stringify(
+                {
+                  changes: diff(applied.model, expected.model),
+                  applied: applied.model,
+                  target: expected.model,
+                },
+                null,
+                2,
+              )}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['view.columns', 'view.dependsOn'],
+  };
+};
+
+/**
+ * Object privileges in the pg_dump forms #92 captured live. The scene dumps with `--schema-only`
+ * alone so owners and ACLs survive; the setup SQL creates one mixed-case role idempotently because
+ * it is applied to both databases. The model's role names stay opaque — no role objects are
+ * modeled — and introspection deliberately does not run on this privilege-bearing model (#71).
+ */
+const objectPrivilegesScene = (): LiveScene => {
+  const columns = [column('id', { type: 'integer', notNull: true })];
+  const baseline = withSequences(
+    [
+      table('priv_t', {
+        schema: 'app',
+        columns,
+        owner: 'postgres',
+        privileges: [{ grantee: 'PUBLIC', privileges: 'ALL' }],
+      }),
+    ],
+    [
+      sequence('priv_s', {
+        schema: 'app',
+        dataType: 'integer',
+        owner: 'postgres',
+        privileges: [{ grantee: 'PUBLIC', privileges: 'ALL' }],
+      }),
+    ],
+  );
+  const target: Model = {
+    ...withSequences(
+      [
+        table('priv_t', {
+          schema: 'app',
+          columns,
+          owner: 'Priv App User',
+          privileges: [{ grantee: 'PUBLIC', privileges: ['select'] }],
+        }),
+      ],
+      [
+        sequence('priv_s', {
+          schema: 'app',
+          dataType: 'integer',
+          owner: 'Priv App User',
+          privileges: [{ grantee: 'PUBLIC', privileges: ['usage'] }],
+        }),
+      ],
+    ),
+    defaultPrivileges: [
+      {
+        roles: ['postgres'],
+        schemas: ['app'],
+        objectType: 'table',
+        kind: 'revoke',
+        grants: [{ grantee: 'PUBLIC', privileges: 'ALL' }],
+      },
+      {
+        roles: ['postgres'],
+        schemas: ['app'],
+        objectType: 'table',
+        kind: 'grant',
+        grants: [{ grantee: 'PUBLIC', privileges: ['select'] }],
+      },
+    ],
+  };
+  return {
+    name: 'object-privileges',
+    setupSql: [
+      'DO $$ BEGIN',
+      "  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'Priv App User') THEN",
+      '    CREATE ROLE "Priv App User";',
+      '  END IF;',
+      'END $$;',
+    ].join('\n'),
+    dumpArgs: ['--schema-only'],
+    baseline,
+    target,
+    importChecks: [
+      {
+        description: 'the import carries the target role owner and explicit grants on both objects',
+        failure: (imported, source) => {
+          const table = imported.model.tables.find(
+            (candidate) => candidate.schema === 'app' && candidate.name === 'priv_t',
+          );
+          if (table === undefined) return `${source}: app.priv_t is not imported`;
+          if (table.owner !== 'Priv App User')
+            return `${source}: table owner ${table.owner ?? '(none)'}`;
+          const names = (table.privileges ?? []).flatMap((privilege) =>
+            privilege.grantee === 'PUBLIC' && typeof privilege.privileges !== 'string'
+              ? [...privilege.privileges]
+              : [],
+          );
+          if (!names.includes('select'))
+            return `${source}: table privileges ${JSON.stringify(table.privileges)}`;
+          const sequence = imported.model.sequences.find(
+            (candidate) => candidate.schema === 'app' && candidate.name === 'priv_s',
+          );
+          if (sequence === undefined) return `${source}: app.priv_s is not imported`;
+          if (sequence.owner !== 'Priv App User') {
+            return `${source}: sequence owner ${sequence.owner ?? '(none)'}`;
+          }
+          const usages = (sequence.privileges ?? []).flatMap((privilege) =>
+            privilege.grantee === 'PUBLIC' && typeof privilege.privileges !== 'string'
+              ? [...privilege.privileges]
+              : [],
+          );
+          return usages.includes('usage')
+            ? undefined
+            : `${source}: sequence privileges ${JSON.stringify(sequence.privileges)}`;
+        },
+      },
+      {
+        description: 'the import carries the default grant, with any revoke before it',
+        failure: (imported, source) => {
+          const scopes = imported.model.defaultPrivileges ?? [];
+          const grant = scopes.find(
+            (scope) =>
+              scope.kind === 'grant' &&
+              scope.objectType === 'table' &&
+              scope.grants.some(
+                (privilege) =>
+                  privilege.grantee === 'PUBLIC' &&
+                  typeof privilege.privileges !== 'string' &&
+                  privilege.privileges.includes('select'),
+              ),
+          );
+          if (grant === undefined) return `${source}: default scopes ${JSON.stringify(scopes)}`;
+          const revoke = scopes.find((scope) => scope.kind === 'revoke');
+          return revoke !== undefined && scopes.indexOf(revoke) > scopes.indexOf(grant)
+            ? `${source}: a grant scope precedes its revoke`
+            : undefined;
+        },
+      },
+      {
+        description: 'the import reports no owner, grant, or default-privilege skips',
+        failure: (imported, source) => {
+          const unexpected = imported.diagnostics
+            .filter((diagnostic) => diagnostic.kind === 'skip')
+            .map((diagnostic) => diagnostic.message)
+            .filter((message) =>
+              /GRANT|REVOKE|DEFAULT PRIVILEGES|ALTER (TABLE|SEQUENCE) .* OWNER/i.test(message),
+            );
+          return unexpected.length === 0 ? undefined : `${source}: ${unexpected.join(', ')}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'both dumps carry the same owner, grant, and default-privilege shapes',
+        failure: (applied, expected) => {
+          const shape = (model: Model) =>
+            JSON.stringify({
+              tables: model.tables.map((entry) => [
+                entry.schema,
+                entry.name,
+                entry.owner,
+                entry.privileges,
+              ]),
+              sequences: model.sequences.map((entry) => [
+                entry.schema,
+                entry.name,
+                entry.owner,
+                entry.privileges,
+              ]),
+              defaultPrivileges: model.defaultPrivileges,
+            });
+          return shape(applied.model) === shape(expected.model)
+            ? undefined
+            : `applied: ${shape(applied.model)}\ntarget: ${shape(expected.model)}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * The target the baseline-occupancy scene refuses: PostgreSQL names the baseline's unnamed index
+ * on `a` as `t_a_idx`, and this target adds an explicit index of that name on `b` without
+ * dropping the original. The accepted scene instead names the new index `t_b_idx`.
+ */
+export const baselineOccupancyRefusedTarget = (): Model =>
+  model(
+    table('t', {
+      columns: [column('a', { type: 'integer' }), column('b', { type: 'integer' })],
+      indexes: [
+        { unique: false, columns: ['a'] },
+        { unique: false, columns: ['b'], name: 't_a_idx' },
+      ],
+    }),
+  );
+
+/**
+ * Baseline occupancy: the baseline builds an unnamed index that the server materializes as
+ * `t_a_idx`. The accepted target adds `t_b_idx` and round-trips; a plan check proves the explicit
+ * twin at `t_a_idx` is refused against the baseline, and a harness falsification proves the same
+ * twin would fail at apply without the guard.
+ */
+const baselineIndexOccupancyScene = (): LiveScene => {
+  const columns = [column('a', { type: 'integer' }), column('b', { type: 'integer' })];
+  const baseline = model(table('t', { columns, indexes: [{ unique: false, columns: ['a'] }] }));
+  const target = model(
+    table('t', {
+      columns,
+      indexes: [
+        { unique: false, columns: ['a'] },
+        { unique: false, columns: ['b'], name: 't_b_idx' },
+      ],
+    }),
+  );
+
+  return {
+    name: 'baseline-index-occupancy',
+    baseline,
+    target,
+    baselineChecks: [
+      {
+        description: 'the unnamed baseline index is materialized as t_a_idx',
+        sql: indexesOf('t'),
+        expected: 't_a_idx',
+      },
+    ],
+    planChecks: [
+      {
+        description: 'the accepted plan creates only the non-colliding explicit index',
+        failure: (steps, plan) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'create-index') return `unexpected steps: ${kinds}`;
+          const names = steps
+            .map((step) => (step.kind === 'create-index' ? (step.index.name ?? '<unnamed>') : ''))
+            .join(',');
+          if (names !== 't_b_idx') return `created: ${names}`;
+          return plan.groups.length === 1 && plan.groups[0]?.transactional === true
+            ? undefined
+            : 'the accepted plan must be one transactional group';
+        },
+      },
+      {
+        description: 'plan checks receive the target model in their render options',
+        failure: (_steps, _plan, _serverMajor, options) =>
+          options?.targetModel === target
+            ? undefined
+            : 'render options must carry the scene target model',
+      },
+      {
+        description: 'the explicit twin is refused against the baseline unnamed index',
+        failure: (_steps, _plan, serverMajor, options) => {
+          const twin = baselineOccupancyRefusedTarget();
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(baseline, twin), {
+              ...options,
+              baseline,
+              targetVersion: serverMajor,
+              targetModel: twin,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected =
+            'refusing to render: index creates on public.t would share the name "t_a_idx"' +
+            ' with a baseline index: an unnamed index on (a) and an index named "t_a_idx" on (b)';
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migrated database carries both the server-named and the explicit index',
+        sql: indexesOf('t'),
+        expected: 't_a_idx,t_b_idx',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both imports carry both indexes unnamed',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === 't');
+          if (entry === undefined) return `${source}: t is not imported`;
+          const indexes = entry.indexes
+            .map((index) => `${joinIndexElements(index.columns)}|${index.name ?? '<unnamed>'}`)
+            .join('; ');
+          // `t_b_idx` is exactly the conventional name PostgreSQL gives an index on (b), so
+          // the importer canonicalizes it back to unnamed on both sides. The catalog check
+          // above still pins the server-side name; this check pins the modeled shape.
+          return indexes === 'a|<unnamed>; b|<unnamed>'
+            ? undefined
+            : `${source}: indexes: ${indexes}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * PostgreSQL 18 unnamed not-null occupancy. The baseline's plain `NOT NULL` on `a` is
+ * materialized by the server as `t_a_not_null`; a target giving `b` an explicit not-null
+ * constraint of that name is refused at major 18 and accepted below it, because earlier servers
+ * keep no `pg_constraint` row for the plain fact. The accepted target uses `t_b_nn_custom`, so it
+ * applies and both constraints survive the round trip. The twin's refusal is a plan fact with a
+ * version-specific expectation; only the accepted migration is applied to the live database.
+ */
+const unnamedNotNullOccupancyScene = (): LiveScene => {
+  const a = column('a', { type: 'integer', notNull: true });
+  const baseline = model(table('t', { columns: [a, column('b', { type: 'integer' })] }));
+  const named = (name: string): Model =>
+    model(
+      table('t', {
+        columns: [a, column('b', { type: 'integer', notNull: true, notNullName: name })],
+      }),
+    );
+  const target = named('t_b_nn_custom');
+  const twin = named('t_a_not_null');
+
+  return {
+    name: 'unnamed-not-null-occupancy',
+    minServerMajor: 18,
+    baseline,
+    target,
+    baselineChecks: [
+      {
+        description: 'the baseline plain NOT NULL is materialized as t_a_not_null',
+        sql: constraintNames('t', 'n'),
+        expected: 't_a_not_null',
+      },
+    ],
+    planChecks: [
+      {
+        description: 'the accepted plan adds only the non-colliding named not-null',
+        failure: (steps, migration, serverMajor) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'add-not-null') return `unexpected steps: ${kinds}`;
+          const sql = renderSql(migration, { targetVersion: serverMajor, baseline });
+          const expected = [
+            'BEGIN;',
+            'ALTER TABLE public.t ADD CONSTRAINT t_b_nn_custom NOT NULL b;',
+            'COMMIT;',
+            '',
+          ].join('\n');
+          return sql === expected ? undefined : `sql: ${JSON.stringify(sql)}`;
+        },
+      },
+      {
+        description: 'a twin of the synthesized name is refused on 18 and accepted below',
+        failure: (_steps, _migration, serverMajor) => {
+          let refusal: string | undefined;
+          try {
+            renderSql(plan(baseline, twin), {
+              baseline,
+              targetVersion: serverMajor,
+              targetModel: twin,
+            });
+          } catch (error) {
+            if (!(error instanceof RenderRefusalError)) throw error;
+            refusal = error.message;
+          }
+          const expected =
+            serverMajor >= 18
+              ? 'refusing to render: constraint creates on public.t would share the name ' +
+                '"t_a_not_null" with a baseline constraint: a not-null constraint on column a ' +
+                'and a not-null constraint named "t_a_not_null" on column b'
+              : undefined;
+          return refusal === expected ? undefined : `refusal: ${String(refusal)}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migrated database carries both not-null constraints',
+        sql: constraintNames('t', 'n'),
+        expected: 't_a_not_null,t_b_nn_custom',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps carry the plain fact unnamed and the explicit one named',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === 't');
+          if (entry === undefined) return `${source}: t is not imported`;
+          const facts = entry.columns
+            .map(
+              (entryColumn) =>
+                `${entryColumn.name}:${String(entryColumn.notNull)}:${String(entryColumn.notNullName)}`,
+            )
+            .join(' ');
+          return facts === 'a:true:undefined b:true:t_b_nn_custom'
+            ? undefined
+            : `${source}: columns: ${facts}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * Row-level-security round trip. The baseline has two policies and RLS enabled but not forced;
+ * the target changes one policy, removes the other, adds a third, and flips both state bits. All
+ * policies are `PUBLIC`, so the scene needs no database roles. Its `introspection` assertion is
+ * `matches-import`: the catalog read returns the target's policies and RLS bits and deep-equals
+ * the applied dump's import, backed by the raw-SQL `pg_policy`/`pg_class` checks and the import
+ * checks on both dumps.
+ */
+const rowLevelSecurityScene = (): LiveScene => {
+  const id = column('id', { type: 'integer' });
+  const keep: Policy = {
+    name: 'keep_policy',
+    command: 'select',
+    permissive: true,
+    roles: [],
+    using: 'id > 0',
+  };
+  const dropped: Policy = {
+    name: 'drop_policy',
+    command: 'all',
+    permissive: true,
+    roles: [],
+    using: 'id >= 0',
+  };
+  const baseline = model(
+    table('accounts', {
+      columns: [id],
+      policies: [dropped, keep],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  const target = model(
+    table('accounts', {
+      columns: [id],
+      policies: [
+        {
+          name: 'add_policy',
+          command: 'insert',
+          permissive: false,
+          roles: [],
+          withCheck: 'id < 100',
+        },
+        { ...keep, using: 'id > 1' },
+      ],
+      rowLevelSecurity: { enabled: false, forced: true },
+    }),
+  );
+  const beforeFacts = 'drop_policy|*|t|t|t|f,keep_policy|r|t|t|t|f';
+  const afterFacts = 'add_policy|a|f|t|f|t,keep_policy|r|t|t|t|f';
+
+  return {
+    name: 'row-level-security',
+    baseline,
+    target,
+    baselineChecks: [
+      {
+        description: 'the baseline carries its two PUBLIC policies',
+        sql: policyFactsOf('accounts'),
+        expected: beforeFacts,
+      },
+      {
+        description: 'the baseline enables RLS without forcing it',
+        sql: rowSecurityFlagsOf('accounts'),
+        expected: 't|f',
+      },
+    ],
+    targetChecks: [
+      {
+        description: 'the target build carries the added, changed, and removed policy rows',
+        sql: policyFactsOf('accounts'),
+        expected: afterFacts,
+      },
+      {
+        description: 'the target build disables RLS and forces it',
+        sql: rowSecurityFlagsOf('accounts'),
+        expected: 'f|t',
+      },
+    ],
+    planChecks: [
+      {
+        description:
+          'one transactional phase holds the negative bit, the drops, the creates, and the positive bit',
+        failure: (steps, planned) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          const expected =
+            'alter-row-level-security,drop-policy,alter-policy,' +
+            'create-policy,alter-row-level-security';
+          if (kinds !== expected) return `unexpected steps: ${kinds}`;
+          const first = steps[0];
+          const last = steps[steps.length - 1];
+          if (
+            first?.kind !== 'alter-row-level-security' ||
+            first.field !== 'enabled' ||
+            first.value !== false
+          ) {
+            return 'the first step must disable RLS';
+          }
+          if (
+            last?.kind !== 'alter-row-level-security' ||
+            last.field !== 'forced' ||
+            last.value !== true
+          ) {
+            return 'the last step must force RLS';
+          }
+          if (planned.policyRefusal !== undefined) {
+            return 'the scene must not trigger a policy-phase refusal';
+          }
+          return planned.groups.length === 1 && planned.groups[0]?.transactional === true
+            ? undefined
+            : 'every policy step must stay in one transactional group';
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migration leaves exactly the target policies in pg_policy',
+        sql: policyFactsOf('accounts'),
+        expected: afterFacts,
+      },
+      {
+        description: 'the migration flips both pg_class row-security flags',
+        sql: rowSecurityFlagsOf('accounts'),
+        expected: 'f|t',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the same policies and the same RLS bits',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === 'accounts');
+          if (entry === undefined) return `${source}: accounts is not imported`;
+          const names = entry.policies.map((policy) => policy.name).join(',');
+          if (names !== 'add_policy,keep_policy') return `${source}: policies: ${names}`;
+          const bits = entry.rowLevelSecurity;
+          if (bits === undefined || bits.enabled !== false || bits.forced !== true) {
+            return `${source}: rowLevelSecurity: ${JSON.stringify(bits)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * In-place `ALTER POLICY` round trip. The baseline's single-role policy gains a second named role
+ * and a new USING expression while its name, command, permissive flag, WITH CHECK and RLS bits
+ * stay put, so the diff is one in-place step with no default-deny window. Its primary
+ * discriminator is the rendered SQL: `ALTER POLICY` for the named policy and no
+ * `DROP POLICY`/`CREATE POLICY` for it. The catalog then proves the same `pg_policy` row before
+ * and after in the one applied database — the captured OID is unchanged while `polroles` and both
+ * `pg_get_expr` values match the target build's — so a no-op cannot pass. The target roles are
+ * declared `alter_policy_reader, alter_policy_auditor` while `setupSql` creates the auditor role
+ * before the reader, so role OID order differs from declared order and an OID-sorted read would
+ * fail the raw catalog checks (`roleNamesSql` with `WITH ORDINALITY` and the captured
+ * `polroles::text` pin `alter_policy_reader,alter_policy_auditor` against auditor-first role
+ * creation). `pg_dump` emits the `TO` list through an unordered `pg_roles` subselect, so a dump
+ * import preserves the dump text order rather than `polroles` order; the scene therefore declares
+ * `introspectionIgnore: ['policy.roleOrder']` and its import check compares role membership
+ * order-insensitively. The modeled subset has no version floor (PG13+).
+ */
+const alterPolicyInPlaceScene = (): LiveScene => {
+  const tableName = 'accounts';
+  const policyName = 'reader_policy';
+  const roleName = 'alter_policy_reader';
+  const auditorRoleName = 'alter_policy_auditor';
+  const relation = `public.${tableName}`;
+  const policyWhere = `polrelid = '${relation}'::regclass and polname = '${policyName}'`;
+  const oidSql = `select oid::text from pg_catalog.pg_policy where ${policyWhere}`;
+  const nameSql = `select polname from pg_catalog.pg_policy where ${policyWhere}`;
+  const rolesSql = `select polroles::text from pg_catalog.pg_policy where ${policyWhere}`;
+  const roleNamesSql =
+    `select coalesce((select string_agg(pg_catalog.pg_get_userbyid(r), ',' order by ord)` +
+    ` from unnest(polroles) with ordinality as t(r, ord)), '')` +
+    ` from pg_catalog.pg_policy where ${policyWhere}`;
+  const namedRolesSql =
+    `select case when polroles <> '{0}'::oid[] then 't' else 'f' end` +
+    ` from pg_catalog.pg_policy where ${policyWhere}`;
+  const qualSql = `select pg_catalog.pg_get_expr(polqual, polrelid) from pg_catalog.pg_policy where ${policyWhere}`;
+  const withCheckSql =
+    `select pg_catalog.pg_get_expr(polwithcheck, polrelid)` +
+    ` from pg_catalog.pg_policy where ${policyWhere}`;
+  const roleSetup = (role: string): string =>
+    'DO $do$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = ' +
+    `'${role}') THEN EXECUTE 'CREATE ROLE ${role}'; END IF; END $do$;`;
+
+  const policy: Policy = {
+    name: policyName,
+    command: 'all',
+    permissive: true,
+    roles: [roleName],
+    using: 'id > 0',
+    withCheck: 'id < 100',
+  };
+  const baseline = model(
+    table(tableName, {
+      columns: [column('id', { type: 'integer' })],
+      policies: [policy],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+  const target = model(
+    table(tableName, {
+      columns: [column('id', { type: 'integer' })],
+      policies: [{ ...policy, roles: [roleName, auditorRoleName], using: 'id > 1' }],
+      rowLevelSecurity: { enabled: true, forced: false },
+    }),
+  );
+
+  return {
+    name: 'alter-policy-in-place',
+    baseline,
+    target,
+    setupSql: [roleSetup(auditorRoleName), roleSetup(roleName)].join('\n'),
+    baselineChecks: [
+      {
+        description: 'capture the policy OID before the migration',
+        sql: oidSql,
+        captureAs: 'beforeOid',
+      },
+      {
+        description: 'the baseline names the policy with a named role',
+        sql: namedRolesSql,
+        expected: 't',
+      },
+      {
+        description: 'the baseline policy carries exactly the reader role',
+        sql: roleNamesSql,
+        expected: roleName,
+      },
+      {
+        description: 'the baseline enables RLS without forcing it',
+        sql: rowSecurityFlagsOf(tableName),
+        expected: 't|f',
+      },
+    ],
+    targetChecks: [
+      {
+        description: 'capture the target roles, USING, and WITH CHECK from the target database',
+        sql: rolesSql,
+        captureAs: 'targetRoles',
+      },
+      {
+        description: 'the target policy carries the declared multi-role order',
+        sql: roleNamesSql,
+        expected: `${roleName},${auditorRoleName}`,
+      },
+      {
+        description: 'capture the target USING expression',
+        sql: qualSql,
+        captureAs: 'targetQual',
+      },
+      {
+        description: 'capture the target WITH CHECK expression',
+        sql: withCheckSql,
+        captureAs: 'targetWithCheck',
+      },
+      {
+        description: 'the target keeps RLS enabled without forcing it',
+        sql: rowSecurityFlagsOf(tableName),
+        expected: 't|f',
+      },
+    ],
+    planChecks: [
+      {
+        description: 'one transactional step rewrites the policy in place',
+        failure: (steps, planned) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'alter-policy') return `unexpected steps: ${kinds}`;
+          if (planned.policyRefusal !== undefined) return 'the in-place rewrite was refused';
+          return planned.groups.length === 1 && planned.groups[0]?.transactional === true
+            ? undefined
+            : 'the in-place step must be transactional';
+        },
+      },
+      {
+        description: 'the SQL alters the named policy without dropping or creating it',
+        failure: (steps, planned, serverMajor, options) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'alter-policy') return `unexpected steps: ${kinds}`;
+          const sql = renderSql(planned, options ?? { targetVersion: serverMajor });
+          if (!sql.includes(`ALTER POLICY ${policyName} ON ${relation}`)) {
+            return `no in-place ALTER POLICY: ${sql}`;
+          }
+          if (!sql.includes(`TO ${roleName}, ${auditorRoleName}`)) {
+            return `the ALTER POLICY does not carry the declared role order: ${sql}`;
+          }
+          if (new RegExp(`DROP\\s+POLICY\\s+${policyName}\\b`, 'i').test(sql)) {
+            return `DROP POLICY rendered: ${sql}`;
+          }
+          if (new RegExp(`CREATE\\s+POLICY\\s+${policyName}\\b`, 'i').test(sql)) {
+            return `CREATE POLICY rendered: ${sql}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the policy keeps the exact OID it had before the migration',
+        sql: oidSql,
+        expected: (captured) => captured.get('beforeOid') ?? '<beforeOid was not captured>',
+      },
+      {
+        description: 'the migrated policy keeps its name',
+        sql: nameSql,
+        expected: policyName,
+      },
+      {
+        description: 'the migrated policy carries the target named roles',
+        sql: namedRolesSql,
+        expected: 't',
+      },
+      {
+        description: 'the migrated policy carries the declared multi-role order',
+        sql: roleNamesSql,
+        expected: `${roleName},${auditorRoleName}`,
+      },
+      {
+        description: 'the migrated policy carries the exact target role list',
+        sql: rolesSql,
+        expected: (captured) => captured.get('targetRoles') ?? '<targetRoles was not captured>',
+      },
+      {
+        description: 'the migrated policy carries the target USING expression',
+        sql: qualSql,
+        expected: (captured) => captured.get('targetQual') ?? '<targetQual was not captured>',
+      },
+      {
+        description: 'the migrated policy carries the target WITH CHECK expression',
+        sql: withCheckSql,
+        expected: (captured) =>
+          captured.get('targetWithCheck') ?? '<targetWithCheck was not captured>',
+      },
+      {
+        description: 'the migration leaves RLS enabled without forcing it',
+        sql: rowSecurityFlagsOf(tableName),
+        expected: 't|f',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the rewritten policy and the unchanged RLS bits',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === tableName);
+          if (entry === undefined) return `${source}: ${tableName} is not imported`;
+          const policies = entry.policies;
+          if (policies.length !== 1) return `${source}: policies: ${JSON.stringify(policies)}`;
+          const found = policies[0];
+          // pg_dump emits a policy's TO list through an unordered pg_roles subselect, so the
+          // imported role order is arbitrary; compare exact membership, not order.
+          const importedRoles = [...(found?.roles ?? [])].sort().join(',');
+          const expectedRoles = [roleName, auditorRoleName].sort().join(',');
+          // pg_get_expr deparses the clause with its own parens and pg_dump writes
+          // `USING ((id > 1))`; the importer strips exactly one paren pair.
+          if (
+            found?.name !== policyName ||
+            found.command !== 'all' ||
+            found.permissive !== true ||
+            importedRoles !== expectedRoles ||
+            found.using !== '(id > 1)' ||
+            found.withCheck !== '(id < 100)'
+          ) {
+            return `${source}: policy: ${JSON.stringify(found)}`;
+          }
+          const bits = entry.rowLevelSecurity;
+          if (bits?.enabled !== true || bits.forced !== false) {
+            return `${source}: rowLevelSecurity: ${JSON.stringify(bits)}`;
+          }
+          return undefined;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the rewritten policy',
+        failure: (applied, target) => {
+          const pick = (result: ReadResult<Model, Diagnostic>) => {
+            const entry = result.model.tables.find((candidate) => candidate.name === tableName);
+            return {
+              policies: entry?.policies,
+              rowLevelSecurity: entry?.rowLevelSecurity,
+            };
+          };
+          const left = pick(applied);
+          const right = pick(target);
+          return isDeepStrictEqual(left, right)
+            ? undefined
+            : `applied: ${JSON.stringify(left)} — target: ${JSON.stringify(right)}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['policy.roleOrder'],
+  };
+};
+
+/**
+ * Generated-column and table-storage-parameter round trip. The baseline has three reloptions; the
+ * target changes two, drops the third, and adds a STORED generated column whose expression is
+ * opaque text. STORED keeps the scene portable across PostgreSQL 13 and 18 — PG18's VIRTUAL form
+ * is not claimed here. The catalog checks pin `attgenerated`, the deparsed expression, and the
+ * table's `reloptions`, sorted so the server's array order cannot fail them. `pg_dump` excludes
+ * generated columns from its data COPY list, so the round-trip evidence here is the schema dump's
+ * two imports plus those catalog facts, not a copied value. Catalog introspection is deliberately
+ * omitted: catalog parity for these attributes is deferred.
+ */
+const persistenceAttributesScene = (): LiveScene => {
+  const tableName = 'events';
+  const generatedName = 'derived';
+  const relation = `public.${tableName}`;
+  const generatedFlagSql = `select attgenerated from pg_attribute where attrelid = '${relation}'::regclass and attname = '${generatedName}' and attnum > 0 and not attisdropped`;
+  const generationExpressionSql =
+    `select pg_get_expr(d.adbin, d.adrelid) from pg_attrdef d ` +
+    `where d.adrelid = '${relation}'::regclass and d.adnum = ` +
+    `(select attnum from pg_attribute where attrelid = d.adrelid and attname = '${generatedName}')`;
+  const relOptionsSql =
+    `select string_agg(option, ',' order by option) from pg_class, ` +
+    `unnest(reloptions) as option where pg_class.oid = '${relation}'::regclass`;
+  const baseline = model(
+    table(tableName, {
+      columns: [column('id', { type: 'integer', notNull: true })],
+      storageParameters: {
+        autovacuum_enabled: 'true',
+        fillfactor: '70',
+        parallel_workers: '2',
+      },
+    }),
+  );
+  const target = model(
+    table(tableName, {
+      columns: [
+        column('id', { type: 'integer', notNull: true }),
+        column(generatedName, {
+          type: 'integer',
+          generated: { expression: 'abs(id)', stored: true },
+        }),
+      ],
+      storageParameters: { autovacuum_enabled: 'false', fillfactor: '80' },
+    }),
+  );
+  const targetOptions = 'autovacuum_enabled=false,fillfactor=80';
+  return {
+    name: 'persistence-attributes',
+    baseline,
+    target,
+    planChecks: [
+      {
+        description: 'the generated column is added and the storage alter sets before it resets',
+        failure: (steps) => {
+          const kinds = steps.map((step) => step.kind).join(',');
+          if (kinds !== 'add-column,alter-storage-parameters') return `steps: ${kinds}`;
+          const step = steps[1];
+          if (step?.kind !== 'alter-storage-parameters') return `step kind: ${String(step?.kind)}`;
+          const set = Object.keys(step.set).sort().join(',');
+          if (set !== 'autovacuum_enabled,fillfactor') return `set: ${set}`;
+          const reset = step.reset.join(',');
+          return reset === 'parallel_workers' ? undefined : `reset: ${reset}`;
+        },
+      },
+    ],
+    checks: [
+      {
+        description: 'the migration adds a STORED generated column',
+        sql: generatedFlagSql,
+        expected: 's',
+      },
+      {
+        description: 'the generation expression is deparsed as the opaque target text',
+        sql: generationExpressionSql,
+        expected: 'abs(id)',
+      },
+      {
+        description: 'the migration leaves exactly the target reloptions, in sorted order',
+        sql: relOptionsSql,
+        expected: targetOptions,
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the generated descriptor and the target reloptions',
+        failure: (imported, source) => {
+          const entry = imported.model.tables.find((candidate) => candidate.name === tableName);
+          if (entry === undefined) return `${source}: ${tableName} is not imported`;
+          const generated = entry.columns.find(
+            (candidate) => candidate.name === generatedName,
+          )?.generated;
+          if (generated?.expression !== 'abs(id)' || generated.stored !== true) {
+            return `${source}: generated: ${JSON.stringify(generated)}`;
+          }
+          const parameters = entry.storageParameters;
+          if (parameters === undefined) return `${source}: storageParameters is absent`;
+          const actual = Object.keys(parameters)
+            .sort()
+            .map((key) => `${key}=${parameters[key]}`)
+            .join(',');
+          return actual === targetOptions ? undefined : `${source}: reloptions: ${actual}`;
+        },
+      },
+    ],
+  };
+};
+
+/**
+ * Routine round trip: two functions and a procedure in the baseline; the target replaces the
+ * first function's body, volatility, and comment and the procedure's body, and keeps the SETOF
+ * function so its set-returning flag round-trips. The scene dumps with `--schema-only` because
+ * the catalog read states the routine owner, which the default `--no-owner` dump would not
+ * carry; ACLs stay the default on both sides, so no ACL statement is dumped and the catalog
+ * states none (a NULL `proacl` is PUBLIC's implicit EXECUTE).
+ */
+const programmableRoutinesScene = (): LiveScene => {
+  const calculate = (fields: Partial<Routine> = {}): Routine =>
+    routine('calculate', {
+      args: ['pg_catalog.int4'],
+      parameters: [{ mode: 'in', name: 'value', type: 'integer' }],
+      language: 'sql',
+      returnType: 'integer',
+      body: '$$ SELECT value + 1 $$',
+      ...fields,
+    });
+  const logEvent = (body: string): Routine =>
+    routine('log_event', {
+      kind: 'procedure',
+      args: ['pg_catalog.text'],
+      parameters: [{ mode: 'in', name: 'note', type: 'text' }],
+      language: 'plpgsql',
+      body,
+    });
+  const series = (): Routine =>
+    routine('series', {
+      language: 'sql',
+      returnType: 'SETOF integer',
+      body: '$$ SELECT generate_series(1, 2) $$',
+    });
+  const baselineRoutines = [
+    calculate(),
+    logEvent(`$$ BEGIN RAISE NOTICE '%', 'created'; END $$`),
+    series(),
+  ];
+  /** The identity spelling the model states, sorted: the expected import signature list. */
+  const signatures = (routines: readonly Routine[]): string =>
+    routines
+      .map((candidate) => `${candidate.schema}.${candidate.name}(${candidate.args.join(',')})`)
+      .sort()
+      .join(',');
+
+  return {
+    name: 'programmable-routines',
+    dumpArgs: ['--schema-only'],
+    baseline: withProgrammable(model(), { routines: baselineRoutines }),
+    target: withProgrammable(model(), {
+      routines: [
+        calculate({ body: '$$ SELECT value + 2 $$', volatility: 'immutable', comment: 'adds two' }),
+        logEvent(`$$ BEGIN RAISE NOTICE '%', 'updated'; END $$`),
+        series(),
+      ],
+    }),
+    checks: [
+      {
+        description: 'the migrated function adds two',
+        sql: 'select public.calculate(1)',
+        expected: '3',
+      },
+      {
+        description: 'the migrated function is immutable',
+        sql: "select provolatile from pg_proc where oid = 'public.calculate(integer)'::regprocedure",
+        expected: 'i',
+      },
+      {
+        description: 'the migrated function carries its comment',
+        sql: "select obj_description('public.calculate(integer)'::regprocedure, 'pg_proc')",
+        expected: 'adds two',
+      },
+      {
+        description: 'the replaced procedure survives',
+        sql: "select count(*) from pg_proc where oid = 'public.log_event(text)'::regprocedure",
+        expected: '1',
+      },
+      {
+        description: 'the SETOF function keeps its set-returning flag',
+        sql: "select proretset from pg_proc where oid = 'public.series()'::regprocedure",
+        expected: 't',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import two functions and one procedure with their signatures',
+        failure: (imported, source) => {
+          const routines = imported.model.routines ?? [];
+          const spelled = signatures(routines);
+          if (spelled !== signatures(baselineRoutines)) {
+            return `${source}: routines: ${spelled}`;
+          }
+          const procedure = routines.find((candidate) => candidate.name === 'log_event');
+          return procedure?.kind === 'procedure'
+            ? undefined
+            : `${source}: log_event kind: ${JSON.stringify(procedure?.kind)}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * Trigger round trip: a plpgsql trigger function and a BEFORE INSERT OR UPDATE OF note row
+ * trigger in the baseline; the target changes the function body and adds a second trigger with
+ * a WHEN condition. The default dump flags keep owners and ACLs out, so the catalog's routine
+ * owner and ACL facts are the ignored ones; the triggers themselves and their comments are
+ * compared in full.
+ */
+const programmableTriggersScene = (): LiveScene => {
+  const events = table('events', {
+    columns: [column('id', { type: 'integer' }), column('note')],
+  });
+  const stamp = (body: string): Routine =>
+    routine('stamp', { body, language: 'plpgsql', returnType: 'trigger' });
+  const stampNote = (): Trigger =>
+    trigger('events', 'stamp_note', identity('stamp'), {
+      timing: 'before',
+      events: ['insert', 'update'],
+      level: 'row',
+      columns: ['note'],
+    });
+  const guardNote = (): Trigger =>
+    trigger('events', 'guard_note', identity('stamp'), {
+      timing: 'before',
+      events: ['update'],
+      level: 'row',
+      when: '(new.note IS NOT NULL)',
+    });
+
+  return {
+    name: 'programmable-triggers',
+    baseline: withProgrammable(model(events), {
+      routines: [`$$ BEGIN NEW.note := upper(NEW.note); RETURN NEW; END $$`].map((body) =>
+        stamp(body),
+      ),
+      triggers: [stampNote()],
+    }),
+    target: withProgrammable(model(events), {
+      routines: [stamp(`$$ BEGIN NEW.note := lower(NEW.note); RETURN NEW; END $$`)],
+      triggers: [stampNote(), guardNote()],
+    }),
+    probes: [
+      "INSERT INTO public.events (id, note) VALUES (1, 'AbC');",
+      "INSERT INTO public.events (id, note) VALUES (2, 'DeF');",
+    ],
+    checks: [
+      {
+        description: 'both triggers exist on the table',
+        sql:
+          "select count(*) from pg_trigger where tgrelid = 'public.events'::regclass" +
+          " and tgname in ('stamp_note', 'guard_note')",
+        expected: '2',
+      },
+      {
+        description: 'the replaced function lowercases the note',
+        sql: "select string_agg(note, ',' order by id) from public.events",
+        expected: 'abc,def',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the two triggers, the WHEN text, and the routine',
+        failure: (imported, source) => {
+          const triggers = imported.model.triggers ?? [];
+          const names = triggers
+            .map((candidate) => candidate.name)
+            .sort()
+            .join(',');
+          if (names !== 'guard_note,stamp_note') return `${source}: triggers: ${names}`;
+          const guard = triggers.find((candidate) => candidate.name === 'guard_note');
+          if (guard?.when !== '(new.note IS NOT NULL)') {
+            return `${source}: guard when: ${JSON.stringify(guard?.when)}`;
+          }
+          const stamp = imported.model.routines?.find((candidate) => candidate.name === 'stamp');
+          return stamp?.returnType === 'trigger'
+            ? undefined
+            : `${source}: stamp return type: ${JSON.stringify(stamp?.returnType)}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the triggers',
+        failure: (applied, target) =>
+          isDeepStrictEqual(applied.model.triggers, target.model.triggers)
+            ? undefined
+            : `applied: ${JSON.stringify(applied.model.triggers)} — target: ${JSON.stringify(
+                target.model.triggers,
+              )}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['routine.owner', 'routine.privileges'],
+  };
+};
+
+/**
+ * Rule round trip: two DO INSTEAD NOTHING rules, an insert rule and an UPDATE rule with a
+ * WHERE clause; the target comments the first and widens the second's WHERE. PostgreSQL
+ * discards an action-free rule that is not INSTEAD, so INSTEAD NOTHING is the only modeled
+ * form and the round trip pins the WHERE text the server deparses. No routines exist, so the
+ * whole model is compared by introspection.
+ */
+const programmableRulesScene = (): LiveScene => {
+  const audit = table('audit', { columns: [column('id', { type: 'integer' })] });
+  const skipInsert = (fields: Partial<Rule> = {}): Rule =>
+    rule('audit', 'skip_insert', { event: 'insert', ...fields });
+  const redirectUpdate = (where: string): Rule =>
+    rule('audit', 'redirect_update', { event: 'update', where });
+
+  return {
+    name: 'programmable-rules',
+    baseline: withProgrammable(model(audit), {
+      rules: [skipInsert(), redirectUpdate('(new.id > 0)')],
+    }),
+    target: withProgrammable(model(audit), {
+      rules: [skipInsert({ comment: 'audited' }), redirectUpdate('(new.id > 10)')],
+    }),
+    checks: [
+      {
+        description: 'the rules carry the target shapes, both INSTEAD',
+        sql:
+          "select string_agg(rulename || ':' || ev_type::text || ':' || is_instead::text, ',' order by rulename)" +
+          ' from pg_rewrite r join pg_class c on c.oid = r.ev_class' +
+          " where c.oid = 'public.audit'::regclass",
+        expected: 'redirect_update:2:true,skip_insert:3:true',
+      },
+      {
+        description: 'the target comment lands on the rule',
+        sql:
+          "select obj_description(oid, 'pg_rewrite') from pg_rewrite" +
+          " where rulename = 'skip_insert'",
+        expected: 'audited',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import both rules with their deparsed WHERE text',
+        failure: (imported, source) => {
+          const rules = imported.model.rules ?? [];
+          const names = rules
+            .map((candidate) => candidate.name)
+            .sort()
+            .join(',');
+          if (names !== 'redirect_update,skip_insert') return `${source}: rules: ${names}`;
+          const redirect = rules.find((candidate) => candidate.name === 'redirect_update');
+          return redirect?.where === '(new.id > 10)'
+            ? undefined
+            : `${source}: redirect where: ${JSON.stringify(redirect?.where)}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the rules',
+        failure: (applied, target) =>
+          isDeepStrictEqual(applied.model.rules, target.model.rules)
+            ? undefined
+            : `applied: ${JSON.stringify(applied.model.rules)} — target: ${JSON.stringify(
+                target.model.rules,
+              )}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * Routine privilege round trip: the baseline function holds the default ACL, and the target
+ * revokes PUBLIC's implicit EXECUTE and grants EXECUTE to a role. `--schema-only` keeps owners
+ * and ACLs in the dump; the target model carries the marker and the grant, so the migration
+ * renders `REVOKE ALL … FROM PUBLIC` and `GRANT ALL … TO app_user` and the applied database's
+ * `proacl` is no longer NULL. Introspection compares the catalog's ACL-derived privileges with
+ * the dump import's, which is the marker's round-trip proof.
+ */
+const programmablePrivilegesScene = (): LiveScene => {
+  const role = 'app_user';
+  const secure = (fields: Partial<Routine> = {}): Routine =>
+    routine('secure', {
+      language: 'sql',
+      returnType: 'integer',
+      body: '$$ SELECT 1 $$',
+      ...fields,
+    });
+
+  return {
+    name: 'programmable-privileges',
+    setupSql: [
+      'DO $$ BEGIN',
+      `  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${role}') THEN`,
+      `    CREATE ROLE ${role};`,
+      '  END IF;',
+      'END $$;',
+    ].join('\n'),
+    dumpArgs: ['--schema-only'],
+    baseline: withProgrammable(model(), { routines: [secure()] }),
+    target: withProgrammable(model(), {
+      routines: [
+        secure({
+          privileges: [
+            { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+            { grantee: role, privileges: ['execute'], action: 'grant' },
+          ],
+        }),
+      ],
+    }),
+    checks: [
+      {
+        description: 'the applied ACL holds the owner and the granted role, not PUBLIC',
+        sql:
+          "select string_agg(name, ',' order by name) from (select case when acl.grantee = 0" +
+          " then 'PUBLIC' else pg_get_userbyid(acl.grantee) end as name" +
+          " from pg_proc, aclexplode(proacl) acl where oid = 'public.secure()'::regprocedure) entries",
+        expected: 'app_user,postgres',
+      },
+      {
+        description: 'the granted role can execute the function',
+        sql: `select has_function_privilege('${role}', 'public.secure()', 'execute')`,
+        expected: 't',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import the revoke marker and the grant',
+        failure: (imported, source) => {
+          const privileges = imported.model.routines?.[0]?.privileges ?? [];
+          const marker = privileges.some(
+            (privilege) => privilege.action === 'revoke' && privilege.grantee === 'PUBLIC',
+          );
+          const grant = privileges.some(
+            (privilege) => privilege.action === 'grant' && privilege.grantee === role,
+          );
+          if (!marker) return `${source}: no PUBLIC revoke marker: ${JSON.stringify(privileges)}`;
+          return grant ? undefined : `${source}: no ${role} grant: ${JSON.stringify(privileges)}`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the routine privileges',
+        failure: (applied, target) =>
+          isDeepStrictEqual(
+            applied.model.routines?.[0]?.privileges,
+            target.model.routines?.[0]?.privileges,
+          )
+            ? undefined
+            : `applied: ${JSON.stringify(applied.model.routines?.[0]?.privileges)}` +
+              ` — target: ${JSON.stringify(target.model.routines?.[0]?.privileges)}`,
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+  };
+};
+
+/**
+ * Comment round trip for all three programmable families: the target comments a routine, a
+ * trigger, and a rule, and the migration renders one COMMENT ON per family. Comments are
+ * dumped regardless of the owner/privilege flags, so the default flags suffice and only the
+ * catalog's routine owner/ACL facts are ignored.
+ */
+const programmableCommentsScene = (): LiveScene => {
+  const noted = table('noted', { columns: [column('id', { type: 'integer' })] });
+  const annotate = (comment?: string): Routine =>
+    routine('annotate', {
+      body: '$$ BEGIN RETURN NEW; END $$',
+      language: 'plpgsql',
+      returnType: 'trigger',
+      ...(comment === undefined ? {} : { comment }),
+    });
+  const stampRow = (comment?: string): Trigger =>
+    trigger('noted', 'stamp_row', identity('annotate'), {
+      timing: 'before',
+      level: 'row',
+      ...(comment === undefined ? {} : { comment }),
+    });
+  const skipInsert = (comment?: string): Rule =>
+    rule('noted', 'skip_insert', { ...(comment === undefined ? {} : { comment }) });
+
+  return {
+    name: 'programmable-comments',
+    baseline: withProgrammable(model(noted), {
+      routines: [annotate()],
+      triggers: [stampRow()],
+      rules: [skipInsert()],
+    }),
+    target: withProgrammable(model(noted), {
+      routines: [annotate('routine note')],
+      triggers: [stampRow('trigger note')],
+      rules: [skipInsert('rule note')],
+    }),
+    checks: [
+      {
+        description: 'the routine comment is stored on pg_proc',
+        sql: "select obj_description('public.annotate()'::regprocedure, 'pg_proc')",
+        expected: 'routine note',
+      },
+      {
+        description: 'the trigger comment is stored on pg_trigger',
+        sql: "select obj_description(oid, 'pg_trigger') from pg_trigger where tgname = 'stamp_row'",
+        expected: 'trigger note',
+      },
+      {
+        description: 'the rule comment is stored on pg_rewrite',
+        sql: "select obj_description(oid, 'pg_rewrite') from pg_rewrite where rulename = 'skip_insert'",
+        expected: 'rule note',
+      },
+    ],
+    importChecks: [
+      {
+        description: 'both dumps import all three comments',
+        failure: (imported, source) => {
+          const routineComment = imported.model.routines?.[0]?.comment;
+          const triggerComment = imported.model.triggers?.[0]?.comment;
+          const ruleComment = imported.model.rules?.[0]?.comment;
+          return routineComment === 'routine note' &&
+            triggerComment === 'trigger note' &&
+            ruleComment === 'rule note'
+            ? undefined
+            : `${source}: comments: ${JSON.stringify({
+                routine: routineComment,
+                trigger: triggerComment,
+                rule: ruleComment,
+              })}`;
+        },
+      },
+    ],
+    introspection: { assert: 'matches-import' },
+    introspectionIgnore: ['routine.owner', 'routine.privileges'],
+  };
+};
+
+/**
+ * Programmable refusals: setup SQL installs the forms the model refuses or skips by name on
+ * both databases, so both dumps carry the same markers and the final diff stays empty. A
+ * trigger with arguments and an INSTEAD OF view trigger keep named `unsupportedForms` on their
+ * drafts; an action-bearing rule keeps its refusal; an aggregate is skipped by the importer.
+ * No introspection: refusal marker positions are server deparse offsets, which the catalog
+ * read cannot reproduce (it records a position-less placeholder).
+ */
+const programmableRefusalsScene = (): LiveScene => {
+  const plain = model(table('refusal_probe', { columns: [column('id', { type: 'integer' })] }));
+  return {
+    name: 'programmable-refusals',
+    setupSql: [
+      'CREATE TABLE public.refuse_t (id integer);',
+      'CREATE VIEW public.refuse_v AS SELECT id FROM public.refuse_t;',
+      'CREATE FUNCTION public.refuse_fn() RETURNS trigger LANGUAGE plpgsql',
+      'AS $$ BEGIN RETURN NEW; END $$;',
+      'CREATE TRIGGER refuse_args AFTER INSERT ON public.refuse_t',
+      "FOR EACH ROW EXECUTE FUNCTION public.refuse_fn('one');",
+      'CREATE TRIGGER refuse_instead INSTEAD OF INSERT ON public.refuse_v',
+      'FOR EACH ROW EXECUTE FUNCTION public.refuse_fn();',
+      'CREATE RULE refuse_action AS ON INSERT TO public.refuse_t',
+      'DO ALSO INSERT INTO public.refuse_t VALUES (NEW.id);',
+      'CREATE AGGREGATE public.refuse_agg(integer) (SFUNC = int4pl, STYPE = integer);',
+    ].join('\n'),
+    baseline: plain,
+    target: plain,
+    importChecks: [
+      {
+        description: 'both dumps keep the named trigger, rule, and aggregate dispositions',
+        failure: (imported, source) => {
+          const triggerForms = (imported.model.triggers ?? [])
+            .map(
+              (candidate) =>
+                `${candidate.name}:${(candidate.unsupportedForms ?? [])
+                  .map((form) => form.form)
+                  .join('+')}`,
+            )
+            .sort()
+            .join(',');
+          if (triggerForms !== 'refuse_args:arguments,refuse_instead:instead-of+view-target') {
+            return `${source}: triggers: ${triggerForms}`;
+          }
+          const ruleForms = (imported.model.rules ?? [])
+            .map(
+              (candidate) =>
+                `${candidate.name}:${(candidate.unsupportedForms ?? [])
+                  .map((form) => form.form)
+                  .join('+')}`,
+            )
+            .sort()
+            .join(',');
+          if (ruleForms !== 'refuse_action:rule-action') return `${source}: rules: ${ruleForms}`;
+          const aggregateSkip = imported.diagnostics.some(
+            (diagnostic) => diagnostic.kind === 'skip' && diagnostic.object === 'DefineStmt',
+          );
+          return aggregateSkip ? undefined : `${source}: no named aggregate skip`;
+        },
+      },
+    ],
+    crossImportChecks: [
+      {
+        description: 'the applied and target imports deep-equal on the refused drafts',
+        failure: (applied, target) =>
+          isDeepStrictEqual(
+            {
+              triggers: applied.model.triggers,
+              rules: applied.model.rules,
+            },
+            {
+              triggers: target.model.triggers,
+              rules: target.model.rules,
+            },
+          )
+            ? undefined
+            : 'the refused drafts differ between the applied and target imports',
+      },
+    ],
   };
 };
 
@@ -7073,25 +10769,51 @@ export const scenes: readonly LiveScene[] = [
   constraintAttributesScene(),
   notNullConstraintNamesScene(),
   enforcementInPlaceScene(),
+  exclusionConstraintRoundTripScene(),
   indexCreateScene(),
   indexConcurrentlyScene(),
   unnamedIndexRoundTripScene(),
   nonPublicIndexDropScene(),
+  baselineIndexOccupancyScene(),
+  unnamedNotNullOccupancyScene(),
   introspectionTracerScene(),
   introspectionIndexesScene(),
+  introspectionIndexFamilyScene(),
   introspectionSequencesIdentityScene(),
   columnAttributesScene(),
+  statisticsTargetsScene(),
   introspectionFlagsScene(),
   introspectionFlagsNullsNotDistinctScene(),
   introspectionFlagsConstraintsScene(),
   introspectionFlagsConstraints15Scene(),
   introspectionFlagsConstraints18Scene(),
   partitionChildGuardsScene(),
+  partitionRoundTripScene(),
+  likeRefusalScene(),
+  inheritsRefusalScene(),
+  planRenderRefusalScene(),
+  constraintBackedIndexCommentsScene(),
   truncatedNameRoundTripScene(),
   unnamedFkRoundTripScene(),
   viewRoundTripScene(),
+  matviewIndexRoundTripScene(),
+  matviewIndexCommentRoundTripScene(),
   commentIntrospectionScene(),
   commentRoundTripScene(),
+  identityViewCommentsScene(),
   extensionRoundTripScene(),
+  extensionMemberFilterScene(),
   exportRoundTripScene(),
+  viewDependencyChainScene(),
+  viewColumnRewriteScene(),
+  objectPrivilegesScene(),
+  rowLevelSecurityScene(),
+  alterPolicyInPlaceScene(),
+  persistenceAttributesScene(),
+  programmableRoutinesScene(),
+  programmableTriggersScene(),
+  programmableRulesScene(),
+  programmablePrivilegesScene(),
+  programmableCommentsScene(),
+  programmableRefusalsScene(),
 ];

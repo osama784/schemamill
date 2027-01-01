@@ -15,9 +15,16 @@ import type {
   Step,
   Table,
   TableIdentity,
+  UnsupportedFormTarget,
 } from '@schemamill/core';
 
-import { analyzeHazards, hazardAnalyzer } from './index.ts';
+import {
+  analyzeHazards,
+  collectDeclarationFacts,
+  hazardAnalyzer,
+  RenderRefusalError,
+  renderSql,
+} from './index.ts';
 
 /**
  * Tests for PostgreSQL hazard analysis: the definite checks pin every self-inconsistent shape
@@ -47,6 +54,7 @@ const table = (name: string, columns: readonly Column[] = [], schema = 'public')
   uniqueConstraints: [],
   checkConstraints: [],
   indexes: [],
+  policies: [],
 });
 
 /** A model of the given tables. */
@@ -100,6 +108,29 @@ test('binds the HazardAnalyzer seam and reports nothing for a clean plan', () =>
 
   assert.deepEqual(analyzeHazards(baseline, target, planned), []);
   assert.deepEqual(hazardAnalyzer.analyze(baseline, target, planned), []);
+});
+
+test('the analyzer accepts an optional target version without changing today’s hazards', () => {
+  const baseline = model(table('t'));
+  const target = model({ ...table('t'), persistence: 'unlogged' });
+  const planned = plan(baseline, target);
+  const expected: readonly Hazard[] = [
+    {
+      kind: 'table-rewrite',
+      step: 0,
+      entity: { kind: 'table', table: identity('t') },
+      persistence: 'unlogged',
+    },
+  ];
+
+  for (const options of [undefined, { targetVersion: 13 }, { targetVersion: 18 }]) {
+    const direct =
+      options === undefined
+        ? analyzeHazards(baseline, target, planned)
+        : analyzeHazards(baseline, target, planned, options);
+    assert.deepEqual(direct, expected);
+    assert.deepEqual(hazardAnalyzer.analyze(baseline, target, planned, options), expected);
+  }
 });
 
 test('a logged-to-unlogged flip reports a table rewrite on its alter-persistence step', () => {
@@ -1504,4 +1535,449 @@ test('model array order never affects the hazards', () => {
 
   assert.notEqual(firstHazards.length, 0);
   assert.deepEqual(firstHazards, secondHazards);
+});
+
+// --- Render refusal surfacing -------------------------------------------------------------------
+
+/** A plan of hand-written steps, so refusal collisions need no target-model round trip. */
+const planOf = (...steps: readonly Step[]): Plan => ({
+  steps,
+  groups: steps.length === 0 ? [] : [{ start: 0, end: steps.length, transactional: true }],
+});
+
+/** A named standalone index create on `public.t`. */
+const createIndex = (name: string, column: string): Step => ({
+  kind: 'create-index',
+  owner: { kind: 'table', table: identity('t') },
+  index: { name, unique: false, columns: [column] },
+});
+
+/** A named standalone index drop on `public.t`. */
+const dropIndex = (name: string): Step => ({
+  kind: 'drop-index',
+  owner: { kind: 'table', table: identity('t') },
+  index: { name, unique: false, columns: ['a'] },
+});
+
+/** A named unique-constraint add on `public.t`. */
+const addUnique = (name: string, column: string): Step => ({
+  kind: 'add-unique-constraint',
+  table: identity('t'),
+  uniqueConstraint: { name, columns: [column] },
+});
+
+test('colliding index claims report a schema-scoped render-refusal hazard at the later step', () => {
+  const planned = planOf(createIndex('shared_idx', 'a'), createIndex('shared_idx', 'b'));
+
+  assert.deepEqual(analyzeHazards(model(), model(), planned), [
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'name-collision',
+        scope: 'index',
+        schema: 'public',
+        names: ['shared_idx', 'shared_idx'],
+      },
+    },
+  ]);
+});
+
+test('colliding constraint claims report a table-scoped render-refusal hazard at the later step', () => {
+  const planned = planOf(addUnique('t_a_key', 'a'), addUnique('t_a_key', 'b'));
+
+  // A unique constraint also claims its backing index in the schema-wide namespace, so the
+  // pair collides twice: once as table-scoped constraints, once as schema-wide indexes.
+  assert.deepEqual(analyzeHazards(model(), model(), planned), [
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'name-collision',
+        scope: 'constraint',
+        schema: 'public',
+        table: 't',
+        names: ['t_a_key', 't_a_key'],
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'name-collision',
+        scope: 'index',
+        schema: 'public',
+        names: ['t_a_key', 't_a_key'],
+      },
+    },
+  ]);
+});
+
+test('a create that collides with a baseline-materialized name reports a refusal hazard', () => {
+  const baseline = model({
+    ...table('t', [column('a')]),
+    indexes: [{ name: 't_a_idx', unique: false, columns: ['a'] }],
+  });
+
+  assert.deepEqual(analyzeHazards(baseline, model(), planOf(createIndex('t_a_idx', 'b'))), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: {
+        kind: 'name-collision',
+        scope: 'index',
+        schema: 'public',
+        names: ['t_a_idx', 't_a_idx'],
+      },
+    },
+  ]);
+});
+
+test('a drop then create of one name reports no render-refusal hazard', () => {
+  const baseline = model({
+    ...table('t', [column('a')]),
+    indexes: [{ name: 't_a_idx', unique: false, columns: ['a'] }],
+  });
+  const steps = planOf(dropIndex('t_a_idx'), createIndex('t_a_idx', 'a'));
+
+  assert.deepEqual(analyzeHazards(model(), model(), steps), []);
+  assert.deepEqual(analyzeHazards(baseline, model(), steps), []);
+});
+
+test('an unnamed not-null collision reports a hazard only with a declaring target version', () => {
+  const addNotNull = (): Step => ({ kind: 'add-not-null', table: identity('t'), column: 'c' });
+  const planned = planOf(addNotNull(), addNotNull());
+  const expected: readonly Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'name-collision',
+        scope: 'constraint',
+        schema: 'public',
+        table: 't',
+        names: ['t_c_not_null', 't_c_not_null'],
+      },
+    },
+  ];
+
+  assert.deepEqual(analyzeHazards(model(), model(), planned), [], 'no version: no claim');
+  assert.deepEqual(analyzeHazards(model(), model(), planned, { targetVersion: 13 }), []);
+  assert.deepEqual(analyzeHazards(model(), model(), planned, { targetVersion: 18 }), expected);
+});
+
+test('a refusal hazard names both as-written claims that clip to one stored name', () => {
+  const first = `${'x'.repeat(63)}first`;
+  const second = `${'x'.repeat(63)}second`;
+  const planned = planOf(createIndex(first, 'a'), createIndex(second, 'b'));
+
+  assert.deepEqual(analyzeHazards(model(), model(), planned), [
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'name-collision',
+        scope: 'index',
+        schema: 'public',
+        names: [first, second],
+      },
+    },
+  ]);
+});
+
+// --- Declaration refusals surfaced as hazards ---------------------------------------------------
+
+/** The refusal entity a step-backed declaration below its floor produces. */
+const declarationEntity = (
+  declaration:
+    | 'named-not-null'
+    | 'named-not-null-drop'
+    | 'not-null-comment'
+    | 'not-enforced'
+    | 'explicit-compression',
+  targetVersion: number,
+  floor: number,
+) => ({
+  kind: 'unsupported-declaration' as const,
+  schema: 'public',
+  table: 't',
+  declaration,
+  targetVersion,
+  floor,
+});
+
+test('each step-backed declaration below its floor reports an unsupported-declaration hazard', () => {
+  const cases: readonly [Step, ReturnType<typeof declarationEntity>['declaration'], number][] = [
+    [
+      { kind: 'add-not-null', table: identity('t'), column: 'c', name: 't_c_nn' },
+      'named-not-null',
+      18,
+    ],
+    [
+      { kind: 'drop-not-null', table: identity('t'), column: 'c', name: 't_c_nn' },
+      'named-not-null-drop',
+      18,
+    ],
+    [
+      {
+        kind: 'comment',
+        target: {
+          kind: 'not-null',
+          table: identity('t'),
+          column: column('c', { notNull: true, notNullName: 't_c_nn' }),
+        },
+        text: 'a note',
+      },
+      'not-null-comment',
+      18,
+    ],
+    [
+      {
+        kind: 'add-check-constraint',
+        table: identity('t'),
+        checkConstraint: { name: 'ck_c', expression: 'c > 0', enforcement: 'not-enforced' },
+      },
+      'not-enforced',
+      18,
+    ],
+    [
+      {
+        kind: 'add-foreign-key',
+        table: identity('t'),
+        foreignKey: {
+          name: 'fk_c',
+          columns: ['c'],
+          referencedTable: identity('other'),
+          referencedColumns: ['id'],
+          enforcement: 'not-enforced',
+        },
+      },
+      'not-enforced',
+      18,
+    ],
+    [
+      { kind: 'add-column', table: identity('t'), column: column('c', { compression: 'lz4' }) },
+      'explicit-compression',
+      14,
+    ],
+  ];
+
+  for (const [step, declaration, floor] of cases) {
+    const planned = planOf(step);
+    const below = floor - 1;
+    const expected: readonly Hazard[] = [
+      {
+        kind: 'render-refusal',
+        step: 0,
+        entity: declarationEntity(declaration, below, floor),
+      },
+    ];
+
+    assert.deepEqual(
+      analyzeHazards(model(), model(), planned, { targetVersion: below }),
+      expected,
+      `${declaration} below its floor`,
+    );
+    assert.deepEqual(
+      analyzeHazards(model(), model(), planned, { targetVersion: floor }),
+      [],
+      `${declaration} at its floor`,
+    );
+    assert.throws(
+      () => renderSql(planned, { targetVersion: below }),
+      RenderRefusalError,
+      `${declaration} below its floor refuses to render`,
+    );
+  }
+});
+
+test('a merged type and compression step reports one compression fact and one hazard', () => {
+  const baseline = model(table('t', [column('c', { type: 'text', compression: 'lz4' })]));
+  const target = model(table('t', [column('c', { type: 'bigint', compression: 'pglz' })]));
+  const merged = planOf({
+    kind: 'alter-column',
+    table: identity('t'),
+    name: 'c',
+    fields: [
+      { field: 'type', before: 'text', after: 'bigint' },
+      { field: 'compression', before: 'lz4', after: 'pglz' },
+    ],
+    attributes: { type: 'bigint', compression: 'pglz' },
+  });
+
+  // The merged TYPE statement emits exactly one SET COMPRESSION, so the carrier stands for the
+  // compression field and must not be collected twice: one model fact plus one step fact.
+  assert.deepEqual(
+    collectDeclarationFacts(merged, { targetModel: target }).map((fact) => [
+      fact.form,
+      fact.origin,
+      fact.step,
+      fact.form === 'explicit-compression' ? fact.method : undefined,
+    ]),
+    [
+      ['explicit-compression', 'model', -1, 'pglz'],
+      ['explicit-compression', 'step', 0, 'pglz'],
+    ],
+  );
+  assert.deepEqual(analyzeHazards(baseline, target, merged, { targetVersion: 13 }), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: declarationEntity('explicit-compression', 13, 14),
+    },
+  ]);
+
+  // A standalone compression field still states its own declaration and reports once.
+  const standalone = planOf({
+    kind: 'alter-column',
+    table: identity('t'),
+    name: 'c',
+    fields: [{ field: 'compression', before: 'pglz', after: 'lz4' }],
+  });
+  assert.deepEqual(
+    collectDeclarationFacts(standalone, { targetModel: model() }).map((fact) => [
+      fact.form,
+      fact.origin,
+      fact.step,
+      fact.form === 'explicit-compression' ? fact.method : undefined,
+    ]),
+    [['explicit-compression', 'step', 0, 'lz4']],
+  );
+  assert.deepEqual(analyzeHazards(baseline, target, standalone, { targetVersion: 13 }), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: declarationEntity('explicit-compression', 13, 14),
+    },
+  ]);
+});
+
+test('a model-only declaration refuses to render but reports no hazard and no step sentinel', () => {
+  const baseline = model(table('keep', [column('c', { notNull: true, notNullName: 'keep_c_nn' })]));
+  const target = model(table('keep', [column('c', { notNull: true, notNullName: 'keep_c_nn' })]));
+  const planned = plan(baseline, target);
+
+  assert.equal(planned.steps.length, 0, 'the untouched declaration yields a zero-step plan');
+  assert.deepEqual(analyzeHazards(baseline, target, planned, { targetVersion: 13 }), []);
+  assert.throws(
+    () => renderSql(planned, { targetVersion: 13, targetModel: target }),
+    /named NOT NULL on public.keep column c needs PostgreSQL 18 or newer/u,
+    'the same declaration still refuses in the render path',
+  );
+});
+
+test('declaration hazards stay in step order beside name-collision hazards', () => {
+  const planned = planOf(
+    { kind: 'add-column', table: identity('t'), column: column('c', { compression: 'lz4' }) },
+    createIndex('shared_idx', 'a'),
+    createIndex('shared_idx', 'b'),
+  );
+
+  assert.deepEqual(analyzeHazards(model(), model(), planned, { targetVersion: 13 }), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: declarationEntity('explicit-compression', 13, 14),
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: {
+        kind: 'name-collision',
+        scope: 'index',
+        schema: 'public',
+        names: ['shared_idx', 'shared_idx'],
+      },
+    },
+  ]);
+});
+
+test('a refused form reports a render-refusal hazard on its refusal step', () => {
+  const marker = {
+    form: 'like' as const,
+    detail: 'LIKE is not modeled',
+    position: { offset: 2, line: 1, column: 3 },
+  };
+  const unchanged = { ...table('t'), unsupportedForms: [marker] };
+  const baseline = model(unchanged);
+  const target = model({ ...table('t'), unsupportedForms: [marker] });
+  const planned = plan(baseline, target);
+  assert.deepStrictEqual(planned.steps, [
+    { kind: 'refuse-unsupported-form', identity: identity('t'), ...marker },
+  ]);
+  assert.deepStrictEqual(analyzeHazards(baseline, target, planned), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: identity('t'), ...marker },
+    },
+  ]);
+});
+
+test('a refused form on a programmable object reports its own hazard identity key', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 4, line: 1, column: 5 },
+  };
+  const targets: UnsupportedFormTarget[] = [
+    { kind: 'routine', routine: { schema: 'public', name: 'calculate' } },
+    { kind: 'trigger', trigger: { table: identity('t'), name: 'audit' } },
+    { kind: 'rule', rule: { table: identity('t'), name: 'rewrite' } },
+  ];
+  const steps: Step[] = targets.map((identity) => ({
+    kind: 'refuse-unsupported-form',
+    identity,
+    ...marker,
+  }));
+  const planned: Plan = {
+    steps,
+    groups: [{ start: 0, end: steps.length, transactional: true }],
+  };
+  assert.deepStrictEqual(analyzeHazards(model(), model(), planned), [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: {
+        kind: 'refused-form',
+        routine: { schema: 'public', name: 'calculate' },
+        ...marker,
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', trigger: { table: identity('t'), name: 'audit' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: { kind: 'refused-form', rule: { table: identity('t'), name: 'rewrite' }, ...marker },
+    },
+  ]);
+});
+
+test('a non-plain detach reports a render-refusal hazard with its mode', () => {
+  const attached = {
+    ...table('child'),
+    partitionOf: { parent: identity('parent'), bound: { kind: 'default' as const } },
+  };
+  const baseline = model(attached);
+  for (const mode of ['concurrently', 'finalize'] as const) {
+    const target = model({
+      ...table('child'),
+      partitionDetach: { parent: identity('parent'), mode },
+    });
+    const planned = plan(baseline, target);
+    assert.deepStrictEqual(analyzeHazards(baseline, target, planned), [
+      {
+        kind: 'render-refusal',
+        step: 0,
+        entity: { kind: 'partition-detach', table: identity('child'), mode },
+      },
+    ]);
+  }
+
+  const plain = plan(baseline, model(table('child')));
+  assert.deepStrictEqual(analyzeHazards(baseline, model(table('child')), plain), []);
 });

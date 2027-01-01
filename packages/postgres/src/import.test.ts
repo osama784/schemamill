@@ -2,16 +2,21 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { diff, plan } from '@schemamill/core';
-import type { Diagnostic, Model, Sequence } from '@schemamill/core';
+import type { Diagnostic, Model, Policy, Sequence } from '@schemamill/core';
 
 import {
   describeStatement,
   extractCollationText,
+  policyFromStatement,
+  readAlterPolicyDefinition,
   readCreateExtensionOptions,
+  relOptionSpelling,
+  relOptionValueText,
   storeComment,
+  translateAlterTableCommand,
 } from './import.ts';
-import { ddlImporter, importDump } from './index.ts';
-import type { ParsedStatement } from './parse.ts';
+import { ddlImporter, importDump, renderSql } from './index.ts';
+import { parseDump, type ParsedStatement } from './parse.ts';
 
 /** Kind, code, and object of a diagnostic, with `object` omitted for errors. */
 const summarize = (diagnostic: Diagnostic) =>
@@ -133,6 +138,7 @@ const EXPECTED_MODEL: Model = {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
     {
       schema: 'app',
@@ -163,6 +169,7 @@ const EXPECTED_MODEL: Model = {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
     {
       schema: 'public',
@@ -216,6 +223,9 @@ const EXPECTED_MODEL: Model = {
       uniqueConstraints: [{ columns: ['email'] }],
       checkConstraints: [{ expression: '(age >= 0)' }],
       indexes: [{ name: 'idx_users_email', unique: false, columns: ['email'] }],
+      policies: [],
+      owner: 'app',
+      privileges: [{ grantee: 'app', privileges: ['select'] }],
       comment: 'people',
     },
   ],
@@ -241,8 +251,6 @@ const EXPECTED_DIAGNOSTICS = [
   { kind: 'skip', code: 'unsupported-statement', object: 'statement_timeout' },
   { kind: 'skip', code: 'unsupported-statement', object: 'client_encoding' },
   { kind: 'skip', code: 'unsupported-statement', object: 'app' },
-  { kind: 'skip', code: 'unsupported-statement', object: 'public.users' },
-  { kind: 'skip', code: 'unsupported-statement', object: 'GRANT' },
   { kind: 'skip', code: 'unsupported-statement', object: 'SELECT' },
   { kind: 'error', code: 'parse-failure' },
   { kind: 'skip', code: 'copy-data', object: 'COPY public.users' },
@@ -276,7 +284,7 @@ const LONG_TAIL_DUMP = [
   '',
   `CREATE PROCEDURE app.p() LANGUAGE sql AS $$ SELECT 1 $$;`,
   '',
-  `CREATE RULE r AS ON INSERT TO app.t DO NOTHING;`,
+  `CREATE RULE r AS ON INSERT TO app.t DO INSTEAD NOTHING;`,
   '',
   `CREATE POLICY pol ON app.t FOR SELECT USING ((id > 0));`,
   '',
@@ -326,66 +334,6 @@ const LONG_TAIL_DIAGNOSTICS = [
   {
     kind: 'skip',
     code: 'unsupported-statement',
-    object: 'trg',
-    message: 'skipped CREATE TRIGGER trg',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.f',
-    message: 'skipped CREATE FUNCTION app.f',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.p',
-    message: 'skipped CREATE PROCEDURE app.p',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'r',
-    message: 'skipped CREATE RULE r ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'pol',
-    message: 'skipped CREATE POLICY pol ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'pol',
-    message: 'skipped ALTER POLICY pol ON app.t',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls ENABLE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls DISABLE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls FORCE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'app.rls',
-    message: 'skipped ALTER TABLE app.rls NO FORCE ROW LEVEL SECURITY',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
     object: 'app.ft',
     message: 'skipped CREATE FOREIGN TABLE app.ft',
   },
@@ -396,34 +344,16 @@ const LONG_TAIL_DIAGNOSTICS = [
     message: 'skipped COMMENT ON FOREIGN TABLE app.ft',
   },
   {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'GRANT',
-    message: 'skipped GRANT statement',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'REVOKE',
-    message: 'skipped REVOKE statement',
-  },
-  {
-    kind: 'skip',
-    code: 'unsupported-statement',
-    object: 'REVOKE',
-    message: 'skipped REVOKE statement',
-  },
-  {
     kind: 'flag',
     code: 'unsupported-attribute',
     object: 'app.like',
-    message: 'dropped LIKE clause from app.like',
+    message: 'LIKE clause on app.like is not represented yet; the table is marked unsupported',
   },
   {
     kind: 'flag',
     code: 'unsupported-attribute',
     object: 'app.child',
-    message: 'dropped inheritance from app.child',
+    message: 'inheritance on app.child is not represented yet; the table is marked unsupported',
   },
 ] as const;
 
@@ -522,7 +452,11 @@ test('reports skips, flags, and failures in dump order', async () => {
     diagnostics.find((diagnostic) => diagnostic.message.includes(fragment));
 
   assert.match(byMessage('consumed 2 data lines')?.message ?? '', /terminating/);
-  assert.match(byMessage('AT_ChangeOwner')?.message ?? '', /ALTER TABLE action/);
+  assert.equal(
+    byMessage('AT_ChangeOwner'),
+    undefined,
+    'ALTER TABLE OWNER TO attaches instead of being skipped',
+  );
   assert.equal(
     byMessage('AT_ColumnDefault'),
     undefined,
@@ -554,11 +488,68 @@ test('names every long-tail family in dump order', async () => {
   // The materialized view's comment lands on the modeled view; the foreign table's stays skipped.
   const materializedView = model.views.find((view) => view.name === 'mv');
   assert.equal(materializedView?.comment, 'x');
+
+  // CREATE POLICY and the following ALTER POLICY are imported, not skipped: the ALTER replaces
+  // only USING, so the policy keeps its name, command, permissive and roles. The final
+  // ENABLE/DISABLE and FORCE/NO FORCE pairs leave both RLS flags false, so the object is absent.
+  const policyTable = model.tables.find((table) => table.name === 't');
+  assert.deepEqual(policyTable?.policies, [
+    {
+      name: 'pol',
+      command: 'select',
+      permissive: true,
+      roles: [],
+      using: 'false',
+    },
+  ]);
+  const rlsTable = model.tables.find((table) => table.name === 'rls');
+  assert.ok(rlsTable, 'the rls table is imported');
+  assert.equal('rowLevelSecurity' in rlsTable, false);
+  assert.deepEqual(rlsTable.policies, []);
+
+  // Functions, procedures, triggers, and DO INSTEAD NOTHING rules now import instead of skipping.
+  assert.deepEqual(
+    (model.routines ?? []).map((routine) => `${routine.kind} ${routine.schema}.${routine.name}`),
+    ['function app.f', 'procedure app.p'],
+  );
+  assert.deepEqual(
+    (model.triggers ?? []).map((trigger) => ({
+      identity: `${trigger.table.schema}.${trigger.table.name}.${trigger.name}`,
+      timing: trigger.timing,
+      events: trigger.events,
+      level: trigger.level,
+      function: trigger.function,
+    })),
+    [
+      {
+        identity: 'app.t.trg',
+        timing: 'after',
+        events: ['insert'],
+        level: 'row',
+        function: { schema: 'app', name: 'f' },
+      },
+    ],
+  );
+  assert.deepEqual(
+    (model.rules ?? []).map((rule) => ({
+      identity: `${rule.table.schema}.${rule.table.name}.${rule.name}`,
+      event: rule.event,
+    })),
+    [{ identity: 'app.t.r', event: 'insert' }],
+  );
 });
 
-test('imports LIKE and INHERITS tables partially, flagging the dropped clauses', async () => {
+test('marks LIKE and INHERITS tables as unsupported forms with exact diagnostics', async () => {
   const { model, diagnostics } = await importDump(LONG_TAIL_DUMP);
 
+  const at = (needle: string) => {
+    const offset = LONG_TAIL_DUMP.indexOf(needle);
+    return { offset, line: LONG_TAIL_DUMP.slice(0, offset).split('\n').length, column: 1 };
+  };
+  const likeDetail =
+    'LIKE clause on app.like is not represented yet; the table is marked unsupported';
+  const inheritsDetail =
+    'inheritance on app.child is not represented yet; the table is marked unsupported';
   assert.deepEqual(
     diagnostics.filter((diagnostic) => diagnostic.kind === 'flag').map(describeDiagnostic),
     [
@@ -566,13 +557,13 @@ test('imports LIKE and INHERITS tables partially, flagging the dropped clauses',
         kind: 'flag',
         code: 'unsupported-attribute',
         object: 'app.like',
-        message: 'dropped LIKE clause from app.like',
+        message: likeDetail,
       },
       {
         kind: 'flag',
         code: 'unsupported-attribute',
         object: 'app.child',
-        message: 'dropped inheritance from app.child',
+        message: inheritsDetail,
       },
     ],
   );
@@ -580,6 +571,9 @@ test('imports LIKE and INHERITS tables partially, flagging the dropped clauses',
   const like = model.tables.find((table) => table.schema === 'app' && table.name === 'like');
   assert.ok(like, 'the LIKE table imports');
   assert.deepEqual(like.columns, []);
+  assert.deepEqual(like.unsupportedForms, [
+    { form: 'like', detail: likeDetail, position: at('CREATE TABLE app.like') },
+  ]);
 
   const child = model.tables.find((table) => table.schema === 'app' && table.name === 'child');
   assert.ok(child, 'the INHERITS table imports');
@@ -587,6 +581,25 @@ test('imports LIKE and INHERITS tables partially, flagging the dropped clauses',
     child.columns.map((column) => column.name),
     ['b'],
   );
+  const parentPosition = at('app.parent');
+  assert.deepEqual(child.unsupportedForms, [
+    {
+      form: 'inherits',
+      detail: inheritsDetail,
+      position: {
+        offset: parentPosition.offset,
+        line: parentPosition.line,
+        column: parentPosition.column + 'CREATE TABLE app.child (b integer) INHERITS ('.length,
+      },
+    },
+  ]);
+
+  // The emitted flag must report the same location-derived position as the marker, not the
+  // statement start: both are resolved once by `refuseForm` from the parent's `location`.
+  const inheritsDiagnostic = diagnostics.find(
+    (diagnostic) => diagnostic.kind === 'flag' && diagnostic.object === 'app.child',
+  );
+  assert.deepEqual(inheritsDiagnostic?.position, child.unsupportedForms[0]?.position);
 });
 
 test('records only stated referential actions and flags foreign-key extras', async () => {
@@ -1928,9 +1941,6 @@ test('an unnamed foreign key without referenced columns round-trips against a du
 test('skips whole indexes with elements or clauses outside the minimal envelope', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer, b integer);`,
-    `CREATE INDEX t_expr_idx ON public.t ((a + 1));`,
-    `CREATE INDEX t_partial_idx ON public.t (a) WHERE (a > 0);`,
-    `CREATE INDEX t_include_idx ON public.t (a) INCLUDE (b);`,
     `CREATE INDEX t_hash_idx ON public.t USING hash (a);`,
     `CREATE INDEX t_desc_idx ON public.t (a DESC);`,
     `CREATE INDEX t_nulls_idx ON public.t (a NULLS FIRST);`,
@@ -1951,32 +1961,45 @@ test('skips whole indexes with elements or clauses outside the minimal envelope'
   assert.deepEqual(
     diagnostics.map(summarize),
     [
-      't_expr_idx',
-      't_partial_idx',
-      't_include_idx',
-      't_hash_idx',
-      't_desc_idx',
-      't_nulls_idx',
-      't_opclass_idx',
-      't_collate_idx',
-      't_tablespace_idx',
-      't_storage_idx',
-      't_nd_idx',
+      'public.t_hash_idx',
+      'public.t_desc_idx',
+      'public.t_nulls_idx',
+      'public.t_opclass_idx',
+      'public.t_collate_idx',
+      'public.t_tablespace_idx',
+      'public.t_storage_idx',
+      'public.t_nd_idx',
     ].map((object) => ({ kind: 'skip', code: 'unsupported-statement', object })),
   );
 
   const messages = diagnostics.map((diagnostic) => diagnostic.message).join('\n');
-  assert.match(messages, /CREATE INDEX t_expr_idx \(expression element\)/);
-  assert.match(messages, /CREATE INDEX t_partial_idx \(partial WHERE\)/);
-  assert.match(messages, /CREATE INDEX t_include_idx \(INCLUDE\)/);
-  assert.match(messages, /CREATE INDEX t_hash_idx \(access method hash\)/);
-  assert.match(messages, /CREATE INDEX t_desc_idx \(non-default ordering\)/);
-  assert.match(messages, /CREATE INDEX t_nulls_idx \(non-default NULLS ordering\)/);
-  assert.match(messages, /CREATE INDEX t_opclass_idx \(operator class\)/);
-  assert.match(messages, /CREATE INDEX t_collate_idx \(collation\)/);
-  assert.match(messages, /CREATE INDEX t_tablespace_idx \(tablespace\)/);
-  assert.match(messages, /CREATE INDEX t_storage_idx \(storage parameters\)/);
-  assert.match(messages, /CREATE INDEX t_nd_idx \(NULLS NOT DISTINCT\)/);
+  assert.match(messages, /CREATE INDEX public\.t_hash_idx \(access method hash\)/);
+  assert.match(messages, /CREATE INDEX public\.t_desc_idx \(non-default ordering\)/);
+  assert.match(messages, /CREATE INDEX public\.t_nulls_idx \(non-default NULLS ordering\)/);
+  assert.match(messages, /CREATE INDEX public\.t_opclass_idx \(operator class\)/);
+  assert.match(messages, /CREATE INDEX public\.t_collate_idx \(collation\)/);
+  assert.match(messages, /CREATE INDEX public\.t_tablespace_idx \(tablespace\)/);
+  assert.match(messages, /CREATE INDEX public\.t_storage_idx \(storage parameters\)/);
+  assert.match(messages, /CREATE INDEX public\.t_nd_idx \(NULLS NOT DISTINCT\)/);
+});
+
+test('names an unnamed skipped index by its owning table identity', async () => {
+  const dump = [`CREATE TABLE app.t (a integer);`, `CREATE INDEX ON app.t (a DESC);`].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  // The source named no index, so the finding keeps the table identity rather than inventing one.
+  assert.deepEqual(table.indexes, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t',
+      message: 'skipped CREATE INDEX app.t (non-default ordering)',
+    },
+  ]);
 });
 
 test('flags and drops IF NOT EXISTS on a named standalone index', async () => {
@@ -1990,14 +2013,14 @@ test('flags and drops IF NOT EXISTS on a named standalone index', async () => {
   assert.ok(table, 'the table is imported');
 
   // The conventional `t_a_idx` still canonicalizes to unnamed; the flag names the
-  // source-stated name, which the model no longer carries.
+  // schema-qualified source index, which the model no longer carries.
   assert.deepEqual(table.indexes, [{ unique: false, columns: ['a'] }]);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
     {
       kind: 'flag',
       code: 'unsupported-attribute',
-      object: 't_a_idx',
-      message: 'dropped IF NOT EXISTS from t_a_idx',
+      object: 'public.t_a_idx',
+      message: 'dropped IF NOT EXISTS from public.t_a_idx',
     },
   ]);
 });
@@ -2051,16 +2074,16 @@ test('flags IF NOT EXISTS on a unique concurrent named index', async () => {
     {
       kind: 'flag',
       code: 'unsupported-attribute',
-      object: 'custom_b_idx',
-      message: 'dropped IF NOT EXISTS from custom_b_idx',
+      object: 'public.custom_b_idx',
+      message: 'dropped IF NOT EXISTS from public.custom_b_idx',
     },
   ]);
 });
 
-test('skips an IF NOT EXISTS index whole when INCLUDE falls outside the envelope', async () => {
+test('skips an IF NOT EXISTS index whole when ordering falls outside the envelope', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer, b integer);`,
-    `CREATE INDEX IF NOT EXISTS t_i_idx ON public.t USING btree (a) INCLUDE (b);`,
+    `CREATE INDEX IF NOT EXISTS t_i_idx ON public.t USING btree (a DESC);`,
   ].join('\n');
 
   const { model, diagnostics } = await importDump(dump);
@@ -2074,8 +2097,8 @@ test('skips an IF NOT EXISTS index whole when INCLUDE falls outside the envelope
     {
       kind: 'skip',
       code: 'unsupported-statement',
-      object: 't_i_idx',
-      message: 'skipped CREATE INDEX t_i_idx (INCLUDE)',
+      object: 'public.t_i_idx',
+      message: 'skipped CREATE INDEX public.t_i_idx (non-default ordering)',
     },
   ]);
 });
@@ -2091,8 +2114,8 @@ test('skips an IF NOT EXISTS index whole when its table is not imported', async 
     {
       kind: 'skip',
       code: 'unsupported-statement',
-      object: 'x_idx',
-      message: 'skipped CREATE INDEX x_idx (table not imported)',
+      object: 'public.x_idx',
+      message: 'skipped CREATE INDEX public.x_idx (table not imported)',
     },
   ]);
 });
@@ -2115,7 +2138,10 @@ test('flags IF NOT EXISTS once per statement, in statement order', async () => {
   ]);
   assert.deepEqual(
     diagnostics.map((diagnostic) => diagnostic.message),
-    ['dropped IF NOT EXISTS from custom_a_idx', 'dropped IF NOT EXISTS from custom_b_idx'],
+    [
+      'dropped IF NOT EXISTS from public.custom_a_idx',
+      'dropped IF NOT EXISTS from public.custom_b_idx',
+    ],
   );
 });
 
@@ -2164,7 +2190,7 @@ test('reads deferrability from a USING INDEX unique constraint', async () => {
   assert.deepEqual(diagnostics, []);
 });
 
-test('flags an exclusion constraint instead of modeling it', async () => {
+test('models inline and added exclusion constraints without diagnostics', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer, EXCLUDE USING gist (a WITH =));`,
     `ALTER TABLE ONLY public.t ADD CONSTRAINT t_excl EXCLUDE USING gist (a WITH <>);`,
@@ -2174,15 +2200,236 @@ test('flags an exclusion constraint instead of modeling it', async () => {
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // Exclusion constraints remain outside the model, as before this slice.
-  assert.deepEqual(table.uniqueConstraints, []);
-  assert.deepEqual(table.checkConstraints, []);
-  assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'flag', code: 'unsupported-attribute', object: 'public.t' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_excl' },
+  assert.deepEqual(table.exclusionConstraints, [
+    { name: 't_excl', elements: 'a WITH <>' },
+    { elements: 'a WITH =' },
   ]);
-  assert.match(diagnostics[0]?.message ?? '', /dropped exclusion constraint from public\.t/);
-  assert.match(diagnostics[1]?.message ?? '', /exclusion constraint t_excl on public\.t/);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('models exclusion clauses, deferrability, and non-default operator-class text', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a text, b integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_excl EXCLUDE USING gist (a text_pattern_ops WITH =, (lower(a)) WITH <>) WHERE (b > 0) DEFERRABLE INITIALLY DEFERRED;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  assert.deepEqual(table.exclusionConstraints, [
+    {
+      name: 't_excl',
+      elements: 'a text_pattern_ops WITH =,(lower(a)) WITH <>',
+      where: '(b > 0)',
+      deferrable: true,
+      initiallyDeferred: true,
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('reads an exclusion WHERE predicate that contains NOT as an operator', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, b integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT is_not_excl EXCLUDE USING gist (a WITH =) WHERE (a IS NOT NULL);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT not_in_excl EXCLUDE USING gist (b WITH =) WHERE (b NOT IN (1, 2));`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  assert.deepEqual(table.exclusionConstraints, [
+    { name: 'is_not_excl', elements: 'a WITH =', where: '(a IS NOT NULL)' },
+    { name: 'not_in_excl', elements: 'b WITH =', where: '(b NOT IN(1,2))' },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('bounds an inline exclusion WHERE predicate before a trailing column and constraint', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, EXCLUDE USING gist (a WITH =) WHERE (a > 0), b integer, CHECK (b > 0));`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  assert.deepEqual(
+    table.columns.map((candidate) => candidate.name),
+    ['a', 'b'],
+  );
+  assert.deepEqual(table.exclusionConstraints, [{ elements: 'a WITH =', where: '(a > 0)' }]);
+  assert.deepEqual(table.checkConstraints, [{ expression: 'b > 0' }]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('models an exclusion constraint and still flags its backing-index comment', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_a_excl EXCLUDE USING gist (a WITH =);`,
+    `COMMENT ON INDEX public.t_a_excl IS 'idx note';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  assert.deepEqual(table.exclusionConstraints, [{ elements: 'a WITH =' }]);
+  assert.deepEqual(table.indexes, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_excl',
+      message: 'dropped comment from public.t_a_excl',
+    },
+  ]);
+});
+
+test('models a named exclusion constraint and flags its unqualified backing-index comment', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT custom_excl_name EXCLUDE USING gist (a WITH =);`,
+    `COMMENT ON INDEX custom_excl_name IS 'idx note';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  // The recorded conname resolves against the draft's schema, so the flag names the
+  // schema-qualified index even when the dump left it unqualified. The constraint's own name is
+  // not the generated `_excl` form, so it stays.
+  assert.deepEqual(model.tables[0]!.exclusionConstraints, [
+    { name: 'custom_excl_name', elements: 'a WITH =' },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.custom_excl_name',
+      message: 'dropped comment from public.custom_excl_name',
+    },
+  ]);
+});
+
+test('flags a comment on an inline exclusion backing index', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, CONSTRAINT t_a_excl EXCLUDE USING gist (a WITH =));`,
+    `COMMENT ON INDEX public.t_a_excl IS 'idx note';`,
+  ].join('\n');
+
+  const { diagnostics } = await importDump(dump);
+
+  // The inline declaration is modeled with its generated name stripped; the conname is still
+  // recorded for the later `COMMENT ON INDEX` so the backing-index comment takes the precise flag.
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_excl',
+      message: 'dropped comment from public.t_a_excl',
+    },
+  ]);
+});
+
+test('carries the constraint comment while flagging only its backing-index comment', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_a_excl EXCLUDE USING gist (a WITH =);`,
+    `COMMENT ON INDEX public.t_a_excl IS 'idx note';`,
+    `COMMENT ON CONSTRAINT t_a_excl ON public.t IS 'constraint note';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]!.exclusionConstraints, [
+    { elements: 'a WITH =', comment: 'constraint note' },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_excl',
+      message: 'dropped comment from public.t_a_excl',
+    },
+  ]);
+});
+
+test('keeps the generic flag for an unknown index beside an exclusion constraint', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_a_excl EXCLUDE USING gist (a WITH =);`,
+    `COMMENT ON INDEX public.unrelated_idx IS 'x';`,
+  ].join('\n');
+
+  const { diagnostics } = await importDump(dump);
+
+  // An unrelated index name must not be captured by the recorded exclusion names.
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.unrelated_idx',
+      message: 'dropped comment from public.unrelated_idx',
+    },
+  ]);
+});
+
+test('keeps the generic flag for an unnamed inline exclusion', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, EXCLUDE USING gist (a WITH =));`,
+    `COMMENT ON INDEX public.t_a_excl IS 'idx note';`,
+  ].join('\n');
+
+  const { diagnostics } = await importDump(dump);
+
+  // The dump carries no conname for an unnamed inline EXCLUDE, so there is no backing name to
+  // resolve; the comment keeps the generic flag rather than gaining a synthesized index name.
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_excl',
+      message: 'dropped comment from public.t_a_excl',
+    },
+  ]);
+});
+
+test('keeps diagnostic order stable across exclusion backing-index comments', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_a_excl EXCLUDE USING gist (a WITH =);`,
+    `COMMENT ON INDEX public.t_a_excl IS 'first';`,
+    `COMMENT ON INDEX public.other_idx IS 'unrelated';`,
+    `COMMENT ON CONSTRAINT t_a_excl ON public.t IS 'constraint note';`,
+    `COMMENT ON INDEX public.t_a_excl IS 'second';`,
+  ].join('\n');
+
+  const { diagnostics } = await importDump(dump);
+
+  // The constraint's own comment is modeled, so only the backing-index comments are flagged,
+  // in statement order, and no existing diagnostic moves.
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_excl',
+      message: 'dropped comment from public.t_a_excl',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.other_idx',
+      message: 'dropped comment from public.other_idx',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_excl',
+      message: 'dropped comment from public.t_a_excl',
+    },
+  ]);
 });
 
 test('skips a USING INDEX constraint whole when the index cannot back it', async () => {
@@ -2199,22 +2446,26 @@ test('skips a USING INDEX constraint whole when the index cannot back it', async
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // The non-unique index stays standalone, canonicalized to unnamed; the expression index was
-  // skipped whole, and every USING INDEX constraint that cannot consume a plain unique index is
-  // skipped and named.
+  // The non-unique index stays standalone, canonicalized to unnamed; the expression index
+  // imports whole, and every USING INDEX constraint that cannot consume a plain unique index
+  // is skipped and named.
   assert.deepEqual(table.uniqueConstraints, []);
-  assert.deepEqual(table.indexes, [{ unique: false, columns: ['a'] }]);
+  assert.deepEqual(table.indexes, [
+    { unique: false, columns: ['a'] },
+    { name: 't_b_idx', unique: true, columns: [{ expression: '(b + 1)' }] },
+  ]);
   assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'skip', code: 'unsupported-statement', object: 't_b_idx' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_a_key' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_b_key' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_missing_key' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
   ]);
 
   const messages = diagnostics.map((diagnostic) => diagnostic.message).join('\n');
-  assert.match(messages, /CREATE INDEX t_b_idx \(expression element\)/);
   assert.match(messages, /unique constraint t_a_key on public\.t \(USING INDEX t_a_idx\)/);
-  assert.match(messages, /unique constraint t_b_key on public\.t \(USING INDEX t_b_idx\)/);
+  assert.match(
+    messages,
+    /skipped USING INDEX t_b_idx \(expression, partial, or INCLUDE index cannot back a constraint\)/,
+  );
   assert.match(messages, /unique constraint t_missing_key on public\.t \(USING INDEX t_missing\)/);
 });
 
@@ -2309,22 +2560,26 @@ test('skips a USING INDEX primary key whole when the index cannot back it', asyn
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // The non-unique index stays standalone, canonicalized to unnamed; the expression index was
-  // skipped whole, and every USING INDEX primary key that cannot consume a plain unique index is
-  // skipped and named.
+  // The non-unique index stays standalone, canonicalized to unnamed; the expression index
+  // imports whole, and every USING INDEX primary key that cannot consume a plain unique index
+  // is skipped and named.
   assert.equal(table.primaryKey, undefined);
-  assert.deepEqual(table.indexes, [{ unique: false, columns: ['a'] }]);
+  assert.deepEqual(table.indexes, [
+    { unique: false, columns: ['a'] },
+    { name: 't_b_idx', unique: true, columns: [{ expression: '(b + 1)' }] },
+  ]);
   assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'skip', code: 'unsupported-statement', object: 't_b_idx' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_a_pk' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_b_pk' },
-    { kind: 'skip', code: 'unsupported-statement', object: 't_missing_pk' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
   ]);
 
   const messages = diagnostics.map((diagnostic) => diagnostic.message).join('\n');
-  assert.match(messages, /CREATE INDEX t_b_idx \(expression element\)/);
   assert.match(messages, /skipped primary key t_a_pk on public\.t \(USING INDEX t_a_idx\)/);
-  assert.match(messages, /skipped primary key t_b_pk on public\.t \(USING INDEX t_b_idx\)/);
+  assert.match(
+    messages,
+    /skipped USING INDEX t_b_idx \(expression, partial, or INCLUDE index cannot back a constraint\)/,
+  );
   assert.match(messages, /skipped primary key t_missing_pk on public\.t \(USING INDEX t_missing\)/);
 });
 
@@ -2374,7 +2629,7 @@ test('keeps a USING INDEX primary key unresolved when the index statement comes 
   assert.equal(table.primaryKey, undefined);
   assert.deepEqual(table.indexes, [{ unique: true, columns: ['a'] }]);
   assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'skip', code: 'unsupported-statement', object: 't_pk' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
   ]);
   assert.match(
     diagnostics[0]?.message ?? '',
@@ -2408,8 +2663,8 @@ test('keeps the first USING INDEX consumer and skips later references', async ()
   assert.deepEqual(u.uniqueConstraints, [{ name: 'u_key', columns: ['a'] }]);
   assert.deepEqual(u.indexes, []);
   assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'skip', code: 'unsupported-statement', object: 't_pk2' },
-    { kind: 'skip', code: 'unsupported-statement', object: 'u_pk' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.t' },
+    { kind: 'skip', code: 'unsupported-statement', object: 'public.u' },
   ]);
   assert.match(
     diagnostics[0]?.message ?? '',
@@ -2469,7 +2724,7 @@ test('flags INCLUDE on a primary key and keeps the key', async () => {
   ]);
 });
 
-test('copies an index comment into a consumed unique constraint', async () => {
+test('flags an index comment on a consumed unique constraint', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer);`,
     `CREATE UNIQUE INDEX t_a_idx ON public.t USING btree (a);`,
@@ -2481,15 +2736,21 @@ test('copies an index comment into a consumed unique constraint', async () => {
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // The comment travels with the index onto the constraint it becomes; nothing is dropped.
-  assert.deepEqual(table.uniqueConstraints, [
-    { name: 't_a_unique', columns: ['a'], comment: 'backing index' },
-  ]);
+  // The model has no slot for the consumed index's own comment; the applied statement renames
+  // the index to the constraint's name, so that is the object the flag names.
+  assert.deepEqual(table.uniqueConstraints, [{ name: 't_a_unique', columns: ['a'] }]);
   assert.deepEqual(table.indexes, []);
-  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_unique',
+      message: 'dropped comment from public.t_a_unique',
+    },
+  ]);
 });
 
-test('copies an index comment into a consumed primary key', async () => {
+test('flags an index comment on a consumed primary key', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer);`,
     `CREATE UNIQUE INDEX t_a_idx ON public.t USING btree (a);`,
@@ -2501,14 +2762,70 @@ test('copies an index comment into a consumed primary key', async () => {
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // The key takes the consumed index's comment the same way a unique constraint does.
-  assert.deepEqual(table.primaryKey, {
-    name: 't_a_pk',
-    columns: ['a'],
-    comment: 'backing index',
-  });
+  // The key takes the same flag as a unique constraint: no comment copied, the post-rename name.
+  assert.deepEqual(table.primaryKey, { name: 't_a_pk', columns: ['a'] });
   assert.deepEqual(table.indexes, []);
-  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_pk',
+      message: 'dropped comment from public.t_a_pk',
+    },
+  ]);
+});
+
+test('names the constraint when an applied consumed unique index was renamed', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `CREATE UNIQUE INDEX t_source_idx ON public.t USING btree (a);`,
+    `COMMENT ON INDEX public.t_source_idx IS 'backing index';`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_renamed_key UNIQUE USING INDEX t_source_idx;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  // Applied consumption renames `t_source_idx` to the explicit `t_renamed_key`; the flag names
+  // the name the server keeps, not the source index name, and the model carries no comment.
+  assert.deepEqual(table.uniqueConstraints, [{ name: 't_renamed_key', columns: ['a'] }]);
+  assert.deepEqual(table.indexes, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_renamed_key',
+      message: 'dropped comment from public.t_renamed_key',
+    },
+  ]);
+});
+
+test('names the source index when a consumed unique index dedupes instead of applying', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_renamed_key UNIQUE (a);`,
+    `CREATE UNIQUE INDEX t_source_idx ON public.t USING btree (a);`,
+    `COMMENT ON INDEX public.t_source_idx IS 'backing index';`,
+    `ALTER TABLE ONLY public.t ADD CONSTRAINT t_renamed_key UNIQUE USING INDEX t_source_idx;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  // The deduplicated statement never applies, so no rename happens: the flag names the source
+  // index, which keeps `t_source_idx`. Same shape as the applied-consumption pin above.
+  assert.deepEqual(table.uniqueConstraints, [{ name: 't_renamed_key', columns: ['a'] }]);
+  assert.deepEqual(table.indexes, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_source_idx',
+      message: 'dropped comment from public.t_source_idx',
+    },
+  ]);
 });
 
 test('flags a dropped comment when a consumed unique index dedupes onto a commented constraint', async () => {
@@ -2599,7 +2916,7 @@ test('flags a dropped comment when a consumed unique index dedupes onto an uncom
   ]);
 });
 
-test('silences the comment flag when a consumed unique index and the retained constraint agree', async () => {
+test('flags the source index when a deduped consumed comment matches the retained text', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer);`,
     `ALTER TABLE ONLY public.t ADD CONSTRAINT t_a_unique UNIQUE (a);`,
@@ -2613,12 +2930,20 @@ test('silences the comment flag when a consumed unique index and the retained co
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // The retained constraint already carries the consumed text, so no model fact is lost.
+  // Nothing is copied, so the consumed index's comment is dropped even when the retained
+  // constraint happens to carry the same text; the dedupe keeps the source index name.
   assert.deepEqual(table.uniqueConstraints, [
     { name: 't_a_unique', columns: ['a'], comment: 'same' },
   ]);
   assert.deepEqual(table.indexes, []);
-  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_a_idx',
+      message: 'dropped comment from public.t_a_idx',
+    },
+  ]);
 });
 
 test('flags a dropped comment when a consumed primary key is rejected as an additional key', async () => {
@@ -2655,7 +2980,7 @@ test('flags a dropped comment when a consumed primary key is rejected as an addi
   ]);
 });
 
-test('silences the comment flag when a rejected primary key matches the retained comment', async () => {
+test('flags the source index when a rejected primary key matches the retained comment', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer, b integer);`,
     `ALTER TABLE ONLY public.t ADD CONSTRAINT t_a_pk PRIMARY KEY (a);`,
@@ -2669,7 +2994,8 @@ test('silences the comment flag when a rejected primary key matches the retained
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // Only the rejected declaration is a dropped fact; its comment duplicates the retained text.
+  // The rejection keeps the first key; the consumed comment is dropped regardless of the
+  // retained key's text, and the rejected statement leaves the source index name in place.
   assert.deepEqual(table.primaryKey, { name: 't_a_pk', columns: ['a'], comment: 'same' });
   assert.deepEqual(table.indexes, []);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
@@ -2678,6 +3004,12 @@ test('silences the comment flag when a rejected primary key matches the retained
       code: 'unsupported-attribute',
       object: 'public.t',
       message: 'dropped additional primary key from public.t',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_b_idx',
+      message: 'dropped comment from public.t_b_idx',
     },
   ]);
 });
@@ -2779,7 +3111,7 @@ test('flags CONCURRENTLY on consumed primary-key and unique indexes', async () =
   ]);
 });
 
-test('copies the comment and flags CONCURRENTLY for a consumed commented concurrent primary key', async () => {
+test('flags the comment and CONCURRENTLY for a consumed commented concurrent primary key', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer);`,
     `CREATE UNIQUE INDEX CONCURRENTLY t_a_idx ON public.t USING btree (a);`,
@@ -2791,9 +3123,9 @@ test('copies the comment and flags CONCURRENTLY for a consumed commented concurr
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // Two facts on one consumed index: the comment survives on the key, the apply metadata
-  // cannot and is named once.
-  assert.deepEqual(table.primaryKey, { name: 't_pk', columns: ['a'], comment: 'kept' });
+  // Two facts on one consumed index: neither the apply metadata nor the index's own comment can
+  // ride on the key; both are named, the apply-metadata flag first.
+  assert.deepEqual(table.primaryKey, { name: 't_pk', columns: ['a'] });
   assert.deepEqual(table.indexes, []);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
     {
@@ -2803,10 +3135,16 @@ test('copies the comment and flags CONCURRENTLY for a consumed commented concurr
       message:
         'dropped CONCURRENTLY on primary key t_pk (index t_a_idx; a constraint cannot carry it) from public.t',
     },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_pk',
+      message: 'dropped comment from public.t_pk',
+    },
   ]);
 });
 
-test('keeps the existing skips for an INCLUDE index referenced by USING INDEX', async () => {
+test('skips a constraint whose USING INDEX is a covering index', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer, b integer);`,
     `CREATE UNIQUE INDEX t_a_idx ON public.t USING btree (a) INCLUDE (b);`,
@@ -2817,22 +3155,19 @@ test('keeps the existing skips for an INCLUDE index referenced by USING INDEX', 
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
 
-  // The covering index is outside the envelope, so it is skipped whole; the key then has no
-  // index to consume and is skipped and named too. Neither statement is partially imported.
+  // The covering index imports whole; the constraint that would consume it is skipped and
+  // named, and the source index is left untouched.
   assert.equal(table.primaryKey, undefined);
-  assert.deepEqual(table.indexes, []);
+  assert.deepEqual(table.indexes, [
+    { name: 't_a_idx', unique: true, columns: ['a'], include: ['b'] },
+  ]);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
     {
       kind: 'skip',
       code: 'unsupported-statement',
-      object: 't_a_idx',
-      message: 'skipped CREATE INDEX t_a_idx (INCLUDE)',
-    },
-    {
-      kind: 'skip',
-      code: 'unsupported-statement',
-      object: 't_pk',
-      message: 'skipped primary key t_pk on public.t (USING INDEX t_a_idx)',
+      object: 'public.t',
+      message:
+        'skipped USING INDEX t_a_idx (expression, partial, or INCLUDE index cannot back a constraint)',
     },
   ]);
 });
@@ -2937,6 +3272,7 @@ test('replaces a repeated CREATE TABLE wholesale', async () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -2975,7 +3311,7 @@ test('extracts spans around comments and preserves quoted text', async () => {
   assert.equal(columnsOf('x').b?.type, 'numeric(12,2)');
 });
 
-test('skips a partition and flags a partitioned table', async () => {
+test('imports PARTITION BY RANGE and a child PARTITION OF with a range bound', async () => {
   const dump = [
     `CREATE TABLE app.events (id bigint, happened_on date) PARTITION BY RANGE (happened_on);`,
     `CREATE TABLE app.events_2026 PARTITION OF app.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
@@ -2985,18 +3321,148 @@ test('skips a partition and flags a partitioned table', async () => {
 
   assert.deepEqual(
     model.tables.map((table) => `${table.schema}.${table.name}`),
-    ['app.events'],
+    ['app.events', 'app.events_2026'],
   );
+  assert.deepEqual(diagnostics, []);
+  const parent = model.tables.find((table) => table.name === 'events');
+  assert.deepEqual(parent?.partition, { strategy: 'range', key: ['happened_on'] });
   assert.deepEqual(
-    model.tables[0]?.columns.map((column) => column.name),
+    parent?.columns.map((column) => column.name),
     ['id', 'happened_on'],
   );
-  assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'flag', code: 'unsupported-attribute', object: 'app.events' },
-    { kind: 'skip', code: 'unsupported-statement', object: 'app.events_2026' },
+  const child = model.tables.find((table) => table.name === 'events_2026');
+  assert.deepEqual(child?.partitionOf, {
+    parent: { schema: 'app', name: 'events' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: "'2026-01-01'" }],
+      upper: [{ kind: 'literal', text: "'2027-01-01'" }],
+    },
+  });
+});
+
+test('models ATTACH PARTITION on the named child, not on the ALTER parent', async () => {
+  const dump = [
+    `CREATE TABLE public.parent (id integer) PARTITION BY RANGE (id);`,
+    `CREATE TABLE public.child (id integer);`,
+    `ALTER TABLE ONLY public.parent ATTACH PARTITION public.child FOR VALUES FROM (0) TO (10);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(
+    model.tables.map((table) => `${table.schema}.${table.name}`),
+    ['public.child', 'public.parent'],
+  );
+  assert.deepEqual(diagnostics, []);
+  const parent = model.tables.find((table) => table.name === 'parent');
+  assert.deepEqual(parent?.partition, { strategy: 'range', key: ['id'] });
+  assert.equal(parent?.partitionOf, undefined);
+  const child = model.tables.find((table) => table.name === 'child');
+  assert.ok(child, 'the partition child is imported');
+  assert.deepEqual(
+    child.columns.map((column) => column.name),
+    ['id'],
+  );
+  assert.deepEqual(child.partitionOf, {
+    parent: { schema: 'public', name: 'parent' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: '0' }],
+      upper: [{ kind: 'literal', text: '10' }],
+    },
+  });
+});
+
+test('imports AT_SetStatistics as a column statistics target', async () => {
+  const dump = [
+    `CREATE TABLE public.t (c integer);`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN c SET STATISTICS 500;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]?.columns, [
+    { name: 'c', type: 'integer', notNull: false, statisticsTarget: 500 },
   ]);
-  assert.match(diagnostics[0]?.message ?? '', /partitioning clauses/);
-  assert.match(diagnostics[1]?.message ?? '', /partition app\.events_2026/);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('imports SET STATISTICS -1 as an absent target', async () => {
+  const dump = [
+    `CREATE TABLE public.t (c integer);`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN c SET STATISTICS -1;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]?.columns, [{ name: 'c', type: 'integer', notNull: false }]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('imports SET STATISTICS DEFAULT by resetting the target to absent', async () => {
+  const dump = [
+    `CREATE TABLE public.t (c integer);`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN c SET STATISTICS 500;`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN c SET STATISTICS DEFAULT;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]?.columns, [{ name: 'c', type: 'integer', notNull: false }]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('imports SET STATISTICS 0 as a stated zero target', async () => {
+  const dump = [
+    `CREATE TABLE public.t (c integer);`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN c SET STATISTICS 0;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]?.columns, [
+    { name: 'c', type: 'integer', notNull: false, statisticsTarget: 0 },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('skips SET STATISTICS on an unknown column, naming it', async () => {
+  const dump = [
+    `CREATE TABLE public.t (c integer);`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN missing SET STATISTICS 500;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]?.columns, [{ name: 'c', type: 'integer', notNull: false }]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.t.missing',
+      message: 'skipped SET STATISTICS for unknown column public.t.missing',
+    },
+  ]);
+});
+
+test('reports an out-of-range SET STATISTICS target as a diagnostic', async () => {
+  const dump = [
+    `CREATE TABLE public.t (c integer);`,
+    `ALTER TABLE ONLY public.t ALTER COLUMN c SET STATISTICS 20000;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]?.columns, [{ name: 'c', type: 'integer', notNull: false }]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'dropped statistics target 20000 on public.t.c (outside 0-10000) from public.t',
+    },
+  ]);
 });
 
 test('flags and drops IF NOT EXISTS on a table, importing it', async () => {
@@ -3014,6 +3480,7 @@ test('flags and drops IF NOT EXISTS on a table, importing it', async () => {
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
   ]);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
@@ -3071,11 +3538,12 @@ test('flags IF NOT EXISTS on every repeated CREATE TABLE and keeps the last draf
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
     },
   ]);
 });
 
-test('flags IF NOT EXISTS on a partitioned parent but not on a partition child', async () => {
+test('flags IF NOT EXISTS on both a partitioned parent and its partition child', async () => {
   const dump = [
     `CREATE TABLE IF NOT EXISTS app.events (id bigint, happened_on date) PARTITION BY RANGE (happened_on);`,
     `CREATE TABLE IF NOT EXISTS app.events_2026 PARTITION OF app.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
@@ -3083,19 +3551,11 @@ test('flags IF NOT EXISTS on a partitioned parent but not on a partition child',
 
   const { model, diagnostics } = await importDump(dump);
 
-  // The parent imports: its existing partitioning flag comes first, then the clause flag. The
-  // child early-returns before the clause is read, so its skip is the only finding.
   assert.deepEqual(
     model.tables.map((table) => `${table.schema}.${table.name}`),
-    ['app.events'],
+    ['app.events', 'app.events_2026'],
   );
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
-    {
-      kind: 'flag',
-      code: 'unsupported-attribute',
-      object: 'app.events',
-      message: 'dropped partitioning clauses from app.events',
-    },
     {
       kind: 'flag',
       code: 'unsupported-attribute',
@@ -3103,12 +3563,148 @@ test('flags IF NOT EXISTS on a partitioned parent but not on a partition child',
       message: 'dropped IF NOT EXISTS from app.events',
     },
     {
-      kind: 'skip',
-      code: 'unsupported-statement',
+      kind: 'flag',
+      code: 'unsupported-attribute',
       object: 'app.events_2026',
-      message: 'skipped partition app.events_2026 (a partition is not a plain table)',
+      message: 'dropped IF NOT EXISTS from app.events_2026',
     },
   ]);
+  assert.deepEqual(model.tables[0]?.partition, { strategy: 'range', key: ['happened_on'] });
+  assert.deepEqual(model.tables[1]?.partitionOf?.parent, { schema: 'app', name: 'events' });
+});
+
+test('imports LIST and HASH partition strategies and expression keys', async () => {
+  const dump = [
+    `CREATE TABLE public.by_region (id integer, region text) PARTITION BY LIST (region);`,
+    `CREATE TABLE public.by_hash (id integer) PARTITION BY HASH (id);`,
+    `CREATE TABLE public.by_expr (a integer, b integer) PARTITION BY RANGE ((a + b));`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(diagnostics, []);
+  const strategyOf = (name: string) => model.tables.find((table) => table.name === name)?.partition;
+  assert.deepEqual(strategyOf('by_region'), { strategy: 'list', key: ['region'] });
+  assert.deepEqual(strategyOf('by_hash'), { strategy: 'hash', key: ['id'] });
+  assert.deepEqual(strategyOf('by_expr'), { strategy: 'range', key: ['a', 'b'] });
+});
+
+test('imports DEFAULT, LIST, HASH, and MINVALUE/MAXVALUE partition bounds', async () => {
+  const dump = [
+    `CREATE TABLE public.p (id integer, d date) PARTITION BY RANGE (d);`,
+    `CREATE TABLE public.p_default PARTITION OF public.p DEFAULT;`,
+    `CREATE TABLE public.l (id integer) PARTITION BY LIST (id);`,
+    `CREATE TABLE public.l_values PARTITION OF public.l FOR VALUES IN (1, 2, NULL);`,
+    `CREATE TABLE public.h (id integer) PARTITION BY HASH (id);`,
+    `CREATE TABLE public.h_bucket PARTITION OF public.h FOR VALUES WITH (MODULUS 4, REMAINDER 1);`,
+    `CREATE TABLE public.p_ends PARTITION OF public.p FOR VALUES FROM (MINVALUE) TO (MAXVALUE);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(diagnostics, []);
+  const boundOf = (name: string) =>
+    model.tables.find((table) => table.name === name)?.partitionOf?.bound;
+  assert.deepEqual(boundOf('p_default'), { kind: 'default' });
+  assert.deepEqual(boundOf('l_values'), {
+    kind: 'list',
+    values: [{ kind: 'literal', text: '1' }, { kind: 'literal', text: '2' }, { kind: 'null' }],
+  });
+  assert.deepEqual(boundOf('h_bucket'), { kind: 'hash', modulus: 4, remainder: 1 });
+  assert.deepEqual(boundOf('p_ends'), {
+    kind: 'range',
+    lower: [{ kind: 'minvalue' }],
+    upper: [{ kind: 'maxvalue' }],
+  });
+});
+
+test('resolves an unqualified PARTITION OF parent against the importer public schema', async () => {
+  const dump = [
+    `CREATE TABLE parent (id integer) PARTITION BY RANGE (id);`,
+    `CREATE TABLE child PARTITION OF parent FOR VALUES FROM (0) TO (10);`,
+  ].join('\n');
+
+  const { model } = await importDump(dump);
+
+  assert.deepEqual(model.tables.find((table) => table.name === 'child')?.partitionOf, {
+    parent: { schema: 'public', name: 'parent' },
+    bound: {
+      kind: 'range',
+      lower: [{ kind: 'literal', text: '0' }],
+      upper: [{ kind: 'literal', text: '10' }],
+    },
+  });
+});
+
+test('DETACH PARTITION clears partitionOf, and concurrent/finalize record the carrier', async () => {
+  const parent = `CREATE TABLE public.p (id integer) PARTITION BY RANGE (id);`;
+  const child = `CREATE TABLE public.c PARTITION OF public.p FOR VALUES FROM (0) TO (10);`;
+  for (const [label, detach, mode] of [
+    ['plain', `ALTER TABLE public.p DETACH PARTITION public.c;`, undefined],
+    ['concurrent', `ALTER TABLE public.p DETACH PARTITION public.c CONCURRENTLY;`, 'concurrently'],
+    ['finalize', `ALTER TABLE public.p DETACH PARTITION public.c FINALIZE;`, 'finalize'],
+  ] as const) {
+    const { model, diagnostics } = await importDump([parent, child, detach].join('\n'));
+    assert.deepEqual(diagnostics, [], label);
+    const detached = model.tables.find((table) => table.name === 'c');
+    assert.ok(detached, label);
+    assert.equal(detached?.partitionOf, undefined, label);
+    if (mode === undefined) {
+      assert.equal(detached?.partitionDetach, undefined, label);
+    } else {
+      assert.deepEqual(
+        detached?.partitionDetach,
+        { parent: { schema: 'public', name: 'p' }, mode },
+        label,
+      );
+    }
+  }
+});
+
+// Defensive unit test only, not end-to-end proof: `libpg-query` 18.1.5's grammar has no
+// `AT_Partition` command, so the command below is synthesized with a cast. The branch in
+// `import.ts` is a forward-compatibility seam; no parser fixture can reach it today.
+test('defensively refuses a synthetic AT_Partition command by name with its exact detail and position', () => {
+  const sql = `ALTER TABLE public.t PARTITION BY RANGE (id);`;
+  const statement = {
+    sql,
+    start: { offset: 12, line: 3, column: 5 },
+    end: { offset: 12 + sql.length, line: 3, column: 5 + sql.length },
+    result: {},
+  } as unknown as ParsedStatement;
+  const draft = {
+    schema: 'public',
+    name: 't',
+    columns: [],
+    foreignKeys: [],
+    uniqueConstraints: [],
+    checkConstraints: [],
+    exclusionConstraints: [],
+    indexes: [],
+    policies: [],
+    exclusionBackingNames: new Set<string>(),
+    privileges: [],
+  } as unknown as Parameters<typeof translateAlterTableCommand>[3];
+  const diagnostics = [] as unknown as Parameters<typeof translateAlterTableCommand>[5];
+  translateAlterTableCommand(
+    statement,
+    { subtype: 'AT_Partition' } as unknown as Parameters<typeof translateAlterTableCommand>[1],
+    'public.t',
+    draft,
+    new Map(),
+    diagnostics,
+    { defaultSearchFrom: 0 },
+    'OBJECT_TABLE',
+  );
+  assert.deepEqual(draft.unsupportedForms, [
+    {
+      form: 'alter-partition-by',
+      detail:
+        'ALTER TABLE PARTITION BY on public.t is not represented yet; the table is marked unsupported',
+      position: { offset: 12, line: 3, column: 5 },
+    },
+  ]);
+  assert.equal(diagnostics.length, 1);
 });
 
 test('isolates a parse failure and imports the statements around it', async () => {
@@ -3152,6 +3748,7 @@ test('binds the DdlImporter seam', async () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     ],
     sequences: [],
@@ -3541,6 +4138,41 @@ test('attaches separate OWNED BY options, NONE, and unqualified table names', as
   // The `AS integer` bounds are the effective ones.
   assert.equal(byName.get('t_id_seq')?.maxValue, '2147483647');
   assert.deepEqual(diagnostics, []);
+
+  // An unqualified owner resolves against the final tables, not a hardcoded `public`: a
+  // same-named table in the one importable schema is the owner.
+  const nonPublic = await importDump(
+    [
+      `CREATE TABLE app.t (id bigint, x bigint);`,
+      `CREATE SEQUENCE s;`,
+      `ALTER SEQUENCE s OWNED BY t.x;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(nonPublic.model.sequences, [
+    sequence('s', { ownedBy: { table: { schema: 'app', name: 't' }, column: 'x' } }),
+  ]);
+  assert.deepEqual(nonPublic.diagnostics, []);
+
+  // Two importable tables with that name make the unqualified owner unresolvable: the sequence
+  // is dropped with exactly one skip naming the written owner.
+  const ambiguous = await importDump(
+    [
+      `CREATE TABLE public.t (id bigint, x bigint);`,
+      `CREATE TABLE app.t (id bigint, x bigint);`,
+      `CREATE SEQUENCE s;`,
+      `ALTER SEQUENCE s OWNED BY t.x;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(ambiguous.model.sequences, []);
+  assert.deepEqual(ambiguous.diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.s',
+      message:
+        'skipped sequence public.s has an unresolvable unqualified owner t.x; it is not represented',
+    },
+  ]);
 });
 
 test('applies ALTER SEQUENCE options as the engine does, not in source order', async () => {
@@ -3725,6 +4357,17 @@ test('reports only the last repeated CREATE SEQUENCE clause and keeps the last d
   );
   assert.deepEqual(flagged.model.sequences, [last]);
   assert.deepEqual(flagged.diagnostics.map(describeDiagnostic), [clause]);
+
+  // An ALTER skip rides the same buffer: a repeated CREATE replaces the draft and its skips.
+  const afterAlter = await importDump(
+    [
+      `CREATE SEQUENCE public.s;`,
+      `ALTER SEQUENCE public.s RESTART WITH 5;`,
+      `CREATE SEQUENCE public.s;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(afterAlter.model.sequences, [sequence('s')]);
+  assert.deepEqual(afterAlter.diagnostics, []);
 });
 
 test('drops an IF NOT EXISTS sequence flag with a sequence dropped by owner reconciliation', async () => {
@@ -3739,6 +4382,27 @@ test('drops an IF NOT EXISTS sequence flag with a sequence dropped by owner reco
   // The findings buffer is discarded with the dropped sequence: only the owner skip remains.
   assert.deepEqual(model.sequences, []);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.s',
+      message:
+        'skipped sequence public.s belongs to unread column public.kept.missing; it is not represented',
+    },
+  ]);
+
+  // An ALTER statement-level skip is buffered too: an owner-dropped sequence reports only its
+  // own skip, not an orphan ALTER finding.
+  const dropped = await importDump(
+    [
+      `CREATE SEQUENCE public.s;`,
+      `ALTER SEQUENCE public.s RESTART WITH 5;`,
+      `CREATE TABLE public.kept (id bigint);`,
+      `ALTER SEQUENCE public.s OWNED BY public.kept.missing;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(dropped.model.sequences, []);
+  assert.deepEqual(dropped.diagnostics.map(describeDiagnostic), [
     {
       kind: 'skip',
       code: 'unsupported-statement',
@@ -3868,31 +4532,11 @@ test('skips sequences whose owners are not in the imported model, in source orde
         position: at(`ALTER SEQUENCE public.absent_owner_seq OWNED BY public.absent.id;`, 3),
       },
       {
-        kind: 'flag',
-        code: 'unsupported-attribute',
-        object: 'public.parted',
-        message: 'dropped partitioning clauses from public.parted',
-        position: at(
-          `CREATE TABLE public.parted (id bigint, happened_on date) PARTITION BY RANGE (happened_on);`,
-          4,
-        ),
-      },
-      {
-        kind: 'skip',
-        code: 'unsupported-statement',
-        object: 'public.parted_2026',
-        message: 'skipped partition public.parted_2026 (a partition is not a plain table)',
-        position: at(
-          `CREATE TABLE public.parted_2026 PARTITION OF public.parted FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
-          5,
-        ),
-      },
-      {
         kind: 'skip',
         code: 'unsupported-statement',
         object: 'public.child_seq',
         message:
-          'skipped sequence public.child_seq belongs to unread relation public.parted_2026; it is not represented',
+          'skipped sequence public.child_seq belongs to unread column public.parted_2026.id; it is not represented',
         position: at(`ALTER SEQUENCE public.child_seq OWNED BY public.parted_2026.id;`, 7),
       },
       {
@@ -4001,6 +4645,14 @@ test('OWNED BY NONE clears an earlier unread owner and keeps the sequence', asyn
   assert.deepEqual(model.sequences, [sequence('s')]);
   assert.equal(model.sequences[0]?.ownedBy, undefined);
   assert.deepEqual(diagnostics, []);
+
+  // An unresolved unqualified owner cleared by a later NONE must not re-bind at reconcile.
+  const cleared = await importDump(
+    [`CREATE SEQUENCE s OWNED BY t.x;`, `ALTER SEQUENCE s OWNED BY NONE;`].join('\n'),
+  );
+  assert.deepEqual(cleared.model.sequences, [sequence('s')]);
+  assert.equal(cleared.model.sequences[0]?.ownedBy, undefined);
+  assert.deepEqual(cleared.diagnostics, []);
 });
 
 test('validates inline OWNED BY and keeps a resolvable inline owner', async () => {
@@ -4033,7 +4685,7 @@ test('validates inline OWNED BY and keeps a resolvable inline owner', async () =
   );
 });
 
-test('a re-created partition parent is a plain table and its sequence survives', async () => {
+test('a re-created partition parent loses its partition and its sequence survives', async () => {
   const dump = [
     `CREATE TABLE public.p (a bigint) PARTITION BY RANGE (a);`,
     `CREATE TABLE public.p (a bigint);`,
@@ -4046,9 +4698,8 @@ test('a re-created partition parent is a plain table and its sequence survives',
   assert.deepEqual(model.sequences, [
     sequence('s', { ownedBy: { table: { schema: 'public', name: 'p' }, column: 'a' } }),
   ]);
-  assert.deepEqual(diagnostics.map(summarize), [
-    { kind: 'flag', code: 'unsupported-attribute', object: 'public.p' },
-  ]);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(model.tables[0]?.partition, undefined);
 });
 
 test('never plans an ownership attach to a relation the model does not carry', async () => {
@@ -4322,6 +4973,7 @@ test('reads the pg_dump attribute spellings captured live (PostgreSQL 16.15)', a
       uniqueConstraints: [],
       checkConstraints: [],
       indexes: [],
+      policies: [],
       persistence: 'unlogged',
     },
   ]);
@@ -4349,6 +5001,7 @@ test('imports plain views and materialized views, sorted by identity', async () 
       name: 'plain',
       materialized: false,
       definition: "SELECT a,b,'AS' AS label FROM app.t WHERE a <> 'x' AND b IS NOT NULL",
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
     },
     {
       schema: 'app',
@@ -4356,9 +5009,215 @@ test('imports plain views and materialized views, sorted by identity', async () 
       materialized: true,
       definition: 'SELECT team_id,count(*) AS n FROM app.t GROUP BY team_id',
     },
-    { schema: 'public', name: 'upper', materialized: false, definition: 'SELECT 1 AS one' },
+    {
+      schema: 'public',
+      name: 'upper',
+      materialized: false,
+      definition: 'SELECT 1 AS one',
+      columns: [{ name: 'one', type: '' }],
+    },
   ]);
   assert.deepEqual(diagnostics, []);
+});
+
+test('imports view dependencies from range tables, qualifying unqualified names with the view schema', async () => {
+  const dump = [
+    `CREATE VIEW app.base AS SELECT 1 AS id;`,
+    `CREATE VIEW app.mid AS SELECT id FROM base;`,
+    `CREATE VIEW app.top AS SELECT mid.id FROM app.mid JOIN public.events e ON e.id = mid.id;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'base',
+      materialized: false,
+      definition: 'SELECT 1 AS id',
+      columns: [{ name: 'id', type: '' }],
+    },
+    {
+      schema: 'app',
+      name: 'mid',
+      materialized: false,
+      definition: 'SELECT id FROM base',
+      dependsOn: [{ kind: 'view', schema: 'app', name: 'base' }],
+    },
+    {
+      schema: 'app',
+      name: 'top',
+      materialized: false,
+      definition: 'SELECT mid.id FROM app.mid JOIN public.events e ON e.id = mid.id',
+      dependsOn: [
+        { kind: 'relation', schema: 'public', name: 'events' },
+        { kind: 'view', schema: 'app', name: 'mid' },
+      ],
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('does not record a CTE alias as a view dependency, including nested CTEs', async () => {
+  // `FROM base` inside `WITH base AS (…)` reads the CTE, not the modeled view of the same name.
+  // CTEs cannot be schema-qualified, so a qualified `public.base` still is a real dependency.
+  const dump = [
+    `CREATE VIEW public.base AS SELECT 1 AS id;`,
+    `CREATE VIEW public.dep AS WITH base AS (SELECT 2 AS id) SELECT id FROM base;`,
+    `CREATE VIEW public.nested AS WITH outer_cte AS (WITH base AS (SELECT 3 AS id) SELECT id FROM base) SELECT id FROM outer_cte;`,
+    `CREATE VIEW public.qualified AS WITH base AS (SELECT 4 AS id) SELECT q.id FROM public.base q JOIN base b ON q.id = b.id;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  const dependencies = (name: string) => model.views.find((view) => view.name === name)?.dependsOn;
+  assert.deepEqual(dependencies('base'), undefined);
+  assert.deepEqual(dependencies('dep'), undefined);
+  assert.deepEqual(dependencies('nested'), undefined);
+  assert.deepEqual(dependencies('qualified'), [{ kind: 'view', schema: 'public', name: 'base' }]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('a CTE alias does not make a legitimate view column rewrite refuse the plan', async () => {
+  // Both sides carry the same CTE body; only `base`'s column is renamed. With verifiable types on
+  // both sides the rename must plan a drop and recreate of `base` without a false refusal from the
+  // alias `dep` never reads as a relation.
+  const baselineDump = [
+    `CREATE VIEW public.base AS SELECT 1 AS id;`,
+    `CREATE VIEW public.dep AS WITH base AS (SELECT 2 AS id) SELECT id FROM base;`,
+  ].join('\n');
+  const targetDump = [
+    `CREATE VIEW public.base AS SELECT 1 AS ident;`,
+    `CREATE VIEW public.dep AS WITH base AS (SELECT 2 AS id) SELECT id FROM base;`,
+  ].join('\n');
+
+  // Dump-derived columns carry an unknown type, so inject canonical types to make both sides
+  // verifiable; the dependency facts under test still come from the importer.
+  const typedBase = (model: Model, column: string): Model => ({
+    ...model,
+    views: model.views.map((view) =>
+      view.name === 'base' && view.schema === 'public'
+        ? { ...view, columns: [{ name: column, type: 'integer' }] }
+        : view,
+    ),
+  });
+  const baseline = typedBase((await importDump(baselineDump)).model, 'id');
+  const target = typedBase((await importDump(targetDump)).model, 'ident');
+
+  const steps = plan(baseline, target).steps;
+  const viewNames = (kind: 'drop-view' | 'create-view') =>
+    steps.flatMap((step) => (step.kind === kind ? [step.view.name] : []));
+  assert.deepEqual(viewNames('drop-view'), ['base']);
+  assert.deepEqual(viewNames('create-view'), ['base']);
+});
+
+test('classifies a forward view dependency against the completed import, not DDL order', async () => {
+  // The dependent is declared before its base. Both facts are recorded before finalization, so
+  // `base` must still be a `view` fact and the resulting plan must create it before its dependent.
+  const dump = [
+    `CREATE VIEW public.dep AS SELECT id FROM public.base;`,
+    `CREATE VIEW public.base AS SELECT 1 AS id;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'public',
+      name: 'base',
+      materialized: false,
+      definition: 'SELECT 1 AS id',
+      columns: [{ name: 'id', type: '' }],
+    },
+    {
+      schema: 'public',
+      name: 'dep',
+      materialized: false,
+      definition: 'SELECT id FROM public.base',
+      dependsOn: [{ kind: 'view', schema: 'public', name: 'base' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+
+  const emptyModel: Model = { tables: [], sequences: [], views: [], extensions: [] };
+  const created = plan(emptyModel, model).steps.flatMap((step) =>
+    step.kind === 'create-view' ? [step.view.name] : [],
+  );
+  assert.deepEqual(created, ['base', 'dep']);
+});
+
+test('imports table and sequence range dependencies as relations, deduplicated by identity', async () => {
+  const dump = [
+    `CREATE TABLE app.t (id integer);`,
+    `CREATE VIEW app.v AS SELECT a.id FROM app.t a JOIN app.t b ON a.id = b.id, app.t_id_seq;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'v',
+      materialized: false,
+      definition: 'SELECT a.id FROM app.t a JOIN app.t b ON a.id = b.id,app.t_id_seq',
+      dependsOn: [
+        { kind: 'relation', schema: 'app', name: 't' },
+        { kind: 'relation', schema: 'app', name: 't_id_seq' },
+      ],
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('records target-list aliases as view output columns with unknown types', async () => {
+  const dump = [
+    `CREATE VIEW app.aliased AS SELECT 1 AS one, 2 AS "Two";`,
+    `CREATE MATERIALIZED VIEW app.mv_aliased AS SELECT 3 AS three WITH NO DATA;`,
+    `CREATE VIEW app.partial AS SELECT 4 AS four, 5;`,
+    `CREATE VIEW app.parenthesized (p, q) AS SELECT 6, 7;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'aliased',
+      materialized: false,
+      definition: 'SELECT 1 AS one,2 AS "Two"',
+      columns: [
+        { name: 'one', type: '' },
+        { name: 'Two', type: '' },
+      ],
+    },
+    {
+      schema: 'app',
+      name: 'mv_aliased',
+      materialized: true,
+      definition: 'SELECT 3 AS three',
+      columns: [{ name: 'three', type: '' }],
+    },
+    {
+      schema: 'app',
+      name: 'parenthesized',
+      materialized: false,
+      definition: 'SELECT 6,7',
+    },
+    {
+      schema: 'app',
+      name: 'partial',
+      materialized: false,
+      definition: 'SELECT 4 AS four,5',
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.parenthesized',
+      message: 'dropped view column list from app.parenthesized',
+    },
+  ]);
 });
 
 test('reads view check options from the clause and from a check_option reloption', async () => {
@@ -4379,6 +5238,7 @@ test('reads view check options from the clause and from a check_option reloption
       name: 'both',
       materialized: false,
       definition: 'SELECT id FROM app.t',
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
       checkOption: 'local',
     },
     {
@@ -4386,6 +5246,7 @@ test('reads view check options from the clause and from a check_option reloption
       name: 'implicit',
       materialized: false,
       definition: 'SELECT id FROM app.t',
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
       checkOption: 'cascaded',
     },
     {
@@ -4393,6 +5254,7 @@ test('reads view check options from the clause and from a check_option reloption
       name: 'local',
       materialized: false,
       definition: 'SELECT id FROM app.t',
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
       checkOption: 'local',
     },
     {
@@ -4400,6 +5262,7 @@ test('reads view check options from the clause and from a check_option reloption
       name: 'option',
       materialized: false,
       definition: 'SELECT id FROM app.t',
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
       checkOption: 'cascaded',
     },
   ]);
@@ -4426,6 +5289,7 @@ test('flags every view reloption by name, still importing the view', async () =>
       name: 'options',
       materialized: false,
       definition: 'SELECT id FROM app.t',
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
     },
   ]);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
@@ -4575,6 +5439,7 @@ test('distinguishes WITH NO DATA, WITH DATA, and the implicit populated state', 
       name: 'mv_data',
       materialized: true,
       definition: "SELECT 'WITH DATA' AS note",
+      columns: [{ name: 'note', type: '' }],
     },
     { schema: 'app', name: 'mv_no_data', materialized: true, definition: 'SELECT 1' },
     { schema: 'app', name: 'mv_none', materialized: true, definition: 'SELECT 1' },
@@ -4691,6 +5556,10 @@ test('keeps the last definition of a repeated view, including the loop-repair CR
       name: 'loop',
       materialized: false,
       definition: 'SELECT 1 AS a,2 AS b',
+      columns: [
+        { name: 'a', type: '' },
+        { name: 'b', type: '' },
+      ],
     },
   ]);
   assert.deepEqual(diagnostics, []);
@@ -4739,18 +5608,21 @@ test('extracts view bodies past comments, quotes, dollar quotes, CTEs, and non-A
       materialized: false,
       definition:
         'WITH RECURSIVE t(n) AS(SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t',
+      // `FROM t` here is the recursive CTE's own alias, not a relation the view reads.
     },
     {
       schema: 'app',
       name: 'dollar',
       materialized: false,
       definition: 'SELECT a,(b + 1) AS c,$$WITH NO DATA$$ AS d,$tag$ ? AS ? $tag$ AS e FROM app.t',
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
     },
     {
       schema: 'app',
       name: 'mv_literal',
       materialized: true,
       definition: "SELECT 'WITH NO DATA' AS note",
+      columns: [{ name: 'note', type: '' }],
     },
     {
       schema: 'app',
@@ -4769,13 +5641,21 @@ test('extracts view bodies past comments, quotes, dollar quotes, CTEs, and non-A
       name: 'quoted',
       materialized: false,
       definition: 'SELECT(a + 1) AS "AS" FROM app.t',
+      columns: [{ name: 'AS', type: '' }],
+      dependsOn: [{ kind: 'relation', schema: 'app', name: 't' }],
     },
-    { schema: 'app', name: 'utf8', materialized: false, definition: "SELECT 'é' AS e" },
+    {
+      schema: 'app',
+      name: 'utf8',
+      materialized: false,
+      definition: "SELECT 'é' AS e",
+      columns: [{ name: 'e', type: '' }],
+    },
   ]);
   assert.deepEqual(diagnostics, []);
 });
 
-test('skips a materialized view index as a table that was not imported', async () => {
+test('imports a materialized view index, canonicalized to unnamed', async () => {
   const dump = [
     `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
     `CREATE UNIQUE INDEX mv_a_idx ON app.mv USING btree (a);`,
@@ -4783,19 +5663,363 @@ test('skips a materialized view index as a table that was not imported', async (
 
   const { model, diagnostics } = await importDump(dump);
 
-  // Matview indexes are not modeled in this slice and the matview is not a table draft, so the
-  // existing missing-table skip names it without manufacturing a phantom table.
+  // The matview owns the index now. `mv_a_idx` is the server form for an unnamed unique index,
+  // so canonicalization strips it exactly as it does on a table, with no diagnostic.
   assert.deepEqual(model.tables, []);
   assert.deepEqual(model.views, [
-    { schema: 'app', name: 'mv', materialized: true, definition: 'SELECT 1 AS a' },
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ unique: true, columns: ['a'] }],
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('imports plain, unique, unnamed, and concurrent materialized view indexes', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a, 2 AS b WITH NO DATA;`,
+    `CREATE INDEX plain_b ON app.mv USING btree (b);`,
+    `CREATE UNIQUE INDEX uniq_a ON app.mv USING btree (a);`,
+    `CREATE INDEX mv_a_b_idx ON app.mv USING btree (a, b);`,
+    `CREATE INDEX CONCURRENTLY conc_ab ON app.mv USING btree (a, b);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  // The generated `mv_a_b_idx` strips to unnamed and sorts first; a named index keeps its name,
+  // and `concurrently` is stored only for the statement that states it.
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a,2 AS b',
+      columns: [
+        { name: 'a', type: '' },
+        { name: 'b', type: '' },
+      ],
+      indexes: [
+        { unique: false, columns: ['a', 'b'] },
+        { name: 'conc_ab', unique: false, columns: ['a', 'b'], concurrently: true },
+        { name: 'plain_b', unique: false, columns: ['b'] },
+        { name: 'uniq_a', unique: true, columns: ['a'] },
+      ],
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('skips an index on a plain view with the exact plain-view diagnostic', async () => {
+  const dump = [
+    `CREATE VIEW app.v AS SELECT 1 AS a;`,
+    `CREATE INDEX v_a_idx ON app.v USING btree (a);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'v',
+      materialized: false,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+    },
   ]);
   assert.deepEqual(diagnostics.map(describeDiagnostic), [
     {
       kind: 'skip',
       code: 'unsupported-statement',
-      object: 'mv_a_idx',
-      message: 'skipped CREATE INDEX mv_a_idx (table not imported)',
+      object: 'app.v_a_idx',
+      message: 'skipped CREATE INDEX app.v_a_idx (indexes are not supported on a plain view)',
     },
+  ]);
+});
+
+test('keeps the table-not-imported skip for an index whose owner is unknown', async () => {
+  const dump = [`CREATE INDEX ghost_a_idx ON app.ghost USING btree (a);`].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables, []);
+  assert.deepEqual(model.views, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.ghost_a_idx',
+      message: 'skipped CREATE INDEX app.ghost_a_idx (table not imported)',
+    },
+  ]);
+});
+
+test('clears materialized view indexes on a repeated CREATE MATERIALIZED VIEW', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 2 AS b WITH NO DATA;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  // The second definition replaces the whole draft, dropping the earlier index with it.
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 2 AS b',
+      columns: [{ name: 'b', type: '' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('keeps table indexes byte-identical alongside a materialized view index', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, b integer);`,
+    `CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX t_b_idx ON public.t USING btree (b);`,
+    `CREATE UNIQUE INDEX ON public.t (b);`,
+    `CREATE INDEX CONCURRENTLY t_ab_idx ON public.t USING btree (a, b);`,
+    `CREATE INDEX mv_a_idx ON public.mv USING btree (a);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.tables[0]!.indexes, [
+    { unique: false, columns: ['b'] },
+    { unique: true, columns: ['b'] },
+    { name: 't_ab_idx', unique: false, columns: ['a', 'b'], concurrently: true },
+  ]);
+  assert.deepEqual(model.views[0]!.indexes, [{ unique: false, columns: ['a'] }]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('skips a materialized view index outside the minimal envelope', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a, 2 AS b WITH NO DATA;`,
+    `CREATE INDEX mv_ab_idx ON app.mv USING btree (a) INCLUDE (b);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a,2 AS b',
+      columns: [
+        { name: 'a', type: '' },
+        { name: 'b', type: '' },
+      ],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.mv_ab_idx',
+      message: 'skipped CREATE INDEX app.mv_ab_idx (INCLUDE)',
+    },
+  ]);
+});
+
+test('resolves a comment on a materialized-view index onto Index.comment', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'note';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  // The comment resolves by the stored name at comment time, then canonicalization strips the
+  // synthesized name and keeps the comment.
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ unique: false, columns: ['a'], comment: 'note' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), []);
+});
+
+test('resolves a comment on an unnamed materialized-view index by its synthesized name', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'note';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ unique: false, columns: ['a'], comment: 'note' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), []);
+});
+
+test('keeps a custom named materialized-view index name and its comment', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_named_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_named_idx IS 'named';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  assert.deepEqual(model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 1 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ name: 'mv_named_idx', unique: false, columns: ['a'], comment: 'named' }],
+    },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), []);
+});
+
+test('takes the last comment on a materialized-view index and clears it on NULL or empty', async () => {
+  const lastWinsDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'first';`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'second';`,
+  ].join('\n');
+
+  const lastWins = await importDump(lastWinsDump);
+  assert.deepEqual(lastWins.diagnostics.map(describeDiagnostic), []);
+  assert.deepEqual(lastWins.model.views[0]?.indexes, [
+    { unique: false, columns: ['a'], comment: 'second' },
+  ]);
+
+  const clearDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'x';`,
+    `COMMENT ON INDEX app.mv_a_idx IS NULL;`,
+  ].join('\n');
+
+  const cleared = await importDump(clearDump);
+  assert.deepEqual(cleared.diagnostics.map(describeDiagnostic), []);
+  const clearedIndex = cleared.model.views[0]?.indexes?.[0];
+  assert.ok(clearedIndex !== undefined, 'the materialized-view index is imported');
+  assert.equal('comment' in clearedIndex, false);
+
+  const emptyClearDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'x';`,
+    `COMMENT ON INDEX app.mv_a_idx IS '';`,
+  ].join('\n');
+
+  const emptyCleared = await importDump(emptyClearDump);
+  assert.deepEqual(emptyCleared.diagnostics.map(describeDiagnostic), []);
+  const emptyClearedIndex = emptyCleared.model.views[0]?.indexes?.[0];
+  assert.ok(emptyClearedIndex !== undefined, 'the materialized-view index is imported');
+  assert.equal('comment' in emptyClearedIndex, false);
+});
+
+test('drops a materialized-view index comment with a repeated CREATE MATERIALIZED VIEW', async () => {
+  const replacedDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'gone';`,
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 2 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+  ].join('\n');
+
+  const replaced = await importDump(replacedDump);
+  assert.deepEqual(replaced.diagnostics.map(describeDiagnostic), []);
+  assert.deepEqual(replaced.model.views, [
+    {
+      schema: 'app',
+      name: 'mv',
+      materialized: true,
+      definition: 'SELECT 2 AS a',
+      columns: [{ name: 'a', type: '' }],
+      indexes: [{ unique: false, columns: ['a'] }],
+    },
+  ]);
+
+  const keptDump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 2 AS a WITH NO DATA;`,
+    `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+    `COMMENT ON INDEX app.mv_a_idx IS 'kept';`,
+  ].join('\n');
+
+  const kept = await importDump(keptDump);
+  assert.deepEqual(kept.diagnostics.map(describeDiagnostic), []);
+  assert.deepEqual(kept.model.views[0]?.indexes, [
+    { unique: false, columns: ['a'], comment: 'kept' },
+  ]);
+});
+
+test('flags unresolved and cross-schema index comments and resolves a shared name to the table index', async () => {
+  const missing = await importDump(`COMMENT ON INDEX app.missing IS 'x';`);
+  assert.deepEqual(missing.diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.missing',
+      message: 'dropped comment from app.missing',
+    },
+  ]);
+
+  const crossSchema = await importDump(
+    [
+      `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+      `CREATE INDEX mv_a_idx ON app.mv USING btree (a);`,
+      `COMMENT ON INDEX public.mv_a_idx IS 'x';`,
+    ].join('\n'),
+  );
+  assert.deepEqual(crossSchema.diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.mv_a_idx',
+      message: 'dropped comment from public.mv_a_idx',
+    },
+  ]);
+  assert.deepEqual(crossSchema.model.views[0]?.indexes, [{ unique: false, columns: ['a'] }]);
+
+  const sharedName = await importDump(
+    [
+      `CREATE TABLE app.t (a integer);`,
+      `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a WITH NO DATA;`,
+      `CREATE INDEX shared_idx ON app.t USING btree (a);`,
+      `CREATE INDEX shared_idx ON app.mv USING btree (a);`,
+      `COMMENT ON INDEX app.shared_idx IS 'table';`,
+    ].join('\n'),
+  );
+  assert.deepEqual(sharedName.diagnostics.map(describeDiagnostic), []);
+  const table = sharedName.model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+  assert.deepEqual(table.indexes, [
+    { name: 'shared_idx', unique: false, columns: ['a'], comment: 'table' },
+  ]);
+  assert.deepEqual(sharedName.model.views[0]?.indexes, [
+    { name: 'shared_idx', unique: false, columns: ['a'] },
   ]);
 });
 
@@ -5508,7 +6732,7 @@ test('flags every comment target the import cannot resolve, keeping skips for un
   assert.deepEqual(table.columns, [{ name: 'a', type: 'integer', notNull: false }]);
 });
 
-test('flags not-null comments with the deferral wording, after the constraint slots', async () => {
+test('retains not-null constraint comments while keeping generated names stripped', async () => {
   const dump = [
     `CREATE TABLE public.t (`,
     `    a integer CONSTRAINT a_nn NOT NULL,`,
@@ -5516,27 +6740,72 @@ test('flags not-null comments with the deferral wording, after the constraint sl
     `    c integer NOT NULL,`,
     `    CONSTRAINT t_b_not_null CHECK (b > 0)`,
     `);`,
+    `COMMENT ON CONSTRAINT a_nn ON public.t IS 'explicit';`,
+    `COMMENT ON CONSTRAINT t_c_not_null ON public.t IS 'generated';`,
+    `COMMENT ON CONSTRAINT t_b_not_null ON public.t IS 'check';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, [], 'comments on named not-null constraints are no longer flagged');
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  // An explicit name keeps both name and comment; a generated name strips to unnamed but keeps
+  // its comment. The check slot still wins over column b's generated not-null name, so b has
+  // neither a check comment nor a not-null comment.
+  assert.deepEqual(table.columns, [
+    {
+      name: 'a',
+      type: 'integer',
+      notNull: true,
+      notNullName: 'a_nn',
+      notNullComment: 'explicit',
+    },
+    { name: 'b', type: 'integer', notNull: true },
+    { name: 'c', type: 'integer', notNull: true, notNullComment: 'generated' },
+  ]);
+  assert.deepEqual(table.checkConstraints, [
+    { name: 't_b_not_null', expression: 'b > 0', comment: 'check' },
+  ]);
+});
+
+test('stores no not-null comment when the constraint carries none', async () => {
+  const dump = `CREATE TABLE public.t (a integer CONSTRAINT a_nn NOT NULL, b integer NOT NULL);`;
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+  assert.deepEqual(table.columns, [
+    { name: 'a', type: 'integer', notNull: true, notNullName: 'a_nn' },
+    { name: 'b', type: 'integer', notNull: true },
+  ]);
+  for (const column of table.columns) {
+    assert.equal('notNullComment' in column, false, 'an absent comment adds no field');
+  }
+});
+
+test('keeps the NO INHERIT flag beside a retained not-null comment', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, CONSTRAINT a_nn NOT NULL a NO INHERIT);`,
     `COMMENT ON CONSTRAINT a_nn ON public.t IS 'x';`,
-    `COMMENT ON CONSTRAINT t_c_not_null ON public.t IS 'x';`,
-    `COMMENT ON CONSTRAINT t_b_not_null ON public.t IS 'x';`,
   ].join('\n');
 
   const { model, diagnostics } = await importDump(dump);
   const table = model.tables.find((candidate) => candidate.name === 't');
   assert.ok(table, 'the table is imported');
-
-  // The explicit check name wins over column b's generated not-null name: constraint slots are
-  // searched before the columns' not-null facts. The stored custom name and the generated name
-  // both take the deferral's wording.
-  assert.deepEqual(table.checkConstraints, [
-    { name: 't_b_not_null', expression: 'b > 0', comment: 'x' },
+  assert.deepEqual(table.columns, [
+    {
+      name: 'a',
+      type: 'integer',
+      notNull: true,
+      notNullName: 'a_nn',
+      notNullComment: 'x',
+    },
   ]);
   assert.deepEqual(
     diagnostics.map((diagnostic) => diagnostic.message),
-    [
-      'dropped comment on a not-null constraint from public.t.a_nn',
-      'dropped comment on a not-null constraint from public.t.t_c_not_null',
-    ],
+    ['dropped NO INHERIT on not-null constraint a_nn from public.t'],
+    'the NO INHERIT wording and order are unchanged',
   );
 });
 
@@ -5572,7 +6841,7 @@ test('keeps the last repeated comment on every modeled family', async () => {
   assert.equal(model.views[0]?.comment, 'second');
 });
 
-test('clears table, sequence, and view comments when a create is repeated', async () => {
+test('clears table, sequence, view, and materialized-view comments when a create is repeated', async () => {
   const dump = [
     `CREATE TABLE public.t (a integer);`,
     `COMMENT ON TABLE public.t IS 'gone';`,
@@ -5580,9 +6849,14 @@ test('clears table, sequence, and view comments when a create is repeated', asyn
     `CREATE SEQUENCE public.s;`,
     `COMMENT ON SEQUENCE public.s IS 'gone';`,
     `CREATE SEQUENCE public.s START WITH 5;`,
-    `CREATE VIEW public.v AS SELECT 1;`,
+    `CREATE VIEW public.v AS SELECT 1 AS a;`,
     `COMMENT ON VIEW public.v IS 'gone';`,
-    `CREATE OR REPLACE VIEW public.v AS SELECT 2;`,
+    `COMMENT ON COLUMN public.v.a IS 'gone column';`,
+    `CREATE VIEW public.v AS SELECT 2 AS a;`,
+    `CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS a WITH NO DATA;`,
+    `COMMENT ON MATERIALIZED VIEW public.mv IS 'gone';`,
+    `COMMENT ON COLUMN public.mv.a IS 'gone column';`,
+    `CREATE MATERIALIZED VIEW public.mv AS SELECT 2 AS a WITH NO DATA;`,
   ].join('\n');
 
   const { model, diagnostics } = await importDump(dump);
@@ -5596,8 +6870,234 @@ test('clears table, sequence, and view comments when a create is repeated', asyn
   assert.equal('comment' in table, false);
   assert.equal(model.sequences[0]?.start, '5');
   assert.equal('comment' in (model.sequences[0] ?? {}), false);
-  assert.equal(model.views[0]?.definition, 'SELECT 2');
-  assert.equal('comment' in (model.views[0] ?? {}), false);
+  const view = model.views.find((candidate) => candidate.name === 'v');
+  assert.ok(view, 'the view is imported');
+  assert.equal(view.definition, 'SELECT 2 AS a');
+  assert.equal('comment' in view, false);
+  assert.deepEqual(view.columns, [{ name: 'a', type: '' }]);
+  const materialized = model.views.find((candidate) => candidate.name === 'mv');
+  assert.ok(materialized, 'the materialized view is imported');
+  assert.equal(materialized.definition, 'SELECT 2 AS a');
+  assert.equal('comment' in materialized, false);
+  assert.deepEqual(materialized.columns, [{ name: 'a', type: '' }]);
+});
+
+test('CREATE OR REPLACE VIEW retains view and retained-column comments', async () => {
+  const dump = [
+    `CREATE VIEW public.v AS SELECT 1 AS a, 2 AS b;`,
+    `COMMENT ON VIEW public.v IS 'kept view';`,
+    `COMMENT ON COLUMN public.v.a IS 'kept column';`,
+    `CREATE OR REPLACE VIEW public.v AS SELECT 3 AS a, 4 AS b, 5 AS c;`,
+    `CREATE VIEW public.unmodeled AS SELECT 1 AS old_a, 2 AS old_b;`,
+    `COMMENT ON VIEW public.unmodeled IS 'kept unmodeled view';`,
+    `COMMENT ON COLUMN public.unmodeled.old_a IS 'kept unmodeled column';`,
+    `CREATE OR REPLACE VIEW public.unmodeled AS SELECT 1, 2;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+
+  const view = model.views.find((candidate) => candidate.name === 'v');
+  assert.ok(view, 'the view is imported');
+  assert.equal(view.definition, 'SELECT 3 AS a,4 AS b,5 AS c');
+  assert.equal(view.comment, 'kept view');
+  assert.deepEqual(view.columns, [
+    { name: 'a', type: '', comment: 'kept column' },
+    { name: 'b', type: '' },
+    { name: 'c', type: '' },
+  ]);
+
+  const unmodeled = model.views.find((candidate) => candidate.name === 'unmodeled');
+  assert.ok(unmodeled, 'the unmodeled view is imported');
+  assert.equal(unmodeled.definition, 'SELECT 1,2');
+  assert.equal(unmodeled.comment, 'kept unmodeled view');
+  assert.deepEqual(unmodeled.columns, [
+    { name: 'old_a', type: '', comment: 'kept unmodeled column' },
+    { name: 'old_b', type: '' },
+  ]);
+});
+
+test('imports, replaces, and clears identity-sequence comments on inline and ALTER-added identities', async () => {
+  const dump = [
+    `CREATE TABLE public.t (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_id_seq));`,
+    `COMMENT ON SEQUENCE public.t_id_seq IS 'first';`,
+    `COMMENT ON SEQUENCE public.t_id_seq IS 'second';`,
+    `CREATE TABLE public.u (id integer NOT NULL);`,
+    `ALTER TABLE public.u ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME u_id_seq);`,
+    `COMMENT ON SEQUENCE public.u_id_seq IS 'added';`,
+    `CREATE TABLE public.c (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME c_id_seq));`,
+    `COMMENT ON SEQUENCE public.c_id_seq IS 'gone';`,
+    `COMMENT ON SEQUENCE public.c_id_seq IS NULL;`,
+    `CREATE TABLE public.e (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME e_id_seq));`,
+    `COMMENT ON SEQUENCE public.e_id_seq IS 'gone';`,
+    `COMMENT ON SEQUENCE public.e_id_seq IS '';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+  const identityOf = (name: string) =>
+    model.tables.find((candidate) => candidate.name === name)?.columns[0]?.identity;
+  assert.equal(identityOf('t')?.comment, 'second');
+  assert.equal(identityOf('u')?.comment, 'added');
+  assert.equal(identityOf('c')?.comment, undefined);
+  assert.equal('comment' in (identityOf('c') ?? {}), false);
+  assert.equal('comment' in (identityOf('e') ?? {}), false);
+});
+
+test('retains an identity-sequence comment across later ALTER TABLE SET identity clauses', async () => {
+  const dump = [
+    `CREATE TABLE public.t (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_id_seq));`,
+    `COMMENT ON SEQUENCE public.t_id_seq IS 'kept';`,
+    `ALTER TABLE public.t ALTER COLUMN id SET GENERATED BY DEFAULT SET INCREMENT BY 2 SET START WITH 10 SET CACHE 5 SET CYCLE;`,
+    `CREATE TABLE public.r (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME r_old_seq));`,
+    `COMMENT ON SEQUENCE public.r_old_seq IS 'renamed';`,
+    `ALTER TABLE public.r ALTER COLUMN id SET SEQUENCE NAME r_new_seq;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+  const t = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(t, 'the table is imported');
+  assert.deepEqual(t.columns[0]?.identity, {
+    generated: 'by default',
+    sequenceName: { schema: 'public', name: 't_id_seq' },
+    increment: '2',
+    minValue: '1',
+    maxValue: '2147483647',
+    start: '10',
+    cache: '5',
+    cycle: true,
+    comment: 'kept',
+  });
+  const r = model.tables.find((candidate) => candidate.name === 'r');
+  assert.ok(r, 'the renamed-sequence table is imported');
+  assert.deepEqual(r.columns[0]?.identity?.sequenceName, {
+    schema: 'public',
+    name: 'r_new_seq',
+  });
+  assert.equal(r.columns[0]?.identity?.comment, 'renamed');
+});
+
+test('flags forward, unknown, and ambiguous identity-sequence comments', async () => {
+  const dump = [
+    `COMMENT ON SEQUENCE public.t_id_seq IS 'forward';`,
+    `CREATE TABLE public.t (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME t_id_seq));`,
+    `COMMENT ON SEQUENCE public.missing_seq IS 'unknown';`,
+    `CREATE TABLE public.a (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME shared_seq));`,
+    `CREATE TABLE public.b (id integer GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME shared_seq));`,
+    `COMMENT ON SEQUENCE public.shared_seq IS 'ambiguous';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_id_seq',
+      message: 'dropped comment from public.t_id_seq',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.missing_seq',
+      message: 'dropped comment from public.missing_seq',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.shared_seq',
+      message: 'dropped comment from public.shared_seq',
+    },
+  ]);
+  for (const name of ['t', 'a', 'b']) {
+    const table = model.tables.find((candidate) => candidate.name === name);
+    assert.ok(table, `table ${name} is imported`);
+    assert.equal('comment' in (table.columns[0]?.identity ?? {}), false);
+  }
+});
+
+test('imports, replaces, and clears view output-column comments while table columns stay unchanged', async () => {
+  const dump = [
+    `CREATE TABLE public.t (x integer);`,
+    `CREATE VIEW public.v AS SELECT 1 AS a, 2 AS b;`,
+    `CREATE MATERIALIZED VIEW public.mv AS SELECT 3 AS c WITH NO DATA;`,
+    `COMMENT ON COLUMN public.t.x IS 'table column';`,
+    `COMMENT ON COLUMN public.v.a IS 'first';`,
+    `COMMENT ON COLUMN public.v.a IS 'second';`,
+    `COMMENT ON COLUMN public.v.b IS 'gone';`,
+    `COMMENT ON COLUMN public.v.b IS NULL;`,
+    `COMMENT ON COLUMN public.mv.c IS 'matview column';`,
+    `CREATE VIEW public.w AS SELECT 4 AS d;`,
+    `COMMENT ON COLUMN public.w.d IS 'gone';`,
+    `COMMENT ON COLUMN public.w.d IS '';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(model.tables[0]?.columns[0]?.comment, 'table column');
+  const view = model.views.find((candidate) => candidate.name === 'v');
+  assert.ok(view, 'the plain view is imported');
+  assert.deepEqual(view.columns, [
+    { name: 'a', type: '', comment: 'second' },
+    { name: 'b', type: '' },
+  ]);
+  const materialized = model.views.find((candidate) => candidate.name === 'mv');
+  assert.ok(materialized, 'the materialized view is imported');
+  assert.deepEqual(materialized.columns, [{ name: 'c', type: '', comment: 'matview column' }]);
+  const cleared = model.views.find((candidate) => candidate.name === 'w');
+  assert.ok(cleared, 'the cleared view is imported');
+  assert.deepEqual(cleared.columns, [{ name: 'd', type: '' }]);
+  assert.equal('comment' in (cleared.columns?.[0] ?? {}), false);
+});
+
+test('flags view output-column comments the view draft does not model', async () => {
+  const dump = [
+    `CREATE VIEW public.unmodeled AS SELECT 1, 2;`,
+    `COMMENT ON COLUMN public.unmodeled.c IS 'x';`,
+    `CREATE VIEW public.partial AS SELECT 1 AS a, 2;`,
+    `COMMENT ON COLUMN public.partial.a IS 'x';`,
+    `CREATE MATERIALIZED VIEW public.mv_unmodeled AS SELECT 1 WITH NO DATA;`,
+    `COMMENT ON COLUMN public.mv_unmodeled.c IS 'x';`,
+    `CREATE VIEW public.modeled AS SELECT 1 AS a;`,
+    `COMMENT ON COLUMN public.modeled.missing IS 'x';`,
+    `COMMENT ON COLUMN public.modeled.a IS 'ok';`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.unmodeled.c',
+      message: 'dropped comment from public.unmodeled.c',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.partial.a',
+      message: 'dropped comment from public.partial.a',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.mv_unmodeled.c',
+      message: 'dropped comment from public.mv_unmodeled.c',
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.modeled.missing',
+      message: 'dropped comment from public.modeled.missing',
+    },
+  ]);
+  const modeled = model.views.find((candidate) => candidate.name === 'modeled');
+  assert.ok(modeled, 'the modeled view is imported');
+  assert.deepEqual(modeled.columns, [{ name: 'a', type: '', comment: 'ok' }]);
+  for (const name of ['unmodeled', 'partial', 'mv_unmodeled']) {
+    const view = model.views.find((candidate) => candidate.name === name);
+    assert.ok(view, `view ${name} is imported`);
+    assert.equal('columns' in view, false);
+  }
 });
 
 test('refuses a comment carrying NUL before it can reach the model', () => {
@@ -5628,4 +7128,1746 @@ test('refuses a comment carrying NUL before it can reach the model', () => {
   storeComment(statement, 'public.t', undefined, (text) => stored.push(text), diagnostics);
   assert.deepEqual(stored, ['plain', undefined]);
   assert.equal(diagnostics.length, 1);
+});
+
+test('imports expression, partial, and covering indexes with authored clause text', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer, b integer, c integer);`,
+    `CREATE INDEX t_expr_idx ON public.t (lower(b));`,
+    `CREATE INDEX t_partial_idx ON public.t (a) WHERE a > 0;`,
+    `CREATE INDEX t_include_idx ON public.t (a) INCLUDE (b);`,
+    `CREATE INDEX t_all_idx ON public.t (a, (a + 1)) INCLUDE (b, c) WHERE a > 0;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  assert.deepEqual(table.indexes, [
+    {
+      name: 't_all_idx',
+      unique: false,
+      columns: ['a', { expression: '(a + 1)' }],
+      include: ['b', 'c'],
+      where: 'a > 0',
+    },
+    { name: 't_expr_idx', unique: false, columns: [{ expression: 'lower(b)' }] },
+    { name: 't_include_idx', unique: false, columns: ['a'], include: ['b'] },
+    { name: 't_partial_idx', unique: false, columns: ['a'], where: 'a > 0' },
+  ]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('a materialized-view index still skips expression, partial, and INCLUDE forms whole', async () => {
+  const dump = [
+    `CREATE MATERIALIZED VIEW app.mv AS SELECT 1 AS a, 2 AS b WITH NO DATA;`,
+    `CREATE INDEX mv_expr_idx ON app.mv ((a + 1));`,
+    `CREATE INDEX mv_partial_idx ON app.mv (a) WHERE a > 0;`,
+    `CREATE INDEX mv_include_idx ON app.mv (a) INCLUDE (b);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const view = model.views.find((candidate) => candidate.name === 'mv');
+  assert.ok(view, 'the materialized view is imported');
+
+  assert.deepEqual(view.indexes ?? [], []);
+  assert.deepEqual(
+    diagnostics.map(describeDiagnostic),
+    ['app.mv_expr_idx', 'app.mv_partial_idx', 'app.mv_include_idx'].map((object) => ({
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object,
+      message: `skipped CREATE INDEX ${object} (${
+        object.includes('expr')
+          ? 'expression element'
+          : object.includes('partial')
+            ? 'partial WHERE'
+            : 'INCLUDE'
+      })`,
+    })),
+  );
+  const messages = diagnostics.map((diagnostic) => diagnostic.message).join('\n');
+  assert.match(messages, /CREATE INDEX app\.mv_expr_idx \(expression element\)/);
+  assert.match(messages, /CREATE INDEX app\.mv_include_idx \(INCLUDE\)/);
+  assert.match(messages, /CREATE INDEX app\.mv_partial_idx \(partial WHERE\)/);
+});
+
+test('a constraint backed by an expression, partial, or INCLUDE index is skipped whole', async () => {
+  for (const clause of [
+    `CREATE UNIQUE INDEX t_backing_idx ON public.t ((a + 1));`,
+    `CREATE UNIQUE INDEX t_backing_idx ON public.t (a) INCLUDE (b);`,
+    `CREATE UNIQUE INDEX t_backing_idx ON public.t (a) WHERE a > 0;`,
+  ]) {
+    const dump = [
+      `CREATE TABLE public.t (a integer, b integer);`,
+      clause,
+      `ALTER TABLE ONLY public.t ADD CONSTRAINT t_pk PRIMARY KEY USING INDEX t_backing_idx;`,
+    ].join('\n');
+
+    const { model, diagnostics } = await importDump(dump);
+    const table = model.tables.find((candidate) => candidate.name === 't');
+    assert.ok(table, 'the table is imported');
+
+    assert.equal(table.primaryKey, undefined);
+    assert.equal(table.indexes.length, 1, 'the source index is not consumed');
+    assert.deepEqual(diagnostics.map(describeDiagnostic), [
+      {
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object: 'public.t',
+        message:
+          'skipped USING INDEX t_backing_idx (expression, partial, or INCLUDE index cannot back a constraint)',
+      },
+    ]);
+  }
+});
+
+test('an IF NOT EXISTS expression index is imported and its clause is flagged', async () => {
+  const dump = [
+    `CREATE TABLE public.t (a integer);`,
+    `CREATE INDEX IF NOT EXISTS t_expr_idx ON public.t ((a + 1));`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the table is imported');
+
+  // The authored expression keeps its own parentheses; the name equals the generated mirror
+  // for an `expr` element, so canonicalization strips it back to unnamed.
+  assert.deepEqual(table.indexes, [{ unique: false, columns: [{ expression: '(a + 1)' }] }]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t_expr_idx',
+      message: 'dropped IF NOT EXISTS from public.t_expr_idx',
+    },
+  ]);
+});
+
+/** The four dump forms from the #92 fact report, with a modeled table and sequence. */
+const PRIVILEGE_DUMP = [
+  `CREATE TABLE app.t (id integer, email text);`,
+  `CREATE SEQUENCE app.s AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;`,
+  `ALTER TABLE app.t OWNER TO postgres;`,
+  `ALTER SEQUENCE app.s OWNER TO postgres;`,
+  `GRANT SELECT ON TABLE app.t TO app_user;`,
+  `GRANT UPDATE(email) ON TABLE app.t TO app_user;`,
+  `GRANT USAGE ON SEQUENCE app.s TO PUBLIC;`,
+  `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA app GRANT SELECT ON TABLES TO app_user;`,
+].join('\n');
+
+test('imports the four live dump forms as owner, grants, and default privileges', async () => {
+  const { model, diagnostics } = await importDump(PRIVILEGE_DUMP);
+
+  assert.deepEqual(diagnostics, []);
+  const table = model.tables.find((entry) => entry.schema === 'app' && entry.name === 't');
+  assert.ok(table !== undefined, 'app.t is imported');
+  assert.equal(table.owner, 'postgres');
+  assert.deepEqual(table.privileges, [
+    { grantee: 'app_user', privileges: ['select'] },
+    { grantee: 'app_user', privileges: ['update'], columns: ['email'] },
+  ]);
+
+  const sequence = model.sequences.find((entry) => entry.schema === 'app' && entry.name === 's');
+  assert.ok(sequence !== undefined, 'app.s is imported');
+  assert.equal(sequence.owner, 'postgres');
+  assert.deepEqual(sequence.privileges, [{ grantee: 'PUBLIC', privileges: ['usage'] }]);
+
+  assert.deepEqual(model.defaultPrivileges, [
+    {
+      roles: ['postgres'],
+      schemas: ['app'],
+      objectType: 'table',
+      kind: 'grant',
+      grants: [{ grantee: 'app_user', privileges: ['select'] }],
+    },
+  ]);
+});
+
+test('imports a PG13-style ALTER TABLE sequence owner statement', async () => {
+  // pg_dump 13 emits `ALTER TABLE … OWNER TO` for sequences; pg_dump 18 emits `ALTER SEQUENCE`.
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE SEQUENCE app.s AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;`,
+      `ALTER TABLE app.s OWNER TO "Priv App User";`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const sequence = model.sequences.find((entry) => entry.schema === 'app' && entry.name === 's');
+  assert.ok(sequence !== undefined, 'app.s is imported');
+  assert.equal(sequence.owner, 'Priv App User');
+});
+
+test('REVOKE ALL and an absent privilege list import as the ALL marker', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT ALL ON TABLE app.t TO app_user;`,
+      `REVOKE ALL ON TABLE app.t FROM app_user;`,
+      `GRANT SELECT ON TABLE app.t TO app_user;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.tables[0]!.privileges, [{ grantee: 'app_user', privileges: ['select'] }]);
+});
+
+test('a plain REVOKE removes a WITH GRANT OPTION grant entirely', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT SELECT ON TABLE app.t TO app_user WITH GRANT OPTION;`,
+      `REVOKE SELECT ON TABLE app.t FROM app_user;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.tables[0]!.privileges, undefined);
+});
+
+test('REVOKE GRANT OPTION FOR clears the option but keeps the base grant', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT SELECT ON TABLE app.t TO app_user WITH GRANT OPTION;`,
+      `REVOKE GRANT OPTION FOR SELECT ON TABLE app.t FROM app_user;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.tables[0]!.privileges, [{ grantee: 'app_user', privileges: ['select'] }]);
+});
+
+test('a plain GRANT coalesces with an existing option-bearing grant', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT SELECT ON TABLE app.t TO app_user WITH GRANT OPTION;`,
+      `GRANT SELECT ON TABLE app.t TO app_user;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.tables[0]!.privileges, [
+    { grantee: 'app_user', privileges: ['select'], grantOption: true },
+  ]);
+});
+
+test('an explicit complete-looking privilege list never collapses to ALL', async () => {
+  const { model } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE app.t TO app_user;`,
+    ].join('\n'),
+  );
+  const privileges = model.tables[0]!.privileges ?? [];
+  assert.equal(privileges.length, 7);
+  assert.equal(
+    privileges.every((grant) => grant.privileges !== 'ALL' && grant.privileges.length === 1),
+    true,
+  );
+});
+
+test('a same-grantee default REVOKE merges before its GRANT in one scope', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA app GRANT SELECT ON TABLES TO app_user;`,
+      `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA app REVOKE ALL ON TABLES FROM app_user;`,
+      `ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA app GRANT SELECT ON TABLES TO app_user;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.defaultPrivileges, [
+    {
+      roles: ['postgres'],
+      schemas: ['app'],
+      objectType: 'table',
+      kind: 'revoke',
+      grants: [{ grantee: 'app_user', privileges: 'ALL' }],
+    },
+    {
+      roles: ['postgres'],
+      schemas: ['app'],
+      objectType: 'table',
+      kind: 'grant',
+      grants: [
+        { grantee: 'app_user', privileges: ['select'] },
+        { grantee: 'app_user', privileges: ['select'] },
+      ],
+    },
+  ]);
+});
+
+test('a non-owner grantor is skipped with a pinned diagnostic', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT SELECT ON TABLE app.t TO app_user GRANTED BY other;`,
+      `ALTER TABLE app.t OWNER TO postgres;`,
+      `GRANT SELECT ON TABLE app.t TO app_user GRANTED BY other;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    diagnostics.map((diagnostic) => diagnostic.message),
+    ['skipped GRANT statement (non-owner grantor)', 'skipped GRANT statement (non-owner grantor)'],
+  );
+  assert.deepEqual(model.tables[0]!.privileges, undefined);
+});
+
+test('SET SESSION AUTHORIZATION supplies the owner for grantor checks', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `SET SESSION AUTHORIZATION postgres;`,
+      `CREATE TABLE app.t (id integer);`,
+      `GRANT SELECT ON TABLE app.t TO app_user GRANTED BY postgres;`,
+      `RESET SESSION AUTHORIZATION;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.tables[0]!.privileges, [{ grantee: 'app_user', privileges: ['select'] }]);
+});
+
+test('models routine grants and keeps named skips for unmodeled grant families', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO app_user;`,
+      `REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;`,
+      `GRANT app_user TO reader;`,
+      `ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO app_user;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    diagnostics.map((diagnostic) => diagnostic.message),
+    ['skipped GrantRoleStmt statement', 'skipped AlterDefaultPrivilegesStmt statement'],
+  );
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+    { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+  ]);
+});
+
+/** The imported table named `t`, failing loudly when the dump did not import one. */
+async function importedTable(dump: string): Promise<{
+  readonly table: Model['tables'][number];
+  readonly diagnostics: readonly Diagnostic[];
+}> {
+  const { model, diagnostics } = await importDump(dump);
+  const table = model.tables.find((candidate) => candidate.name === 't');
+  assert.ok(table, 'the t table is imported');
+  return { table, diagnostics };
+}
+
+test('imports CREATE POLICY with canonical fields in name order', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY z_last ON public.t FOR ALL TO PUBLIC USING (id > 0) WITH CHECK (id < 10);`,
+      `CREATE POLICY a_first ON public.t AS RESTRICTIVE FOR SELECT TO app, reader USING (id = 1);`,
+      `CREATE POLICY m_middle ON public.t FOR INSERT TO app WITH CHECK (id > 2);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    {
+      name: 'a_first',
+      command: 'select',
+      permissive: false,
+      roles: ['app', 'reader'],
+      using: 'id = 1',
+    },
+    {
+      name: 'm_middle',
+      command: 'insert',
+      permissive: true,
+      roles: ['app'],
+      withCheck: 'id > 2',
+    },
+    {
+      name: 'z_last',
+      command: 'all',
+      permissive: true,
+      roles: [],
+      using: 'id > 0',
+      withCheck: 'id < 10',
+    },
+  ]);
+  // No clause is synthesized: an INSERT policy keeps only its WITH CHECK.
+  assert.equal('using' in table.policies[1]!, false);
+  assert.equal('rowLevelSecurity' in table, false);
+});
+
+test('imports a mixed role list containing PUBLIC as the default roles', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY public_first ON public.t TO PUBLIC, alice USING (true);`,
+      `CREATE POLICY public_last ON public.t TO alice, PUBLIC USING (true);`,
+    ].join('\n'),
+  );
+
+  // PUBLIC already means every role, so it collapses the whole list wherever it appears; the
+  // remaining role tokens are still consumed and validated by the TO scan.
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    { name: 'public_first', command: 'all', permissive: true, roles: [], using: 'true' },
+    { name: 'public_last', command: 'all', permissive: true, roles: [], using: 'true' },
+  ]);
+});
+
+test('finds WITH CHECK across whitespace and ignores a quoted WITH CHECK literal', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY quoted ON public.t FOR UPDATE`,
+      `  USING ('WITH CHECK' = id)`,
+      `  WITH`,
+      `  CHECK (id > 1);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [
+    {
+      name: 'quoted',
+      command: 'update',
+      permissive: true,
+      roles: [],
+      using: "'WITH CHECK' = id",
+      withCheck: 'id > 1',
+    },
+  ]);
+});
+
+test('finds clauses after a table, policy, or role named using', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE public.using (id integer);`,
+      `CREATE POLICY "using" ON public.using TO "using" USING (id > 0) WITH CHECK (id < 9);`,
+    ].join('\n'),
+  );
+  const target = model.tables.find((candidate) => candidate.name === 'using');
+  assert.ok(target, 'the using table is imported');
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(target.policies, [
+    {
+      name: 'using',
+      command: 'all',
+      permissive: true,
+      roles: ['using'],
+      using: 'id > 0',
+      withCheck: 'id < 9',
+    },
+  ]);
+});
+
+test('skips the whole policy on an unsupported role spec', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY skipped ON public.t TO CURRENT_USER USING (id > 0);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.policies, []);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'skipped',
+      message: 'skipped CREATE POLICY skipped ON public.t (unsupported role spec)',
+    },
+  ]);
+});
+
+test('skips the whole policy when its expression text cannot be cut', async () => {
+  const { table, diagnostics } = await importedTable(
+    [`CREATE TABLE public.t (id integer);`, `CREATE POLICY p ON public.t;`].join('\n'),
+  );
+
+  // A clause-free policy is legal and imports with its canonical defaults.
+  assert.deepEqual(table.policies, [{ name: 'p', command: 'all', permissive: true, roles: [] }]);
+  assert.deepEqual(diagnostics, []);
+
+  const { statements } = await parseDump(`CREATE POLICY p ON public.t;`);
+  const statement = statements[0];
+  assert.ok(statement, 'the policy statement parsed');
+  const node = statement.result.stmts?.[0]?.stmt;
+  assert.ok(node && 'CreatePolicyStmt' in node, 'the statement is a CreatePolicyStmt');
+  assert.equal(
+    policyFromStatement(statement, {
+      ...node.CreatePolicyStmt,
+      qual: { A_Const: { boolval: { boolval: true } } },
+    }),
+    undefined,
+    'a stated expression without a USING clause is rejected whole',
+  );
+});
+
+test('skips a policy whose table was not imported', async () => {
+  const { diagnostics } = await importDump(`CREATE POLICY p ON public.missing USING (true);`);
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'p',
+      message: 'skipped CREATE POLICY p ON public.missing (table not imported)',
+    },
+  ]);
+});
+
+/** A named-role, two-clause policy used as the starting point for ALTER POLICY pins. */
+const ALTER_POLICY_BASE = [
+  `CREATE TABLE public.t (id integer);`,
+  `CREATE POLICY p ON public.t FOR ALL TO reader USING (id > 0) WITH CHECK (id < 10);`,
+];
+
+/** The base policy after an import, with the parts an ALTER must leave alone. */
+const ALTER_POLICY_EXPECTED = {
+  name: 'p',
+  command: 'all',
+  permissive: true,
+  roles: ['reader'],
+  using: 'id > 0',
+  withCheck: 'id < 10',
+} as const;
+
+test('imports a TO-only ALTER POLICY and keeps every omitted clause', async () => {
+  const { table, diagnostics } = await importedTable(
+    [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t TO writer;`].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [{ ...ALTER_POLICY_EXPECTED, roles: ['writer'] }]);
+});
+
+test('imports a USING-only ALTER POLICY and keeps roles and WITH CHECK', async () => {
+  const { table, diagnostics } = await importedTable(
+    [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t USING (id > 1);`].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [{ ...ALTER_POLICY_EXPECTED, using: 'id > 1' }]);
+});
+
+test('imports a WITH-CHECK-only ALTER POLICY and keeps roles and USING', async () => {
+  const { table, diagnostics } = await importedTable(
+    [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t WITH CHECK (id < 9);`].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, [{ ...ALTER_POLICY_EXPECTED, withCheck: 'id < 9' }]);
+});
+
+test('merges chained ALTERs against the policy as imported so far, keeping name order', async () => {
+  const statements = [
+    `CREATE TABLE public.t (id integer);`,
+    `CREATE POLICY a_first ON public.t TO reader USING (x);`,
+    `CREATE POLICY p ON public.t FOR UPDATE TO reader USING (x) WITH CHECK (z);`,
+    `ALTER POLICY p ON public.t TO writer;`,
+    `ALTER POLICY p ON public.t USING (y);`,
+    `ALTER POLICY p ON public.t TO PUBLIC;`,
+  ];
+  const stages = [
+    { roles: ['reader'], using: 'x' },
+    { roles: ['writer'], using: 'x' },
+    { roles: ['writer'], using: 'y' },
+    { roles: [], using: 'y' },
+  ];
+
+  for (let index = 0; index < stages.length; index += 1) {
+    const count = index + 3;
+    const { table, diagnostics } = await importedTable(statements.slice(0, count).join('\n'));
+    assert.deepEqual(diagnostics, [], `the first ${count} statements import cleanly`);
+    assert.deepEqual(
+      table.policies.map((policy) => policy.name),
+      ['a_first', 'p'],
+      'ALTER replaces the named policy in place',
+    );
+    assert.deepEqual(table.policies[1], {
+      name: 'p',
+      command: 'update',
+      permissive: true,
+      ...stages[index],
+      withCheck: 'z',
+    });
+    assert.deepEqual(table.policies[0], {
+      name: 'a_first',
+      command: 'all',
+      permissive: true,
+      roles: ['reader'],
+      using: 'x',
+    });
+  }
+});
+
+test('skips ALTER POLICY RENAME TO with a named description and diagnostic', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER POLICY p ON public.t RENAME TO q;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.policies, [
+    { name: 'p', command: 'all', permissive: true, roles: [], using: 'id > 0' },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'p',
+      message: 'skipped ALTER POLICY p ON public.t RENAME TO q (policy rename is not imported)',
+    },
+  ]);
+  assert.deepEqual(
+    describeStatement({
+      RenameStmt: {
+        renameType: 'OBJECT_POLICY',
+        relation: { schemaname: 'public', relname: 't' },
+        subname: 'p',
+        newname: 'q',
+      },
+    }),
+    { description: 'ALTER POLICY p ON public.t RENAME TO q', object: 'p' },
+  );
+});
+
+test('skips an ALTER on a policy that was not imported without changing the draft', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER POLICY missing ON public.t USING (false);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.policies, [
+    { name: 'p', command: 'all', permissive: true, roles: [], using: 'id > 0' },
+  ]);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'missing',
+      message: 'skipped ALTER POLICY missing ON public.t (policy not imported)',
+    },
+  ]);
+});
+
+test('skips an ALTER on a table that was not imported', async () => {
+  const { diagnostics } = await importDump(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER POLICY p ON public.missing USING (false);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'p',
+      message: 'skipped ALTER POLICY p ON public.missing (table not imported)',
+    },
+  ]);
+});
+
+test('skips the whole ALTER POLICY on every unmodeled role spec', async () => {
+  for (const spec of ['CURRENT_USER', 'SESSION_USER', 'CURRENT_ROLE']) {
+    const { table, diagnostics } = await importedTable(
+      [...ALTER_POLICY_BASE, `ALTER POLICY p ON public.t TO ${spec};`].join('\n'),
+    );
+
+    assert.deepEqual(table.policies, [ALTER_POLICY_EXPECTED], `${spec} leaves the policy intact`);
+    assert.deepEqual(diagnostics.map(describeDiagnostic), [
+      {
+        kind: 'skip',
+        code: 'unsupported-statement',
+        object: 'p',
+        message: 'skipped ALTER POLICY p ON public.t (unsupported role spec)',
+      },
+    ]);
+  }
+});
+
+test('refuses an ALTER POLICY whose stated expression cannot be cut', async () => {
+  const { statements } = await parseDump(`ALTER POLICY p ON public.t;`);
+  const statement = statements[0];
+  assert.ok(statement, 'the ALTER statement parsed');
+  const node = statement.result.stmts?.[0]?.stmt;
+  assert.ok(node && 'AlterPolicyStmt' in node, 'the statement is an AlterPolicyStmt');
+  const current: Policy = { name: 'p', command: 'all', permissive: true, roles: [] };
+  const expression = { A_Const: { boolval: { boolval: true } } };
+
+  // A stated expression with no clause in the source is refused whole; neither half becomes a
+  // clause-free policy that would silently keep the wrong server-side expression.
+  assert.deepEqual(
+    readAlterPolicyDefinition(statement, { ...node.AlterPolicyStmt, qual: expression }, current),
+    { reason: 'malformed USING clause' },
+  );
+  assert.deepEqual(
+    readAlterPolicyDefinition(
+      statement,
+      { ...node.AlterPolicyStmt, with_check: expression },
+      current,
+    ),
+    { reason: 'malformed WITH CHECK clause' },
+  );
+});
+
+test('applies row-level-security statements, including FORCE while disabled', async () => {
+  const forceOnly = await importedTable(
+    [`CREATE TABLE public.t (id integer);`, `ALTER TABLE public.t FORCE ROW LEVEL SECURITY;`].join(
+      '\n',
+    ),
+  );
+  assert.deepEqual(forceOnly.diagnostics, []);
+  assert.deepEqual(forceOnly.table.rowLevelSecurity, { enabled: false, forced: true });
+
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t NO FORCE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t FORCE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t DISABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t NO FORCE ROW LEVEL SECURITY;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(diagnostics, []);
+  assert.equal('rowLevelSecurity' in table, false, 'both-false state is absent');
+
+  const enabled = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `ALTER TABLE ONLY public.t ENABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE ONLY public.t FORCE ROW LEVEL SECURITY;`,
+    ].join('\n'),
+  );
+  assert.deepEqual(enabled.table.rowLevelSecurity, { enabled: true, forced: true });
+});
+
+test('skips a row-level-security statement naming a missing table', async () => {
+  const { diagnostics } = await importDump(`ALTER TABLE public.missing ENABLE ROW LEVEL SECURITY;`);
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'public.missing',
+      message: 'skipped ALTER TABLE public.missing (table not imported)',
+    },
+  ]);
+});
+
+test('a repeated CREATE TABLE clears policies and row-level security state', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer);`,
+      `CREATE POLICY p ON public.t USING (id > 0);`,
+      `ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;`,
+      `ALTER TABLE public.t FORCE ROW LEVEL SECURITY;`,
+      `CREATE TABLE public.t (id integer, name text);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.policies, []);
+  assert.equal('rowLevelSecurity' in table, false);
+  assert.deepEqual(
+    table.columns.map((column) => column.name),
+    ['id', 'name'],
+  );
+});
+
+// ---- Workstream 1: modeled generated columns and table storage parameters, precise flags ----
+
+test('imports a STORED generated column with an opaque, whitespace-normalized expression', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    id integer,`,
+      `    doubled integer GENERATED ALWAYS AS (id * 2) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.columns[1]?.generated, { expression: 'id * 2', stored: true });
+});
+
+test('slices a generated expression across nested parens, quoted strings and comments', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    id integer,`,
+      `    label text GENERATED ALWAYS AS (concat('x)', 'y') || /* ) */ (id::text)) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.columns[1]?.generated, {
+    expression: "concat('x)','y') ||(id::text)",
+    stored: true,
+  });
+});
+
+test('reads PG18 virtual generated columns from generated_kind, never generated_when', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    id integer,`,
+      `    bare integer GENERATED ALWAYS AS (id + 1),`,
+      `    virt integer GENERATED ALWAYS AS (id + 2) VIRTUAL,`,
+      `    kept integer GENERATED ALWAYS AS (id + 3) STORED,`,
+      `    ident bigint GENERATED ALWAYS AS IDENTITY`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      undefined,
+      { expression: 'id + 1', stored: false },
+      { expression: 'id + 2', stored: false },
+      { expression: 'id + 3', stored: true },
+      undefined,
+    ],
+  );
+  // `GENERATED … AS IDENTITY` uses generated_when but is not a generated column.
+  assert.ok(table.columns[4]?.identity !== undefined);
+});
+
+test('flags an impossible generated column that also carries DEFAULT', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer DEFAULT 5 GENERATED ALWAYS AS (a * 2) STORED);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'dropped generated column expression with DEFAULT on public.t.a from public.t',
+    },
+  ]);
+  // Both sides of the impossible combination are dropped, never stored together.
+  assert.equal('default' in table.columns[0]!, false);
+  assert.equal('generated' in table.columns[0]!, false);
+});
+
+test('flags a virtual generated column backing an index, unique or primary key', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    a integer GENERATED ALWAYS AS (1),`,
+      `    b integer,`,
+      `    PRIMARY KEY (a),`,
+      `    UNIQUE (a)`,
+      `);`,
+      `CREATE INDEX t_a_idx ON public.t (a);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'virtual generated column a on public.t cannot back an index, unique or primary key',
+    },
+  ]);
+  assert.deepEqual(table.columns[0]?.generated, { expression: '1', stored: false });
+  assert.equal('primaryKey' in table, false);
+  assert.deepEqual(table.uniqueConstraints, []);
+  assert.deepEqual(table.indexes, []);
+});
+
+test('flags a generated expression that references another generated column', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer GENERATED ALWAYS AS (1) STORED, b integer GENERATED ALWAYS AS (a + 1) STORED);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'generated column b on public.t references another generated column',
+    },
+  ]);
+  // The flag records the loss; both columns still import with their opaque expressions.
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      { expression: '1', stored: true },
+      { expression: 'a + 1', stored: true },
+    ],
+  );
+});
+
+test('does not flag an unquoted token matching a case-sensitive quoted generated sibling', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    "A" integer GENERATED ALWAYS AS (1) STORED,`,
+      `    a integer,`,
+      `    b integer GENERATED ALWAYS AS (a + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  // `b` reads the non-generated lowercase `a`; the quoted generated `"A"` is a different column.
+  assert.deepEqual(diagnostics, []);
+  assert.equal(table.columns[2]?.generated?.expression, 'a + 1');
+});
+
+test('flags an expression naming an exactly-cased quoted generated sibling', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    "A" integer GENERATED ALWAYS AS (1) STORED,`,
+      `    "B" integer GENERATED ALWAYS AS ("A" + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message: 'generated column B on public.t references another generated column',
+    },
+  ]);
+  assert.equal(table.columns[1]?.generated?.expression, '"A" + 1');
+});
+
+test('does not flag generated expressions naming a non-generated sibling or a string', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (`,
+      `    a integer,`,
+      `    b integer GENERATED ALWAYS AS (a + 1) STORED,`,
+      `    c integer GENERATED ALWAYS AS (length('a') + 1) STORED`,
+      `);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(
+    table.columns.map((column) => column.generated),
+    [
+      undefined,
+      { expression: 'a + 1', stored: true },
+      { expression: "length('a') + 1", stored: true },
+    ],
+  );
+});
+
+test('keeps a primary key on a STORED generated column without a flag', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (a integer GENERATED ALWAYS AS (1) STORED PRIMARY KEY);`,
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.primaryKey, { columns: ['a'] });
+  assert.deepEqual(table.columns[0]?.generated, { expression: '1', stored: true });
+});
+
+test('emits precise flags for typed tables, ON COMMIT modes and temporary persistence', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE public.typed OF public.mytype;`,
+      `CREATE TEMPORARY TABLE public.drop_commit (id integer) ON COMMIT DROP;`,
+      `CREATE TEMPORARY TABLE public.delete_commit (id integer) ON COMMIT DELETE ROWS;`,
+      `CREATE TEMPORARY TABLE public.preserve_commit (id integer) ON COMMIT PRESERVE ROWS;`,
+      `CREATE TEMPORARY TABLE public.plain_temp (id integer);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(
+    diagnostics.map((diagnostic) => diagnostic.message),
+    [
+      'dropped typed-table definition OF public.mytype from public.typed',
+      'dropped all columns derived from the unmodeled composite type OF public.mytype from public.typed',
+      'dropped temporary-table persistence from public.drop_commit',
+      'dropped ON COMMIT DROP from public.drop_commit',
+      'dropped temporary-table persistence from public.delete_commit',
+      'dropped ON COMMIT DELETE ROWS from public.delete_commit',
+      'dropped temporary-table persistence from public.preserve_commit',
+      'dropped ON COMMIT PRESERVE ROWS from public.preserve_commit',
+      'dropped temporary-table persistence from public.plain_temp',
+    ],
+  );
+  assert.ok(diagnostics.every((diagnostic) => diagnostic.kind === 'flag'));
+  assert.ok(diagnostics.every((diagnostic) => diagnostic.code === 'unsupported-attribute'));
+  const typed = model.tables.find((table) => table.name === 'typed');
+  assert.deepEqual(typed?.columns, []);
+});
+
+test('imports CREATE TABLE storage parameters with namespaces and textual values', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (id integer) WITH (fillfactor = 70, toast.autovacuum_enabled = false, autovacuum_vacuum_scale_factor = 0.1);`,
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.storageParameters, {
+    autovacuum_vacuum_scale_factor: '0.1',
+    fillfactor: '70',
+    'toast.autovacuum_enabled': 'false',
+  });
+});
+
+test('applies ALTER TABLE SET and RESET storage parameters in statement order', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = 80, toast.autovacuum_enabled = true);`,
+      `ALTER TABLE public.t SET (fillfactor = DEFAULT);`,
+      `ALTER TABLE public.t RESET (toast.autovacuum_enabled);`,
+      `ALTER TABLE public.t SET (autovacuum_analyze_scale_factor = 0.05);`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(table.storageParameters, { autovacuum_analyze_scale_factor: '0.05' });
+});
+
+test('flags a duplicate storage parameter and drops the whole option map', async () => {
+  const { table, diagnostics } = await importedTable(
+    `CREATE TABLE public.t (id integer) WITH (fillfactor = 70, fillfactor = 80, autovacuum_enabled = true);`,
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        'duplicate storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t',
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test('flags a quoted DEFAULT storage-parameter value and drops every parameter', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (toast.autovacuum_enabled = 'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter toast.autovacuum_enabled on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags an E'default' storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = E'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags a U&'default' storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = U&'default');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+});
+
+test("flags a U&'…' UESCAPE-quoted default storage-parameter value and drops every parameter", async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET (fillfactor = U&'!0064efault' UESCAPE '!');`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'public.t',
+      message:
+        "quoted 'default' storage parameter fillfactor on public.t is not representable; dropping all storage parameters from public.t",
+    },
+  ]);
+  assert.equal('storageParameters' in table, false);
+  const emptyModel: Model = { tables: [], sequences: [], views: [], extensions: [] };
+  const model: Model = { ...emptyModel, tables: [table] };
+  const sql = renderSql(plan(emptyModel, model));
+  assert.equal(sql.includes("fillfactor = 'default'"), false, `no quoted default in ${sql}`);
+});
+
+test('a raw-SQL scan distinguishes unquoted DEFAULT, quoted default and unlocatable options', async () => {
+  const { statements } = await parseDump(
+    `ALTER TABLE public.t SET (a = DEFAULT, b = 'default', c = 5);`,
+  );
+  const statement = statements[0];
+  assert.ok(statement !== undefined, 'the statement parses');
+  const node = statement.result.stmts?.[0]?.stmt;
+  assert.ok(node !== undefined && 'AlterTableStmt' in node, 'an ALTER TABLE parses');
+  const command = node.AlterTableStmt.cmds?.[0];
+  assert.ok(command !== undefined && 'AlterTableCmd' in command, 'the command parses');
+  const list = command.AlterTableCmd.def;
+  assert.ok(list !== undefined && 'List' in list, 'the option list parses');
+  const options = (list.List.items ?? []).map((item) => {
+    assert.ok('DefElem' in item, 'each item is a DefElem');
+    return item.DefElem;
+  });
+
+  assert.deepEqual(
+    options.map((option) => relOptionSpelling(statement.sql, option)),
+    ['reset', 'quoted-default', 'value'],
+  );
+  assert.equal(relOptionSpelling(statement.sql, { defname: 'x' }), 'unlocatable');
+  assert.equal(relOptionValueText({ FuncCall: {} }), undefined);
+  assert.equal(relOptionValueText({ Integer: { ival: 70 } }), '70');
+});
+
+test('does not create storage parameters from ALTER VIEW or ALTER MATERIALIZED VIEW SET', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE VIEW public.v AS SELECT 1;`,
+      `CREATE MATERIALIZED VIEW public.mv AS SELECT 1;`,
+      `ALTER VIEW public.v SET (fillfactor = 70);`,
+      `ALTER MATERIALIZED VIEW public.mv SET (fillfactor = 70);`,
+    ].join('\n'),
+  );
+
+  assert.equal(model.tables.length, 0);
+  assert.deepEqual(
+    diagnostics
+      .map((diagnostic) => diagnostic.message)
+      .filter((message) => message.startsWith('skipped ALTER')),
+    ['skipped ALTER VIEW public.v', 'skipped ALTER MATERIALIZED VIEW public.mv'],
+  );
+});
+
+test('keeps SET TABLESPACE outside the imported storage parameters', async () => {
+  const { table, diagnostics } = await importedTable(
+    [
+      `CREATE TABLE public.t (id integer) WITH (fillfactor = 70);`,
+      `ALTER TABLE public.t SET TABLESPACE pg_default;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(table.storageParameters, { fillfactor: '70' });
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0]!.message, /AT_SetTableSpace/);
+  assert.equal(diagnostics[0]!.kind, 'skip');
+});
+
+// ---- Programmable objects: functions, procedures, triggers, and rules travel the model ----
+
+/** The 1-based source position of `needle` in a dump string, as the importer reports it. */
+const sourceAt = (text: string, needle: string) => {
+  const offset = text.indexOf(needle);
+  assert.ok(offset >= 0, `the dump contains ${needle}`);
+  const before = text.slice(0, offset);
+  const lineStart = before.lastIndexOf('\n') + 1;
+  return { offset, line: before.split('\n').length, column: offset - lineStart + 1 };
+};
+
+test('imports functions and procedures with normalized options, parameters, and opaque bodies', async () => {
+  const dump = [
+    `CREATE FUNCTION app.add(a integer, b integer DEFAULT (1 + 2)) RETURNS integer LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER PARALLEL SAFE COST 50 SET search_path TO app, public AS $$ SELECT a + b $$;`,
+    `CREATE PROCEDURE app.touch(INOUT row_id bigint) LANGUAGE plpgsql AS 'BEGIN row_id := row_id + 1; END;';`,
+    `CREATE FUNCTION app.pairs() RETURNS TABLE (left integer, right text) LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+    `CREATE FUNCTION app.textual(label text, at date, payload public.custom) RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+    `CREATE FUNCTION app.c_func() RETURNS integer AS 'obj_file', 'link_symbol' LANGUAGE c;`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines, [
+    {
+      schema: 'app',
+      name: 'add',
+      args: ['pg_catalog.int4', 'pg_catalog.int4'],
+      kind: 'function',
+      parameters: [
+        { mode: 'in', name: 'a', type: 'integer' },
+        { mode: 'in', name: 'b', type: 'integer', default: '(1 + 2)' },
+      ],
+      body: '$$ SELECT a + b $$',
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'immutable',
+      strict: true,
+      security: 'definer',
+      parallel: 'safe',
+      cost: 50,
+      set: { search_path: 'app, public' },
+      returnType: 'integer',
+    },
+    {
+      schema: 'app',
+      name: 'c_func',
+      args: [],
+      kind: 'function',
+      body: "'obj_file','link_symbol'",
+      bodyKind: 'as',
+      language: 'c',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+    },
+    {
+      schema: 'app',
+      name: 'pairs',
+      args: [],
+      kind: 'function',
+      parameters: [
+        { mode: 'table', name: 'left', type: 'integer' },
+        { mode: 'table', name: 'right', type: 'text' },
+      ],
+      body: "$$SELECT 1, 'x'$$",
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'TABLE(left integer,right text)',
+    },
+    {
+      schema: 'app',
+      name: 'textual',
+      args: ['pg_catalog.text', 'pg_catalog.date', 'public.custom'],
+      kind: 'function',
+      parameters: [
+        { mode: 'in', name: 'label', type: 'text' },
+        { mode: 'in', name: 'at', type: 'date' },
+        { mode: 'in', name: 'payload', type: 'public.custom' },
+      ],
+      body: '$$SELECT 1$$',
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+    },
+    {
+      schema: 'app',
+      name: 'touch',
+      args: ['pg_catalog.int8'],
+      kind: 'procedure',
+      parameters: [{ mode: 'inout', name: 'row_id', type: 'bigint' }],
+      body: "'BEGIN row_id := row_id + 1; END;'",
+      bodyKind: 'as',
+      language: 'plpgsql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+    },
+  ]);
+});
+
+test('normalizes stated default routine options away and keeps explicit replace', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE OR REPLACE FUNCTION app.normalized() RETURNS integer LANGUAGE sql COST 100 AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.kept() RETURNS integer LANGUAGE sql COST 7 AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.setof() RETURNS SETOF integer LANGUAGE sql ROWS 1000 AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.setof_rows() RETURNS SETOF integer LANGUAGE sql ROWS 5 AS $$SELECT 1$$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  const routine = (name: string) => {
+    const found = byName.get(name);
+    assert.ok(found, `the ${name} routine imports`);
+    return found;
+  };
+  assert.equal(routine('normalized').replace, true);
+  assert.equal('cost' in routine('normalized'), false);
+  assert.equal(routine('kept').cost, 7);
+  assert.equal('rows' in routine('setof'), false);
+  assert.equal(routine('setof_rows').rows, 5);
+  assert.deepEqual(
+    ['normalized', 'kept', 'setof', 'setof_rows'].map((name) => routine(name).volatility),
+    ['volatile', 'volatile', 'volatile', 'volatile'],
+  );
+});
+
+test('keeps SETOF in the return type and leaves RETURNS TABLE as written', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.rows() RETURNS SETOF integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `CREATE FUNCTION app.pairs() RETURNS TABLE (left integer, right text) LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+      `CREATE FUNCTION app.table_named() RETURNS SETOF TABLE_AUDIT LANGUAGE sql AS $$SELECT 1$$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  assert.equal(byName.get('rows')?.returnType, 'SETOF integer');
+  assert.equal(byName.get('pairs')?.returnType, 'TABLE(left integer,right text)');
+  assert.equal(byName.get('table_named')?.returnType, 'SETOF TABLE_AUDIT');
+});
+
+test('skips a WINDOW function by name, as the catalog read excludes it', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.win() RETURNS integer LANGUAGE sql WINDOW AS $$ SELECT 1 $$;`,
+      `CREATE FUNCTION app.plain() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(
+    (model.routines ?? []).map((routine) => routine.name),
+    ['plain'],
+  );
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.win()',
+      message: 'skipped window function app.win()',
+    },
+  ]);
+});
+
+test('imports table-targeted triggers and DO INSTEAD NOTHING rules with their comments', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer, name text);`,
+      `CREATE TRIGGER audit AFTER INSERT OR UPDATE OF name ON app.t FOR EACH ROW WHEN (NEW.name IS NOT NULL) EXECUTE FUNCTION app.add();`,
+      `CREATE RULE no_delete AS ON DELETE TO app.t DO INSTEAD NOTHING;`,
+      `CREATE RULE also_nothing AS ON UPDATE TO app.t DO ALSO NOTHING;`,
+      `CREATE RULE instead_nothing AS ON INSERT TO app.t WHERE (NEW.id > 0) DO INSTEAD NOTHING;`,
+      `COMMENT ON TRIGGER audit ON app.t IS 'audits';`,
+      `COMMENT ON RULE no_delete ON app.t IS 'no deletes';`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t.also_nothing',
+      message:
+        'skipped CREATE RULE app.t.also_nothing with no action that is not INSTEAD (PostgreSQL discards it)',
+    },
+  ]);
+  assert.deepEqual(model.triggers, [
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'audit',
+      timing: 'after',
+      events: ['insert', 'update'],
+      level: 'row',
+      function: { schema: 'app', name: 'add' },
+      columns: ['name'],
+      when: 'NEW.name IS NOT NULL',
+      comment: 'audits',
+    },
+  ]);
+  assert.deepEqual(model.rules, [
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'instead_nothing',
+      event: 'insert',
+      where: '(NEW.id > 0)',
+    },
+    {
+      table: { schema: 'app', name: 't' },
+      name: 'no_delete',
+      event: 'delete',
+      comment: 'no deletes',
+    },
+  ]);
+});
+
+test('canonicalizes trigger events to pg_get_triggerdef order', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer, name text);`,
+      `CREATE TRIGGER reordered BEFORE UPDATE OR INSERT OR DELETE ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
+      `CREATE TRIGGER declared AFTER DELETE OR UPDATE OF name ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const events = new Map((model.triggers ?? []).map((trigger) => [trigger.name, trigger.events]));
+  assert.deepEqual(events.get('reordered'), ['insert', 'delete', 'update']);
+  assert.deepEqual(events.get('declared'), ['delete', 'update']);
+});
+
+test('skips a rule with no action that is not INSTEAD, as PostgreSQL discards it', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `CREATE RULE also_nothing AS ON INSERT TO app.t DO ALSO NOTHING;`,
+      `CREATE RULE bare_nothing AS ON UPDATE TO app.t DO NOTHING;`,
+      `CREATE RULE instead_nothing AS ON DELETE TO app.t DO INSTEAD NOTHING;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(
+    (model.rules ?? []).map((rule) => rule.name),
+    ['instead_nothing'],
+  );
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t.also_nothing',
+      message:
+        'skipped CREATE RULE app.t.also_nothing with no action that is not INSTEAD (PostgreSQL discards it)',
+    },
+    {
+      kind: 'skip',
+      code: 'unsupported-statement',
+      object: 'app.t.bare_nothing',
+      message:
+        'skipped CREATE RULE app.t.bare_nothing with no action that is not INSTEAD (PostgreSQL discards it)',
+    },
+  ]);
+});
+
+test('refuses unmodeled routine, trigger, and rule forms by name and keeps them unrenderable', async () => {
+  const dump = [
+    `CREATE FUNCTION app.transform(a integer) RETURNS integer LANGUAGE sql TRANSFORM FOR TYPE integer AS $$SELECT a$$;`,
+    `CREATE FUNCTION app.standard(a integer) RETURNS integer LANGUAGE sql RETURN a;`,
+    `CREATE TABLE app.t (id integer);`,
+    `CREATE RULE guard AS ON INSERT TO app.t DO INSTEAD (INSERT INTO app.t VALUES (1));`,
+    `CREATE TRIGGER instead_trg INSTEAD OF INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.transform();`,
+    `CREATE TRIGGER args_trg AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.transform(1);`,
+  ].join('\n');
+
+  const { model, diagnostics } = await importDump(dump);
+
+  const transformDetail =
+    'option transform on app.transform(pg_catalog.int4) is not represented yet; the routine is marked unsupported';
+  const standardDetail =
+    'SQL-standard body on app.standard(pg_catalog.int4) is not represented yet; the routine is marked unsupported';
+  const ruleDetail =
+    'actions on rule app.t.guard are not represented yet; the rule is marked unsupported';
+  const triggerDetail =
+    'INSTEAD OF trigger app.t.instead_trg is not represented yet; the trigger is marked unsupported';
+  const argsDetail =
+    'trigger arguments on app.t.args_trg are not represented yet; the trigger is marked unsupported';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.transform(pg_catalog.int4)',
+      message: transformDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.standard(pg_catalog.int4)',
+      message: standardDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.t.guard',
+      message: ruleDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.t.instead_trg',
+      message: triggerDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.t.args_trg',
+      message: argsDetail,
+    },
+  ]);
+
+  const routine = (name: string) => {
+    const found = model.routines?.find((candidate) => candidate.name === name);
+    assert.ok(found, `the ${name} routine imports`);
+    return found;
+  };
+  assert.deepEqual(
+    routine('transform').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'option', detail: transformDetail }],
+  );
+  assert.deepEqual(
+    routine('transform').unsupportedForms?.[0]?.position,
+    sourceAt(dump, 'TRANSFORM'),
+  );
+  assert.deepEqual(
+    routine('standard').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'sql_body', detail: standardDetail }],
+  );
+  assert.deepEqual(
+    model.rules?.[0]?.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'rule-action', detail: ruleDetail }],
+  );
+  const trigger = (name: string) => {
+    const found = model.triggers?.find((candidate) => candidate.name === name);
+    assert.ok(found, `the ${name} trigger imports`);
+    return found;
+  };
+  assert.deepEqual(
+    trigger('instead_trg').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'instead-of', detail: triggerDetail }],
+  );
+  assert.deepEqual(
+    trigger('args_trg').unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'arguments', detail: argsDetail }],
+  );
+});
+
+test('refuses a rule whose target relation is not a modeled table', async () => {
+  const dump = [
+    `CREATE VIEW app.v AS SELECT 1;`,
+    `CREATE RULE on_view AS ON INSERT TO app.v DO INSTEAD NOTHING;`,
+  ].join('\n');
+  const { model, diagnostics } = await importDump(dump);
+
+  const detail = 'rule app.v.on_view targets view app.v, which is not a modeled table';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    { kind: 'flag', code: 'unsupported-attribute', object: 'app.v.on_view', message: detail },
+  ]);
+  assert.deepEqual(
+    model.rules?.[0]?.unsupportedForms?.map(({ form, detail: refused }) => ({ form, refused })),
+    [{ form: 'view-target', refused: detail }],
+  );
+});
+
+test('normalizes routine privileges to the one privilege a routine has', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.all_priv() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT ALL ON FUNCTION app.all_priv() TO app_user;`,
+      `CREATE FUNCTION app.explicit() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT EXECUTE ON FUNCTION app.explicit() TO app_user;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  assert.deepEqual(byName.get('all_priv')?.privileges, [
+    { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+  ]);
+  assert.deepEqual(byName.get('all_priv')?.privileges, byName.get('explicit')?.privileges);
+});
+
+test('an owner EXECUTE revoke is carried as a marker like PUBLIC’s', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `ALTER FUNCTION app.f() OWNER TO app;`,
+      `REVOKE ALL ON FUNCTION app.f() FROM PUBLIC;`,
+      `REVOKE ALL ON FUNCTION app.f() FROM app;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+    { grantee: 'app', privileges: ['execute'], action: 'revoke' },
+  ]);
+});
+
+test('applies routine comments, owners, grants, and explicit PUBLIC revokes', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE TABLE app.t (id integer);`,
+      `CREATE FUNCTION app.f(a integer) RETURNS integer LANGUAGE sql AS $$SELECT a$$;`,
+      `COMMENT ON FUNCTION app.f(integer) IS 'ef';`,
+      `ALTER FUNCTION app.f(integer) OWNER TO app;`,
+      `GRANT EXECUTE ON FUNCTION app.f(integer) TO app_user;`,
+      `REVOKE ALL ON FUNCTION app.f(integer) FROM PUBLIC;`,
+      `CREATE FUNCTION app.gone() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `DROP FUNCTION app.gone();`,
+      `CREATE TRIGGER trg AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();`,
+      `COMMENT ON TRIGGER trg ON app.t IS 'tee';`,
+      `DROP TRIGGER trg ON app.t;`,
+      `CREATE RULE r AS ON INSERT TO app.t DO INSTEAD NOTHING;`,
+      `COMMENT ON RULE r ON app.t IS 'ar';`,
+      `DROP RULE r ON app.t;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines, [
+    {
+      schema: 'app',
+      name: 'f',
+      args: ['pg_catalog.int4'],
+      kind: 'function',
+      parameters: [{ mode: 'in', name: 'a', type: 'integer' }],
+      body: '$$SELECT a$$',
+      bodyKind: 'as',
+      language: 'sql',
+      volatility: 'volatile',
+      strict: false,
+      security: 'invoker',
+      parallel: 'unsafe',
+      returnType: 'integer',
+      owner: 'app',
+      privileges: [
+        { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+        { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+      ],
+      comment: 'ef',
+    },
+  ]);
+  // The dropped trigger and rule leave no array behind.
+  assert.equal('triggers' in model, false);
+  assert.equal('rules' in model, false);
+});
+
+test('a grant after a PUBLIC revoke cancels the revoke marker', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO PUBLIC;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'grant' },
+  ]);
+});
+
+test('a PUBLIC revoke after a PUBLIC grant keeps the revoke marker', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO PUBLIC;`,
+      `REVOKE EXECUTE ON FUNCTION app.f() FROM PUBLIC;`,
+    ].join('\n'),
+  );
+
+  // The explicit grant is gone and PUBLIC's implicit EXECUTE is revoked: only the marker
+  // can reproduce the final state.
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(model.routines?.[0]?.privileges, [
+    { grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' },
+  ]);
+});
+
+test('a later CREATE OR REPLACE keeps metadata set on the replaced routine', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `COMMENT ON FUNCTION app.f() IS 'kept';`,
+      `ALTER FUNCTION app.f() OWNER TO app;`,
+      `GRANT EXECUTE ON FUNCTION app.f() TO app_user;`,
+      `CREATE OR REPLACE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$SELECT 2$$;`,
+    ].join('\n'),
+  );
+
+  assert.deepEqual(diagnostics, []);
+  const found = model.routines?.[0];
+  assert.equal(found?.body, '$$SELECT 2$$');
+  assert.equal(found?.comment, 'kept');
+  assert.equal(found?.owner, 'app');
+  assert.deepEqual(found?.privileges, [
+    { grantee: 'app_user', privileges: ['execute'], action: 'grant' },
+  ]);
+});
+
+test('refuses OR REPLACE that renames an input argument or changes OUT names', async () => {
+  const { model, diagnostics } = await importDump(
+    [
+      `CREATE FUNCTION app.renamed(first integer) RETURNS integer LANGUAGE sql AS $$SELECT first$$;`,
+      `CREATE OR REPLACE FUNCTION app.renamed(second integer) RETURNS integer LANGUAGE sql AS $$SELECT second$$;`,
+      `CREATE FUNCTION app.outs(OUT a integer, OUT b text) RETURNS record LANGUAGE sql AS $$SELECT 1, 'x'$$;`,
+      `CREATE OR REPLACE FUNCTION app.outs(OUT c integer, OUT d text) RETURNS record LANGUAGE sql AS $$SELECT 2, 'y'$$;`,
+      `CREATE FUNCTION app.allowed(integer) RETURNS integer LANGUAGE sql AS $$SELECT 1$$;`,
+      `CREATE OR REPLACE FUNCTION app.allowed(value integer) RETURNS integer LANGUAGE sql AS $$SELECT value$$;`,
+    ].join('\n'),
+  );
+
+  const renameDetail =
+    'CREATE OR REPLACE FUNCTION app.renamed(pg_catalog.int4) cannot rename input argument "first" to "second"; the routine is marked unsupported';
+  const outDetail =
+    'CREATE OR REPLACE FUNCTION app.outs() cannot change OUT parameter names; the routine is marked unsupported';
+  assert.deepEqual(diagnostics.map(describeDiagnostic), [
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.renamed(pg_catalog.int4)',
+      message: renameDetail,
+    },
+    {
+      kind: 'flag',
+      code: 'unsupported-attribute',
+      object: 'app.outs()',
+      message: outDetail,
+    },
+  ]);
+
+  const byName = new Map((model.routines ?? []).map((routine) => [routine.name, routine]));
+  assert.deepEqual(
+    byName.get('renamed')?.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'argument-rename', detail: renameDetail }],
+  );
+  assert.deepEqual(
+    byName.get('outs')?.unsupportedForms?.map(({ form, detail }) => ({ form, detail })),
+    [{ form: 'out-name-change', detail: outDetail }],
+  );
+  // The refused definition still wins (last definition), and a legal name addition is no refusal.
+  assert.deepEqual(
+    byName.get('outs')?.parameters?.map((parameter) => parameter.name),
+    ['c', 'd'],
+  );
+  assert.equal(byName.get('allowed')?.unsupportedForms, undefined);
+  assert.deepEqual(byName.get('allowed')?.parameters, [
+    { mode: 'in', name: 'value', type: 'integer' },
+  ]);
 });

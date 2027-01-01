@@ -1,12 +1,14 @@
-8 steps in one transaction:
- 1. create-schema    app
- 2. create-sequence  public.bad_cache
- 3. create-sequence  public.bad_increment
- 4. create-sequence  public.bad_range
- 5. create-sequence  public.bad_two
- 6. create-table     app.bad_identity
- 7. alter-sequence   public.kept_seq: max value 1000 → 100
- 8. add-identity     app.bad_identity.id
+10 steps in one transaction:
+  1. create-schema    app
+  2. create-sequence  public.bad_cache
+  3. create-sequence  public.bad_increment
+  4. create-sequence  public.bad_range
+  5. create-sequence  public.bad_two
+  6. drop-column      public.rewrite.derived integer generated AS (id + 2) STORED
+  7. create-table     app.bad_identity
+  8. add-column       public.rewrite.derived integer generated AS (id + 2) STORED
+  9. alter-sequence   public.kept_seq: max value 1000 → 100
+ 10. add-identity     app.bad_identity.id
 
 Hazards:
   step 2 cache-nonpositive public.bad_cache: CACHE 0 — PostgreSQL rejects this at apply (CACHE (0) must be greater than zero).
@@ -14,8 +16,9 @@ Hazards:
   step 4 bound-out-of-type-range public.bad_range: MAXVALUE 9999999999 is out of range for sequence data type integer — PostgreSQL rejects this at apply.
   step 5 bounds-inverted public.bad_two: MINVALUE 200 must be less than MAXVALUE 100 — PostgreSQL rejects this at apply.
   step 5 start-out-of-bounds public.bad_two: START 200 is greater than MAXVALUE 100 — PostgreSQL rejects this at apply.
-  step 7 bound-tightened public.kept_seq: max value 1000 → 100 — may fail at apply; PostgreSQL cross-checks the sequence's current value against the tightened bound, and sequence state is not modeled.
-  step 8 cache-nonpositive app.bad_identity.id: CACHE 0 — PostgreSQL rejects this at apply (CACHE (0) must be greater than zero).
+  step 6 generated-column-rewrite public.rewrite.derived: generated column public.rewrite.derived is dropped and re-added — the rewrite loses its stored rows.
+  step 9 bound-tightened public.kept_seq: max value 1000 → 100 — may fail at apply; PostgreSQL cross-checks the sequence's current value against the tightened bound, and sequence state is not modeled.
+  step 10 cache-nonpositive app.bad_identity.id: CACHE 0 — PostgreSQL rejects this at apply (CACHE (0) must be greater than zero).
 
 BEGIN;
 CREATE SCHEMA IF NOT EXISTS app;
@@ -23,9 +26,11 @@ CREATE SEQUENCE public.bad_cache AS bigint INCREMENT BY 1 MINVALUE 1 MAXVALUE 92
 CREATE SEQUENCE public.bad_increment AS bigint INCREMENT BY 0 MINVALUE -9223372036854775808 MAXVALUE -1 START WITH -1 CACHE 1 NO CYCLE;
 CREATE SEQUENCE public.bad_range AS integer INCREMENT BY 1 MINVALUE 1 MAXVALUE 9999999999 START WITH 1 CACHE 1 NO CYCLE;
 CREATE SEQUENCE public.bad_two AS bigint INCREMENT BY 1 MINVALUE 200 MAXVALUE 100 START WITH 200 CACHE 1 NO CYCLE;
+ALTER TABLE public.rewrite DROP COLUMN derived;
 CREATE TABLE app.bad_identity (
     id integer NOT NULL
 );
+ALTER TABLE public.rewrite ADD COLUMN derived integer GENERATED ALWAYS AS (id + 2) STORED;
 ALTER SEQUENCE public.kept_seq MAXVALUE 100;
 ALTER TABLE app.bad_identity ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY ( INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 0 NO CYCLE );
 COMMIT;

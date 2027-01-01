@@ -10,3 +10,8 @@ CREATE SEQUENCE public.kept_seq
     MAXVALUE 1000
     CACHE 1
     NO CYCLE;
+
+CREATE TABLE public.rewrite (
+    id integer NOT NULL,
+    derived integer GENERATED ALWAYS AS (id + 1) STORED
+);

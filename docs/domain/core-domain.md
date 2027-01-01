@@ -36,7 +36,7 @@ Different users will call different parts "the core of it": the modeler lives on
 ## Hard problems (hot spots)
 
 1. **Import fidelity long tail** — real dumps carry extensions, exotic objects, and dialect corners; covering the long tail is the gate everything else waits behind.
-2. **Hazard model** — which operations rewrite or lock what, under which version, and how expand/contract sequencing avoids downtime.
+2. **Hazard model** — which operations rewrite or lock what, under which version, and how the tool annotates the expand/contract phases you perform and reports their hazards.
 3. **Object identity in diff** — deciding when two things across a baseline and a target are the same object (renames, moves, retypes) before judging what changed.
 4. **Change ordering & atomicity** — dependency order (types, tables, foreign keys, indexes), what must be split into steps, and what cannot run inside one transaction.
 5. **Version-aware semantics** — catalog shape, DDL support, and lock behavior differ across PostgreSQL majors; live work detects the server version, offline work states a target, and generation and hazard analysis answer for that version.

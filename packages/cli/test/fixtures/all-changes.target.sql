@@ -47,7 +47,7 @@ CREATE TABLE public.kept (
     added text,
     metric bigint NOT NULL DEFAULT 0,
     note text
-);
+) WITH (fillfactor = 80);
 
 CREATE TABLE public.pk_added (
     id integer NOT NULL,

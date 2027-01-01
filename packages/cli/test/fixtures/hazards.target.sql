@@ -45,3 +45,8 @@ CREATE TABLE app.bad_identity (
         CACHE 0
     )
 );
+
+CREATE TABLE public.rewrite (
+    id integer NOT NULL,
+    derived integer GENERATED ALWAYS AS (id + 2) STORED
+);

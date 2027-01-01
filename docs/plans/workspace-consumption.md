@@ -17,7 +17,7 @@
 - Diagnostic mapping: every `WorkspaceDiagnostic` code that can surface maps to one `schemamill: <message>` stderr line and exit 1, `workspace-not-found` included — the mapping ADR 0010 deferred to the first consuming command.
 - CLI pins: spawn tests for the one-path runs (stdout byte-equal to the equivalent two-dump pair), the not-found path, and the six surfacing codes; usage errors and `--help` bytes pinned beside them.
 
-**Out, named — never silent:** writing the workspace model into an existing workspace, a public writer API, snapshots, studio consumption, multi-workspace selection, and file-format versioning. Dump-only population shipped in [workspace-population.md](./workspace-population.md) ([#113](https://github.com/osama784/schemamill/issues/113)): `init --from` imports a DDL dump into a new workspace; live-database population remains deferred.
+**Out, named — never silent:** writing the workspace model into an existing workspace, a public writer API, snapshots, studio consumption, multi-workspace selection, and file-format versioning. Dump-only population shipped in [workspace-population.md](./workspace-population.md) ([#113](https://github.com/osama784/schemamill/issues/113)): `init --from` imports a DDL dump into a new workspace; live-database population shipped in [#263](https://github.com/osama784/schemamill/issues/263): `init --from-url` populates a new workspace from a PostgreSQL catalog.
 
 **Deliberately shallow for now:** resolution semantics themselves are ADR 0010's and are not re-litigated here; the surface answers the brief's three questions narrowly — the flag set above, at most one workspace side per invocation, and no side names in any output, so a workspace-backed run's stdout is byte-identical to the equivalent dump-backed run.
 
@@ -37,11 +37,12 @@
 
 Usage errors are validated before any filesystem access and emitted through commander's error machinery in the pinned shape: the `error: …` message on stderr, exit 1, empty stdout.
 
-**The failure mapping.** Six of the ten `WorkspaceDiagnostic` codes can surface; `workspace-target-not-directory`, `workspace-already-exists`, and `workspace-inside-workspace` are `init`-only, while `workspace-io` surfaces from `init` or the public writer ([#120](https://github.com/osama784/schemamill/issues/120); [workspace-writer.md](./workspace-writer.md)), which this CLI does not call. Each prints exactly one `schemamill: <message>` line on stderr — core's diagnostic verbatim — and exits 1 with empty stdout: the failure precedes any output, even when an import could otherwise have proceeded. The six, with the construction each pin uses:
+**The failure mapping.** Seven of the eleven `WorkspaceDiagnostic` codes can surface; `workspace-target-not-directory`, `workspace-already-exists`, `workspace-inside-workspace`, and `workspace-ancestor-inaccessible` are `init`-only, while `workspace-io` surfaces from `init` or the public writer ([#120](https://github.com/osama784/schemamill/issues/120); [workspace-writer.md](./workspace-writer.md)), which this CLI does not call. Each prints exactly one `schemamill: <message>` line on stderr — core's diagnostic verbatim — and exits 1 with empty stdout: the failure precedes any output, even when an import could otherwise have proceeded. The seven, with the construction each pin uses:
 
 - `workspace-not-found` — no marker up to the filesystem root; the message names the start path.
 - `workspace-marker-invalid` — `.schemamill` exists but is not a directory (a regular file pins it).
 - `workspace-inaccessible` — the marker cannot be inspected; a self-referential `.schemamill` symlink (ELOOP) pins it.
+- `workspace-ancestor-inaccessible` — `init`-only: an ancestor `.schemamill` marker cannot be inspected because of EACCES or EPERM; the CLI's `init` is its path to the surface, with no CLI spawn pin because the target stat runs first in `initWorkspace` ([#310](https://github.com/osama784/schemamill/issues/310)).
 - `workspace-model-missing` — the marker directory holds no `model.json`.
 - `workspace-model-unreadable` — `model.json` exists but cannot be read; a directory in its place (EISDIR) pins it.
 - `workspace-model-invalid` — the model file does not parse or validate as a model; corrupt JSON and an unknown field each pin it.
@@ -64,7 +65,7 @@ The nearest marker always wins — a corrupt inner marker is reported, never ski
 
 Named for the slices that own them, never silent:
 
-- **Populating the workspace model** — writing the model into an existing workspace from a dump or a live database; this slice reads the model, it never writes it. Dump-only population shipped in [workspace-population.md](./workspace-population.md) ([#113](https://github.com/osama784/schemamill/issues/113)): `init --from` imports a DDL dump into a new workspace; live-database population remains deferred.
+- **Populating the workspace model** — writing the model into an existing workspace from a dump or a live database; this slice reads the model, it never writes it. Dump-only population shipped in [workspace-population.md](./workspace-population.md) ([#113](https://github.com/osama784/schemamill/issues/113)): `init --from` imports a DDL dump into a new workspace; live-database population shipped in [#263](https://github.com/osama784/schemamill/issues/263): `init --from-url` populates a new workspace from a PostgreSQL catalog.
 - **A public writer API** — shipped in [#120](https://github.com/osama784/schemamill/issues/120) ([workspace-writer.md](./workspace-writer.md)): `writeWorkspaceModel` writes a model into an existing workspace atomically. Snapshots and studio consumption remain deferred; this CLI still only reads the model.
 - **Snapshots, studio consumption, multi-workspace handling** — each its own slice per the [workspace plan](./workspace.md) §Deferred.
 - **File-format versioning and the `docs/architecture.md` persistence sync** — still deferred by ADR 0010.

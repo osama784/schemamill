@@ -3,12 +3,22 @@ import { test } from 'node:test';
 
 import type {
   Change,
+  CheckConstraint,
   Column,
   CommentTarget,
+  ForeignKey,
   Hazard,
   Identity,
   IdentityChange,
+  Index,
   Plan,
+  Policy,
+  PrimaryKey,
+  Routine,
+  Step,
+  Table,
+  TableChange,
+  UniqueConstraint,
 } from '@schemamill/core';
 
 import { formatChanges, formatHazards, formatPlan } from './format.ts';
@@ -64,6 +74,23 @@ test('an as-written sequence bound prints without the converted mark', () => {
       '    max value 2147483647 → 100',
       '',
     ].join('\n'),
+  );
+});
+
+test('a removed default-privilege scope prints as a minus line', () => {
+  const scope = {
+    roles: ['postgres'],
+    objectType: 'table' as const,
+    kind: 'grant' as const,
+    grants: [{ grantee: 'app_user', privileges: 'ALL' as const }],
+  };
+  const changes: readonly Change[] = [
+    { kind: 'default-privileges-changed', before: [scope], after: [] },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    ['~ default privileges', '    - grant for postgres on tables: app_user: ALL', ''].join('\n'),
   );
 });
 
@@ -211,13 +238,13 @@ test('a multi-group plan names each group and numbers its steps continuously', (
       { kind: 'drop-table', table: { schema: 'public', name: 'a' } },
       {
         kind: 'drop-index-concurrently',
-        table: { schema: 'public', name: 'a' },
+        owner: { kind: 'table', table: { schema: 'public', name: 'a' } },
         index: { name: 'a_id_idx', unique: false, columns: ['id'] },
       },
       { kind: 'drop-table', table: { schema: 'public', name: 'b' } },
       {
         kind: 'create-index-concurrently',
-        table: { schema: 'public', name: 'b' },
+        owner: { kind: 'table', table: { schema: 'public', name: 'b' } },
         index: { name: 'b_id_idx', unique: false, columns: ['id'] },
       },
     ],
@@ -269,6 +296,7 @@ test('added and removed columns and added tables surface an identity column', ()
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
       },
     },
     {
@@ -404,6 +432,7 @@ test('added and removed columns print their attributes before the constraints', 
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [],
+        policies: [],
         persistence: 'unlogged',
       },
     },
@@ -432,12 +461,12 @@ test('constraint and index plan steps print the table and the constrained member
     steps: [
       {
         kind: 'drop-index',
-        table: { schema: 'public', name: 'users' },
+        owner: { kind: 'table', table: { schema: 'public', name: 'users' } },
         index: { name: 'users_email_idx', unique: false, columns: ['email'] },
       },
       {
         kind: 'drop-index-concurrently',
-        table: { schema: 'public', name: 'users' },
+        owner: { kind: 'table', table: { schema: 'public', name: 'users' } },
         index: { name: 'users_age_idx', unique: false, columns: ['age'] },
       },
       {
@@ -462,12 +491,12 @@ test('constraint and index plan steps print the table and the constrained member
       },
       {
         kind: 'create-index',
-        table: { schema: 'public', name: 'users' },
+        owner: { kind: 'table', table: { schema: 'public', name: 'users' } },
         index: { name: 'users_name_idx', unique: false, columns: ['name'] },
       },
       {
         kind: 'create-index-concurrently',
-        table: { schema: 'public', name: 'users' },
+        owner: { kind: 'table', table: { schema: 'public', name: 'users' } },
         index: { name: 'users_name_idx_v2', unique: true, columns: ['name'] },
       },
     ],
@@ -495,6 +524,92 @@ test('constraint and index plan steps print the table and the constrained member
       '    7. create-index               public.users: index users_name_idx (name)',
       '  group 4 of 4 (standalone):',
       '    8. create-index-concurrently  public.users: unique index users_name_idx_v2 (name)',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('materialized-view index change lines print the owning matview identity', () => {
+  const owner = {
+    kind: 'materialized-view' as const,
+    view: { schema: 'app', name: 'account_totals' },
+  };
+  const changes: readonly Change[] = [
+    {
+      kind: 'view-index-removed',
+      owner,
+      index: { name: 'totals_old_idx', unique: false, columns: ['id'] },
+    },
+    {
+      kind: 'view-index-added',
+      owner,
+      index: { name: 'totals_new_idx', unique: true, columns: ['email'] },
+    },
+    {
+      kind: 'view-index-changed',
+      owner,
+      before: { name: 'totals_changed_idx', unique: false, columns: ['id'] },
+      after: { name: 'totals_changed_idx', unique: true, columns: ['email'] },
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '- index app.account_totals: index totals_old_idx (id)',
+      '',
+      '+ index app.account_totals: unique index totals_new_idx (email)',
+      '',
+      '~ index app.account_totals totals_changed_idx: unique false → true, columns (id) → (email)',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('materialized-view index plan steps print the owning matview identity', () => {
+  const owner = {
+    kind: 'materialized-view' as const,
+    view: { schema: 'app', name: 'account_totals' },
+  };
+  const plan: Plan = {
+    steps: [
+      {
+        kind: 'drop-index',
+        owner,
+        index: { name: 'totals_old_idx', unique: false, columns: ['id'] },
+      },
+      {
+        kind: 'drop-index-concurrently',
+        owner,
+        index: { name: 'totals_old_c_idx', unique: false, columns: ['id'] },
+      },
+      {
+        kind: 'create-index',
+        owner,
+        index: { name: 'totals_new_idx', unique: true, columns: ['email'] },
+      },
+      {
+        kind: 'create-index-concurrently',
+        owner,
+        index: { name: 'totals_new_c_idx', unique: false, columns: ['email'] },
+      },
+    ],
+    groups: [
+      { start: 0, end: 2, transactional: true },
+      { start: 2, end: 4, transactional: false },
+    ],
+  };
+
+  assert.equal(
+    formatPlan(plan),
+    [
+      '4 steps in 2 groups:',
+      '  group 1 of 2:',
+      '    1. drop-index                 app.account_totals: index totals_old_idx (id)',
+      '    2. drop-index-concurrently    app.account_totals: index totals_old_c_idx (id)',
+      '  group 2 of 2 (standalone):',
+      '    3. create-index               app.account_totals: unique index totals_new_idx (email)',
+      '    4. create-index-concurrently  app.account_totals: index totals_new_c_idx (email)',
       '',
     ].join('\n'),
   );
@@ -670,6 +785,7 @@ test('added and removed tables list their constraints and indexes', () => {
         uniqueConstraints: [{ name: 'added_code_key', columns: ['code'] }],
         checkConstraints: [{ name: 'added_code_check', expression: "code <> ''" }],
         indexes: [{ name: 'added_code_idx', unique: true, columns: ['code'] }],
+        policies: [],
       },
     },
     {
@@ -682,6 +798,7 @@ test('added and removed tables list their constraints and indexes', () => {
         uniqueConstraints: [],
         checkConstraints: [],
         indexes: [{ name: 'gone_id_idx', unique: false, columns: ['id'] }],
+        policies: [],
       },
     },
   ];
@@ -699,6 +816,143 @@ test('added and removed tables list their constraints and indexes', () => {
       '- table public.gone',
       '    id integer NOT NULL',
       '    index gone_id_idx (id)',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a generated column and table storage parameters print in model payloads', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'table-added',
+      table: {
+        schema: 'public',
+        name: 'events',
+        columns: [
+          { name: 'id', type: 'integer', notNull: true },
+          {
+            name: 'derived',
+            type: 'integer',
+            notNull: false,
+            generated: { expression: 'abs(id)', stored: true },
+          },
+        ],
+        foreignKeys: [],
+        uniqueConstraints: [],
+        checkConstraints: [],
+        indexes: [],
+        policies: [],
+        storageParameters: { fillfactor: '80', autovacuum_enabled: 'false' },
+      },
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '+ table public.events',
+      '    id integer NOT NULL',
+      '    derived integer generated AS (abs(id)) STORED',
+      '    storage parameters [autovacuum_enabled = false, fillfactor = 80]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a generated field change prints both descriptor sides as compact prose', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'table-changed',
+      table: { schema: 'public', name: 'events' },
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'derived',
+          fields: [
+            {
+              field: 'generated',
+              before: undefined,
+              after: { expression: 'abs(id)', stored: true },
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ table public.events',
+      '    ~ column derived: generated (none) → AS (abs(id)) STORED',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a storage-parameter change prints sorted maps on both sides', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'table-changed',
+      table: { schema: 'public', name: 'events' },
+      changes: [
+        {
+          kind: 'storage-parameters-changed',
+          before: { fillfactor: '70', parallel_workers: '2' },
+          after: { fillfactor: '80' },
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ table public.events',
+      '    storage parameters [fillfactor = 70, parallel_workers = 2] → [fillfactor = 80]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('an alter-storage-parameters step prints its sorted set and reset keys', () => {
+  const steps: readonly Step[] = [
+    {
+      kind: 'alter-storage-parameters',
+      table: { schema: 'public', name: 'events' },
+      set: { fillfactor: '80', autovacuum_enabled: 'false' },
+      reset: ['parallel_workers'],
+    },
+  ];
+  const plan = {
+    steps,
+    groups: [{ start: 0, end: 1, transactional: true }],
+    hazards: [],
+  } as Plan;
+  assert.equal(
+    formatPlan(plan),
+    [
+      '1 step in one transaction:',
+      ' 1. alter-storage-parameters  public.events: storage parameters set [autovacuum_enabled = false, fillfactor = 80] reset [parallel_workers]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a generated-column-rewrite hazard names the column and the stored-row loss', () => {
+  assert.equal(
+    formatHazards([
+      {
+        kind: 'generated-column-rewrite',
+        step: 0,
+        entity: {
+          kind: 'generated-column',
+          table: { schema: 'public', name: 'events' },
+          column: 'derived',
+        },
+      },
+    ]),
+    [
+      'Hazards:',
+      '  step 1 generated-column-rewrite public.events.derived: generated column public.events.derived is dropped and re-added — the rewrite loses its stored rows.',
       '',
     ].join('\n'),
   );
@@ -966,6 +1220,42 @@ test('a table-rewrite hazard labels the table and states the certain cost in bot
   );
 });
 
+test('a render-refusal hazard names both colliding claims and the guard scope', () => {
+  const hazards: readonly Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'name-collision',
+        scope: 'index',
+        schema: 'public',
+        names: ['shared_idx', 'shared_idx'],
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: {
+        kind: 'name-collision',
+        scope: 'constraint',
+        schema: 'public',
+        table: 't',
+        names: ['t_a_key', 't_a_key'],
+      },
+    },
+  ];
+
+  assert.equal(
+    formatHazards(hazards),
+    [
+      'Hazards:',
+      '  step 2 render-refusal public: index names "shared_idx" and "shared_idx" would share a schema-wide name — PostgreSQL rejects this at apply; rendering refuses this plan.',
+      '  step 1 render-refusal public.t: constraint names "t_a_key" and "t_a_key" would share a table-scoped name — PostgreSQL rejects this at apply; rendering refuses this plan.',
+      '',
+    ].join('\n'),
+  );
+});
+
 test('view additions and removals print as a view line', () => {
   const changes: readonly Change[] = [
     {
@@ -1011,6 +1301,47 @@ test('a changed view appends its differing fields in the diff order', () => {
       '    materialized false → true',
       '    definition SELECT 1 → SELECT 2',
       '    checkOption (none) → local',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('a view output-column change names the incompatible column and falls back without one', () => {
+  const changes: readonly Change[] = [
+    {
+      kind: 'view-changed',
+      view: { schema: 'public', name: 'v' },
+      changes: [
+        {
+          field: 'columns',
+          before: [
+            { name: 'a', type: 'integer' },
+            { name: 'b', type: 'text' },
+          ],
+          after: [
+            { name: 'x', type: 'integer' },
+            { name: 'b', type: 'text' },
+          ],
+          column: 'a',
+          reason: 'renamed to x',
+        },
+        {
+          field: 'columns',
+          before: [{ name: 'p', type: '' }],
+          after: [{ name: 'q', type: '' }],
+        },
+      ],
+      before: { schema: 'public', name: 'v', materialized: false, definition: 'SELECT 1' },
+      after: { schema: 'public', name: 'v', materialized: false, definition: 'SELECT 1' },
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ view public.v',
+      '    columns a integer, b text → x integer, b text (incompatible: a renamed to x)',
+      '    columns p → q',
       '',
     ].join('\n'),
   );
@@ -1130,6 +1461,24 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
   ['table public.users', { kind: 'table', table: users }],
   ['column public.users.email', { kind: 'column', table: users, column: 'email' }],
   [
+    'sequence public.users_id_seq',
+    {
+      kind: 'identity-sequence',
+      table: users,
+      column: 'id',
+      sequenceName: { schema: 'public', name: 'users_id_seq' },
+    },
+  ],
+  ['identity column public.users.id', { kind: 'identity-sequence', table: users, column: 'id' }],
+  [
+    'not-null constraint public.users.email',
+    {
+      kind: 'not-null',
+      table: users,
+      column: { name: 'email', type: 'text', notNull: true },
+    },
+  ],
+  [
     'sequence public.invoice_seq',
     { kind: 'sequence', sequence: { schema: 'public', name: 'invoice_seq' } },
   ],
@@ -1140,6 +1489,14 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
   [
     'materialized view public.account_totals',
     { kind: 'view', view: { schema: 'public', name: 'account_totals' }, materialized: true },
+  ],
+  [
+    'column public.active_accounts.email',
+    {
+      kind: 'view-column',
+      view: { schema: 'public', name: 'active_accounts' },
+      column: 'email',
+    },
   ],
   ['extension uuid-ossp', { kind: 'extension', extension: { name: 'uuid-ossp' } }],
   [
@@ -1187,6 +1544,14 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
     },
   ],
   [
+    'exclusion constraint public.users (email WITH =)',
+    {
+      kind: 'exclusion-constraint',
+      table: users,
+      exclusionConstraint: { elements: 'email WITH =' },
+    },
+  ],
+  [
     'foreign key public.users (team_id) → public.teams',
     {
       kind: 'foreign-key',
@@ -1198,6 +1563,19 @@ const COMMENT_TARGETS: readonly (readonly [string, CommentTarget])[] = [
       },
     },
   ],
+  [
+    'function public.f(integer)',
+    {
+      kind: 'routine',
+      routine: { schema: 'public', name: 'f', args: ['integer'], kind: 'function' },
+    },
+  ],
+  [
+    'procedure public.p()',
+    { kind: 'routine', routine: { schema: 'public', name: 'p', args: [], kind: 'procedure' } },
+  ],
+  ['trigger public.users.tg', { kind: 'trigger', trigger: { table: users, name: 'tg' } }],
+  ['rule public.users.r', { kind: 'rule', rule: { table: users, name: 'r' } }],
 ];
 
 /** One `comment-changed` change, omitting the absent sides so `(none)` can print. */
@@ -1336,4 +1714,965 @@ test('schema plan steps print the bare schema name', () => {
       '',
     ].join('\n'),
   );
+});
+
+/**
+ * The empty-string policy: `''` prints as `""`, while `(none)` or a missing token stands only
+ * for `undefined`. Optional sites are probed over absent / `''` / ordinary; required-string sites
+ * (column type, identity components) over ordinary / `''`, since they have no absent state.
+ * The reader rejects empty names, so name/identity coverage is defensive; type/default are the
+ * reader-reachable sites (#228). Ordinary and absent renderings are pinned so they cannot drift.
+ */
+const aTable = (overrides: Partial<Table> = {}): Table => ({
+  schema: 'public',
+  name: 't',
+  columns: [],
+  foreignKeys: [],
+  uniqueConstraints: [],
+  checkConstraints: [],
+  indexes: [],
+  policies: [],
+  ...overrides,
+});
+
+const aPlan = (step: Step): Plan => ({
+  steps: [step],
+  groups: [{ start: 0, end: 1, transactional: true }],
+});
+
+const anIndex = (name: string | undefined): Index => ({
+  unique: false,
+  columns: ['email'],
+  ...(name === undefined ? {} : { name }),
+});
+
+test('an empty column type prints as "" in a diff and a plan; an ordinary type is unchanged', () => {
+  const cases: readonly (readonly [string, string, string])[] = [
+    ['ordinary', 'integer', 'id integer'],
+    ['empty', '', 'id ""'],
+  ];
+  for (const [label, type, rendered] of cases) {
+    const column: Column = { name: 'id', type, notNull: false };
+    assert.equal(
+      formatChanges([{ kind: 'table-added', table: aTable({ columns: [column] }) }]),
+      ['+ table public.t', `    ${rendered}`, ''].join('\n'),
+      `column type / ${label} (diff)`,
+    );
+    assert.equal(
+      formatPlan(aPlan({ kind: 'add-column', table: { schema: 'public', name: 't' }, column })),
+      ['1 step in one transaction:', ` 1. add-column  public.t.${rendered}`, ''].join('\n'),
+      `column type / ${label} (plan)`,
+    );
+  }
+});
+
+test('an empty column default prints as DEFAULT ""; an absent default omits the clause', () => {
+  const cases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'id integer'],
+    ['empty', '', 'id integer DEFAULT ""'],
+    ['ordinary', '0', 'id integer DEFAULT 0'],
+  ];
+  for (const [label, defaultText, rendered] of cases) {
+    const column: Column = {
+      name: 'id',
+      type: 'integer',
+      notNull: false,
+      ...(defaultText === undefined ? {} : { default: defaultText }),
+    };
+    assert.equal(
+      formatChanges([{ kind: 'table-added', table: aTable({ columns: [column] }) }]),
+      ['+ table public.t', `    ${rendered}`, ''].join('\n'),
+      `column default / ${label} (diff)`,
+    );
+    assert.equal(
+      formatPlan(aPlan({ kind: 'add-column', table: { schema: 'public', name: 't' }, column })),
+      ['1 step in one transaction:', ` 1. add-column  public.t.${rendered}`, ''].join('\n'),
+      `column default / ${label} (plan)`,
+    );
+  }
+});
+
+test('an empty changed column type prints as "" on each side', () => {
+  const cases: readonly (readonly [string, string, string, string])[] = [
+    ['ordinary', 'integer', 'bigint', 'type integer → bigint'],
+    ['empty before', '', 'bigint', 'type "" → bigint'],
+    ['empty after', 'integer', '', 'type integer → ""'],
+    ['both empty', '', '', 'type "" → ""'],
+  ];
+  for (const [label, before, after, rendered] of cases) {
+    assert.equal(
+      formatChanges([
+        {
+          kind: 'table-changed',
+          table: { schema: 'public', name: 't' },
+          changes: [
+            { kind: 'column-changed', name: 'id', fields: [{ field: 'type', before, after }] },
+          ],
+        },
+      ]),
+      ['~ table public.t', `    ~ column id: ${rendered}`, ''].join('\n'),
+      `column field type / ${label} (diff)`,
+    );
+  }
+});
+
+test('an empty changed default prints as ""; an absent side prints (none)', () => {
+  const cases: readonly (readonly [string, string | undefined, string | undefined, string])[] = [
+    ['absent both', undefined, undefined, 'default (none) → (none)'],
+    ['empty before', '', undefined, 'default "" → (none)'],
+    ['empty after', undefined, '', 'default (none) → ""'],
+    ['empty vs ordinary', '', '0', 'default "" → 0'],
+    ['ordinary', '0', '1', 'default 0 → 1'],
+  ];
+  for (const [label, before, after, rendered] of cases) {
+    assert.equal(
+      formatChanges([
+        {
+          kind: 'table-changed',
+          table: { schema: 'public', name: 't' },
+          changes: [
+            {
+              kind: 'column-changed',
+              name: 'id',
+              fields: [{ field: 'default', before, after }],
+            },
+          ],
+        },
+      ]),
+      ['~ table public.t', `    ~ column id: ${rendered}`, ''].join('\n'),
+      `column field default / ${label} (diff)`,
+    );
+  }
+  assert.equal(
+    formatPlan(
+      aPlan({
+        kind: 'alter-column',
+        table: { schema: 'public', name: 't' },
+        name: 'id',
+        fields: [{ field: 'default', before: undefined, after: '' }],
+      }),
+    ),
+    ['1 step in one transaction:', ' 1. alter-column  public.t.id: default (none) → ""', ''].join(
+      '\n',
+    ),
+    'column field default / empty after (plan)',
+  );
+});
+
+test('an empty index name prints as ""; an absent name has no token', () => {
+  const cases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'index (email)'],
+    ['empty', '', 'index "" (email)'],
+    ['ordinary', 'idx_t_email', 'index idx_t_email (email)'],
+  ];
+  for (const [label, name, rendered] of cases) {
+    assert.equal(
+      formatChanges([
+        {
+          kind: 'table-changed',
+          table: { schema: 'public', name: 't' },
+          changes: [{ kind: 'index-added', index: anIndex(name) }],
+        },
+      ]),
+      ['~ table public.t', `    + ${rendered}`, ''].join('\n'),
+      `index name / ${label} (diff)`,
+    );
+    assert.equal(
+      formatPlan(
+        aPlan({
+          kind: 'create-index',
+          owner: { kind: 'table', table: { schema: 'public', name: 't' } },
+          index: anIndex(name),
+        }),
+      ),
+      ['1 step in one transaction:', ` 1. create-index  public.t: ${rendered}`, ''].join('\n'),
+      `index name / ${label} (plan)`,
+    );
+  }
+  assert.equal(
+    formatChanges([
+      {
+        kind: 'table-changed',
+        table: { schema: 'public', name: 't' },
+        changes: [{ kind: 'index-added', index: { ...anIndex(''), unique: true } }],
+      },
+    ]),
+    ['~ table public.t', '    + unique index "" (email)', ''].join('\n'),
+    'unique index name / empty',
+  );
+});
+
+test('an empty constraint name prints as ""; an absent name has no token', () => {
+  const primaryKeyCases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'primary key (id)'],
+    ['empty', '', 'primary key "" (id)'],
+    ['ordinary', 't_pkey', 'primary key t_pkey (id)'],
+  ];
+  for (const [label, name, rendered] of primaryKeyCases) {
+    const primaryKey: PrimaryKey = { columns: ['id'], ...(name === undefined ? {} : { name }) };
+    assert.equal(
+      formatChanges([{ kind: 'table-added', table: aTable({ primaryKey }) }]),
+      ['+ table public.t', `    ${rendered}`, ''].join('\n'),
+      `primary key name / ${label}`,
+    );
+  }
+
+  const foreignKeyCases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'foreign key (parent_id) → public.parent (id)'],
+    ['empty', '', 'foreign key "" (parent_id) → public.parent (id)'],
+    ['ordinary', 'fk_t', 'foreign key fk_t (parent_id) → public.parent (id)'],
+  ];
+  for (const [label, name, rendered] of foreignKeyCases) {
+    const foreignKey: ForeignKey = {
+      columns: ['parent_id'],
+      referencedTable: { schema: 'public', name: 'parent' },
+      referencedColumns: ['id'],
+      ...(name === undefined ? {} : { name }),
+    };
+    assert.equal(
+      formatChanges([{ kind: 'table-added', table: aTable({ foreignKeys: [foreignKey] }) }]),
+      ['+ table public.t', `    ${rendered}`, ''].join('\n'),
+      `foreign key name / ${label}`,
+    );
+  }
+
+  const uniqueCases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'unique constraint (email)'],
+    ['empty', '', 'unique constraint "" (email)'],
+    ['ordinary', 't_email_key', 'unique constraint t_email_key (email)'],
+  ];
+  for (const [label, name, rendered] of uniqueCases) {
+    const uniqueConstraint: UniqueConstraint = {
+      columns: ['email'],
+      ...(name === undefined ? {} : { name }),
+    };
+    assert.equal(
+      formatChanges([
+        { kind: 'table-added', table: aTable({ uniqueConstraints: [uniqueConstraint] }) },
+      ]),
+      ['+ table public.t', `    ${rendered}`, ''].join('\n'),
+      `unique constraint name / ${label}`,
+    );
+  }
+
+  const checkCases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'check constraint CHECK (x > 0)'],
+    ['empty', '', 'check constraint "" CHECK (x > 0)'],
+    ['ordinary', 't_x_check', 'check constraint t_x_check CHECK (x > 0)'],
+  ];
+  for (const [label, name, rendered] of checkCases) {
+    const checkConstraint: CheckConstraint = {
+      expression: 'x > 0',
+      ...(name === undefined ? {} : { name }),
+    };
+    assert.equal(
+      formatChanges([
+        { kind: 'table-added', table: aTable({ checkConstraints: [checkConstraint] }) },
+      ]),
+      ['+ table public.t', `    ${rendered}`, ''].join('\n'),
+      `check constraint name / ${label}`,
+    );
+  }
+});
+
+test('an empty comment-target index name prints as ""; an absent name has no suffix', () => {
+  const cases: readonly (readonly [string, string | undefined, string])[] = [
+    ['absent', undefined, 'index public.t (email)'],
+    ['empty', '', 'index public.t (email) — ""'],
+    ['ordinary', 'idx_t_email', 'index public.t (email) — idx_t_email'],
+  ];
+  for (const [label, name, rendered] of cases) {
+    const target: CommentTarget = {
+      kind: 'index',
+      table: { schema: 'public', name: 't' },
+      index: anIndex(name),
+    };
+    assert.equal(
+      formatChanges([{ kind: 'comment-changed', target, after: 'hello' }]),
+      `+ comment on ${rendered}: (none) → "hello"\n`,
+      `comment target index name / ${label} (diff)`,
+    );
+    assert.equal(
+      formatPlan(aPlan({ kind: 'comment', target, text: 'hello' })),
+      ['1 step in one transaction:', ` 1. comment  ${rendered}: "hello"`, ''].join('\n'),
+      `comment target index name / ${label} (plan)`,
+    );
+  }
+});
+
+test('empty identity components print as "" instead of a bare separator', () => {
+  const cases: readonly (readonly [string, string, string, string])[] = [
+    ['ordinary', 'public', 'users', 'public.users'],
+    ['empty schema', '', 'users', '"".users'],
+    ['empty name', 'public', '', 'public.""'],
+    ['both empty', '', '', '"".""'],
+  ];
+  for (const [label, schema, name, rendered] of cases) {
+    assert.equal(
+      formatChanges([{ kind: 'table-added', table: aTable({ schema, name }) }]),
+      `+ table ${rendered}\n`,
+      `identity / ${label}`,
+    );
+  }
+});
+
+test('index lines carry expression elements, INCLUDE, and the partial WHERE', () => {
+  const entry: Index = {
+    name: 't_idx',
+    unique: false,
+    columns: ['a', { expression: 'lower(b)' }],
+    include: ['c'],
+    where: 'a > 0',
+  };
+  const table = { schema: 'public', name: 't' };
+
+  assert.equal(
+    formatChanges([
+      {
+        kind: 'table-changed',
+        table,
+        changes: [{ kind: 'index-added', index: entry }],
+      },
+    ]),
+    ['~ table public.t', '    + index t_idx (a, lower(b)) INCLUDE (c) WHERE a > 0', ''].join('\n'),
+  );
+  assert.equal(
+    formatPlan(
+      aPlan({
+        kind: 'create-index',
+        owner: { kind: 'table', table },
+        index: entry,
+      }),
+    ),
+    [
+      '1 step in one transaction:',
+      ' 1. create-index  public.t: index t_idx (a, lower(b)) INCLUDE (c) WHERE a > 0',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(
+    formatChanges([
+      {
+        kind: 'table-changed',
+        table,
+        changes: [
+          {
+            kind: 'index-changed',
+            before: { ...entry, include: ['d'], where: 'b > 0' },
+            after: entry,
+          },
+        ],
+      },
+    ]),
+    ['~ table public.t', '    ~ index t_idx: include (d) → (c), where b > 0 → a > 0', ''].join(
+      '\n',
+    ),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// RLS policies and row-level-security state (workstream 3)
+// ---------------------------------------------------------------------------
+
+const READ_POLICY: Policy = {
+  name: 'read_accounts',
+  command: 'select',
+  permissive: true,
+  roles: ['reader', 'auditor'],
+  using: 'id > 0',
+};
+const WRITE_POLICY: Policy = {
+  name: 'write_accounts',
+  command: 'insert',
+  permissive: false,
+  roles: [],
+  withCheck: 'id < 100',
+};
+const POLICY_line = (policy: Policy): string =>
+  `policy ${policy.name}: ${policy.command}, ${policy.permissive ? 'permissive' : 'restrictive'}, ` +
+  `roles [${policy.roles.length === 0 ? 'PUBLIC' : policy.roles.join(', ')}], ` +
+  `using ${policy.using ?? '(none)'}, with check ${policy.withCheck ?? '(none)'}`;
+
+test('added and removed tables list every policy and the row-level-security state', () => {
+  assert.equal(
+    formatChanges([
+      {
+        kind: 'table-added',
+        table: {
+          schema: 'public',
+          name: 'accounts',
+          columns: [{ name: 'id', type: 'integer', notNull: false }],
+          foreignKeys: [],
+          uniqueConstraints: [],
+          checkConstraints: [],
+          indexes: [],
+          policies: [READ_POLICY, WRITE_POLICY],
+          rowLevelSecurity: { enabled: true, forced: false },
+        },
+      },
+      {
+        kind: 'table-removed',
+        table: aTable({ name: 'gone', policies: [READ_POLICY] }),
+      },
+    ]),
+    [
+      '+ table public.accounts',
+      '    id integer',
+      `    ${POLICY_line(READ_POLICY)}`,
+      `    ${POLICY_line(WRITE_POLICY)}`,
+      '    row-level security enabled true, forced false',
+      '',
+      '- table public.gone',
+      `    ${POLICY_line(READ_POLICY)}`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('policy and row-level-security table changes print every field on both sides', () => {
+  const changes: readonly TableChange[] = [
+    { kind: 'policy-added', policy: WRITE_POLICY },
+    { kind: 'policy-removed', policy: READ_POLICY },
+    {
+      kind: 'policy-changed',
+      before: READ_POLICY,
+      after: { ...READ_POLICY, using: 'id > 1', withCheck: 'id < 100' },
+    },
+    {
+      kind: 'row-level-security-changed',
+      before: { enabled: true, forced: false },
+      after: { enabled: false, forced: true },
+    },
+    { kind: 'row-level-security-changed', after: { enabled: true, forced: false } },
+  ];
+
+  assert.equal(
+    formatChanges([
+      { kind: 'table-changed', table: { schema: 'public', name: 'accounts' }, changes },
+    ]),
+    [
+      '~ table public.accounts',
+      `    + ${POLICY_line(WRITE_POLICY)}`,
+      `    - ${POLICY_line(READ_POLICY)}`,
+      `    ~ policy read_accounts: select, permissive, roles [reader, auditor], using id > 0, with check (none) → select, permissive, roles [reader, auditor], using id > 1, with check id < 100`,
+      '    ~ row-level security enabled true → false, forced false → true',
+      '    ~ row-level security enabled (none) → true, forced (none) → false',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('policy and row-level-security steps print their full payloads, including in-place alters', () => {
+  const changed = { ...READ_POLICY, using: 'id > 1' };
+  const steps: readonly Step[] = [
+    { kind: 'create-policy', table: { schema: 'public', name: 'accounts' }, policy: WRITE_POLICY },
+    { kind: 'drop-policy', table: { schema: 'public', name: 'accounts' }, policy: READ_POLICY },
+    {
+      kind: 'alter-policy',
+      table: { schema: 'public', name: 'accounts' },
+      before: READ_POLICY,
+      after: changed,
+    },
+    {
+      kind: 'alter-row-level-security',
+      table: { schema: 'public', name: 'accounts' },
+      field: 'enabled',
+      value: false,
+    },
+  ];
+  const details = [
+    `public.accounts: ${POLICY_line(WRITE_POLICY)}`,
+    `public.accounts: ${POLICY_line(READ_POLICY)}`,
+    `public.accounts: ${POLICY_line(changed)}`,
+    'public.accounts: row-level security enabled false',
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+
+  assert.equal(
+    formatPlan({
+      steps,
+      groups: [{ start: 0, end: steps.length, transactional: true }],
+    }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ...steps.map((step, index) => ` ${index + 1}. ${step.kind.padEnd(width)}  ${details[index]}`),
+      '',
+    ].join('\n'),
+  );
+});
+
+/**
+ * `formatTable` has no exhaustive union guard, so the fixture below names every `Table` key.
+ * Adding a field to `Table` fails the `Record<keyof Table, true>` assignment until this fixture
+ * decides how the human diff should display it; `comment` is intentionally not a table member
+ * line because it is its own `Change` kind.
+ */
+const TABLE_FIELD_FIXTURE: Record<keyof Table, true> = {
+  schema: true,
+  name: true,
+  columns: true,
+  primaryKey: true,
+  foreignKeys: true,
+  uniqueConstraints: true,
+  checkConstraints: true,
+  exclusionConstraints: true,
+  indexes: true,
+  policies: true,
+  rowLevelSecurity: true,
+  persistence: true,
+  storageParameters: true,
+  partition: true,
+  partitionOf: true,
+  partitionDetach: true,
+  unsupportedForms: true,
+  owner: true,
+  privileges: true,
+  comment: true,
+};
+
+test('formatTable has an explicit fixture covering every Table field', () => {
+  const table: Table = {
+    schema: 'app',
+    name: 'widgets',
+    columns: [{ name: 'id', type: 'integer', notNull: true }],
+    primaryKey: { name: 'widgets_pkey', columns: ['id'] },
+    foreignKeys: [
+      {
+        columns: ['id'],
+        referencedColumns: [],
+        referencedTable: { schema: 'app', name: 'parents' },
+      },
+    ],
+    uniqueConstraints: [{ name: 'widgets_code_key', columns: ['code'] }],
+    checkConstraints: [{ name: 'widgets_id_check', expression: 'id > 0' }],
+    exclusionConstraints: [{ elements: 'id WITH =', accessMethod: 'btree' }],
+    indexes: [{ name: 'widgets_id_idx', unique: false, columns: ['id'] }],
+    policies: [READ_POLICY],
+    rowLevelSecurity: { enabled: false, forced: true },
+    persistence: 'unlogged',
+    storageParameters: undefined,
+    partition: { strategy: 'range', key: ['id'] },
+    partitionOf: {
+      parent: { schema: 'app', name: 'parents' },
+      bound: {
+        kind: 'range',
+        lower: [{ kind: 'literal', text: '0' }],
+        upper: [{ kind: 'maxvalue' }],
+      },
+    },
+    partitionDetach: { parent: { schema: 'app', name: 'parents' }, mode: 'concurrently' },
+    unsupportedForms: [
+      {
+        form: 'like',
+        detail: 'LIKE is not modeled',
+        position: { offset: 0, line: 1, column: 1 },
+      },
+    ],
+    owner: 'app_owner',
+    privileges: [{ grantee: 'reader', privileges: ['SELECT'] }],
+    comment: 'not a table member line',
+  };
+  assert.deepEqual(Object.keys(TABLE_FIELD_FIXTURE).sort(), Object.keys(table).sort());
+
+  assert.equal(
+    formatChanges([{ kind: 'table-added', table }]),
+    [
+      '+ table app.widgets',
+      '    id integer NOT NULL',
+      '    primary key widgets_pkey (id)',
+      '    foreign key (id) → app.parents',
+      '    unique constraint widgets_code_key (code)',
+      '    check constraint widgets_id_check CHECK (id > 0)',
+      '    exclusion constraint EXCLUDE USING btree (id WITH =)',
+      '    index widgets_id_idx (id)',
+      `    ${POLICY_line(READ_POLICY)}`,
+      '    row-level security enabled false, forced true',
+      '    partition range (id)',
+      '    partition of app.parents FROM (0) TO (MAXVALUE)',
+      '    detach from app.parents (concurrently)',
+      '    refused LIKE at line 1: LIKE is not modeled',
+      '    owner app_owner',
+      '    grant reader: SELECT',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('partition and refused-form changes print in the diff vocabulary', () => {
+  const changes: TableChange[] = [
+    {
+      kind: 'partition-changed',
+      before: { strategy: 'range', key: ['id'] },
+      after: { strategy: 'hash', key: ['id'] },
+    },
+    {
+      kind: 'partition-membership-changed',
+      before: {
+        parent: { schema: 'app', name: 'parent' },
+        bound: { kind: 'default' },
+      },
+    },
+    { kind: 'partition-detach', parent: { schema: 'app', name: 'parent' }, mode: 'concurrently' },
+    {
+      kind: 'unsupported-form',
+      form: 'like',
+      detail: 'LIKE is not modeled',
+      position: { offset: 0, line: 2, column: 1 },
+    },
+  ];
+  assert.equal(
+    formatChanges([{ kind: 'table-changed', table: { schema: 'app', name: 'child' }, changes }]),
+    [
+      '~ table app.child',
+      '    partitioning range (id) → hash (id)',
+      '    partition of app.parent DEFAULT → none',
+      '    detach from app.parent (concurrently)',
+      '    refused LIKE at line 2: LIKE is not modeled',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('partition steps and refusal markers print their identity and mode', () => {
+  const marker = {
+    identity: { schema: 'app', name: 'child' },
+    form: 'inherits' as const,
+    detail: 'INHERITS is not modeled',
+    position: { offset: 3, line: 1, column: 4 },
+  };
+  const steps: Step[] = [
+    {
+      kind: 'attach-partition',
+      table: { schema: 'app', name: 'child' },
+      parent: { schema: 'app', name: 'parent' },
+      bound: { kind: 'default' },
+    },
+    {
+      kind: 'detach-partition',
+      table: { schema: 'app', name: 'child' },
+      parent: { schema: 'app', name: 'parent' },
+      mode: 'finalize',
+    },
+    { kind: 'alter-partitioning', table: { schema: 'app', name: 'parent' } },
+    { kind: 'refuse-unsupported-form', ...marker },
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+  assert.equal(
+    formatPlan({ steps, groups: [{ start: 0, end: steps.length, transactional: true }] }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ` 1. ${'attach-partition'.padEnd(width)}  app.child: attach to app.parent DEFAULT`,
+      ` 2. ${'detach-partition'.padEnd(width)}  app.child: detach from app.parent (finalize)`,
+      ` 3. ${'alter-partitioning'.padEnd(width)}  app.parent: partitioning none`,
+      ` 4. ${'refuse-unsupported-form'.padEnd(width)}  app.child: refused INHERITS at line 1: INHERITS is not modeled`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('partition refusals print the marker detail and the standalone detach mode', () => {
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: {
+        kind: 'refused-form',
+        table: { schema: 'app', name: 'child' },
+        form: 'alter-partition-by',
+        detail: 'ALTER TABLE … PARTITION BY is not modeled',
+        position: { offset: 0, line: 1, column: 1 },
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: {
+        kind: 'partition-detach',
+        table: { schema: 'app', name: 'child' },
+        mode: 'concurrently',
+      },
+    },
+  ];
+  assert.equal(
+    formatHazards(hazards),
+    [
+      'Hazards:',
+      '  step 1 render-refusal app.child: refused ALTER TABLE … PARTITION BY: ALTER TABLE … PARTITION BY is not modeled — rendering refuses this plan.',
+      '  step 2 render-refusal app.child: DETACH PARTITION concurrently cannot run inside a transaction — this step stands alone.',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('refusal steps spell every target family raw, without SQL quoting', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 2, line: 3, column: 4 },
+  };
+  const steps: Step[] = [
+    { kind: 'refuse-unsupported-form', identity: { schema: 'app', name: 'child' }, ...marker },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'app', name: 'calculate' } },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: {
+        kind: 'trigger',
+        trigger: { table: { schema: 'app', name: 'child' }, name: 'audit' },
+      },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: {
+        kind: 'rule',
+        rule: { table: { schema: 'app', name: 'child' }, name: 'rewrite' },
+      },
+      ...marker,
+    },
+    {
+      kind: 'refuse-unsupported-form',
+      identity: { kind: 'routine', routine: { schema: 'app', name: 'odd name' } },
+      ...marker,
+    },
+  ];
+  const width = Math.max(...steps.map((step) => step.kind.length));
+  assert.equal(
+    formatPlan({ steps, groups: [{ start: 0, end: steps.length, transactional: true }] }),
+    [
+      `${steps.length} steps in one transaction:`,
+      ` 1. ${'refuse-unsupported-form'.padEnd(width)}  app.child: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 2. ${'refuse-unsupported-form'.padEnd(width)}  app.calculate: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 3. ${'refuse-unsupported-form'.padEnd(width)}  app.child.audit: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 4. ${'refuse-unsupported-form'.padEnd(width)}  app.child.rewrite: refused sql_body at line 3: SQL-standard body is not modeled`,
+      ` 5. ${'refuse-unsupported-form'.padEnd(width)}  app.odd name: refused sql_body at line 3: SQL-standard body is not modeled`,
+      '',
+    ].join('\n'),
+  );
+});
+
+test('refused-form hazards label every target family by its own identity key', () => {
+  const marker = {
+    form: 'sql_body',
+    detail: 'SQL-standard body is not modeled',
+    position: { offset: 2, line: 3, column: 4 },
+  };
+  const hazards: Hazard[] = [
+    {
+      kind: 'render-refusal',
+      step: 0,
+      entity: { kind: 'refused-form', table: { schema: 'app', name: 'child' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 1,
+      entity: { kind: 'refused-form', routine: { schema: 'app', name: 'calculate' }, ...marker },
+    },
+    {
+      kind: 'render-refusal',
+      step: 2,
+      entity: {
+        kind: 'refused-form',
+        trigger: { table: { schema: 'app', name: 'child' }, name: 'audit' },
+        ...marker,
+      },
+    },
+    {
+      kind: 'render-refusal',
+      step: 3,
+      entity: {
+        kind: 'refused-form',
+        rule: { table: { schema: 'app', name: 'child' }, name: 'rewrite' },
+        ...marker,
+      },
+    },
+  ];
+  assert.equal(
+    formatHazards(hazards),
+    [
+      'Hazards:',
+      '  step 1 render-refusal app.child: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 2 render-refusal app.calculate: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 3 render-refusal app.child.audit: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '  step 4 render-refusal app.child.rewrite: refused sql_body: SQL-standard body is not modeled — rendering refuses this plan.',
+      '',
+    ].join('\n'),
+  );
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+): Routine => ({
+  schema: 'public',
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+test('routine, trigger, and rule changes print their family lines and fields', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const changes: readonly Change[] = [
+    { kind: 'routine-added', routine: routine('f', { args: ['integer'], language: 'sql' }) },
+    { kind: 'routine-removed', routine: routine('gone') },
+    {
+      kind: 'routine-changed',
+      routine: routineRef,
+      changes: [
+        { field: 'body', before: '$$ SELECT 1 $$', after: '$$ SELECT 2 $$' },
+        { field: 'owner', before: 'old', after: 'new' },
+      ],
+      before: routine('f', { args: ['integer'], owner: 'old' }),
+      after: routine('f', { args: ['integer'], body: '$$ SELECT 2 $$', owner: 'new' }),
+    },
+    {
+      kind: 'trigger-changed',
+      trigger: { table: users, name: 'tg' },
+      changes: [{ field: 'timing', before: 'after', after: 'before' }],
+      before: {
+        table: users,
+        name: 'tg',
+        timing: 'after',
+        events: ['insert'],
+        function: { schema: 'public', name: 'f' },
+      },
+      after: {
+        table: users,
+        name: 'tg',
+        timing: 'before',
+        events: ['insert'],
+        function: { schema: 'public', name: 'f' },
+      },
+    },
+    {
+      kind: 'rule-changed',
+      rule: { table: users, name: 'r' },
+      changes: [{ field: 'where', before: undefined, after: 'true' }],
+      before: { table: users, name: 'r', event: 'select' },
+      after: { table: users, name: 'r', event: 'select', where: 'true' },
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '+ function public.f(integer)',
+      '    returns (none)',
+      '    parameters (none)',
+      '    language sql, volatility volatile, strict false, security invoker, parallel unsafe',
+      '    body $$ SELECT 1 $$',
+      '',
+      '- function public.gone()',
+      '    returns (none)',
+      '    parameters (none)',
+      '    language (none), volatility volatile, strict false, security invoker, parallel unsafe',
+      '    body $$ SELECT 1 $$',
+      '',
+      '~ function public.f(integer)',
+      '    body $$ SELECT 1 $$ → $$ SELECT 2 $$',
+      '    owner old → new',
+      '',
+      '~ trigger public.users.tg',
+      '    timing after → before',
+      '',
+      '~ rule public.users.r',
+      '    where (none) → true',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('routine privilege changes print their grant or revoke action', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const changes: readonly Change[] = [
+    {
+      kind: 'routine-changed',
+      routine: routineRef,
+      changes: [
+        {
+          field: 'privileges',
+          before: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+          after: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+        },
+      ],
+      before: routine('f', {
+        args: ['integer'],
+        privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+      }),
+      after: routine('f', {
+        args: ['integer'],
+        privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+      }),
+    },
+  ];
+
+  assert.equal(
+    formatChanges(changes),
+    [
+      '~ function public.f(integer)',
+      '    privileges [grant PUBLIC: EXECUTE] → [revoke PUBLIC: EXECUTE]',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('programmable plan steps print their payloads and privilege objects', () => {
+  const routineRef = { schema: 'public', name: 'f', args: ['integer'], kind: 'function' as const };
+  const plan: Plan = {
+    steps: [
+      { kind: 'create-routine', routine: routine('f', { args: ['integer'] }) },
+      { kind: 'drop-routine', routine: routineRef },
+      {
+        kind: 'create-trigger',
+        trigger: {
+          table: users,
+          name: 'tg',
+          timing: 'after',
+          events: ['insert'],
+          function: { schema: 'public', name: 'f' },
+        },
+      },
+      { kind: 'drop-trigger', trigger: { table: users, name: 'tg' } },
+      { kind: 'create-rule', rule: { table: users, name: 'r', event: 'select', also: true } },
+      { kind: 'drop-rule', rule: { table: users, name: 'r' } },
+      { kind: 'alter-owner', object: { kind: 'routine', routine: routineRef }, owner: 'app' },
+      {
+        kind: 'grant',
+        object: { kind: 'routine', routine: routineRef },
+        grant: { grantee: 'reader', privileges: ['EXECUTE'] },
+      },
+      {
+        kind: 'revoke',
+        object: { kind: 'routine', routine: routineRef },
+        grant: { grantee: 'PUBLIC', privileges: ['EXECUTE'] },
+      },
+    ],
+    groups: [{ start: 0, end: 9, transactional: true }],
+  };
+
+  const lines = formatPlan(plan).split('\n');
+  assert.equal(lines[0], '9 steps in one transaction:');
+  assert.equal(lines[1], ' 1. create-routine  public.f(integer)');
+  assert.equal(lines[2], ' 2. drop-routine    public.f(integer)');
+  assert.equal(
+    lines[3],
+    ' 3. create-trigger  public.users.tg: after insert on public.users execute function public.f()',
+  );
+  assert.equal(lines[4], ' 4. drop-trigger    public.users.tg');
+  assert.equal(lines[5], ' 5. create-rule     public.users.r: on select do also nothing');
+  assert.equal(lines[6], ' 6. drop-rule       public.users.r');
+  assert.equal(lines[7], ' 7. alter-owner     function public.f(integer): owner app');
+  assert.equal(lines[8], ' 8. grant           function public.f(integer): grant reader: EXECUTE');
+  assert.equal(lines[9], ' 9. revoke          function public.f(integer): revoke PUBLIC: EXECUTE');
 });

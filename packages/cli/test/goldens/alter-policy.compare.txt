@@ -1,0 +1,2 @@
+~ table public.accounts
+    ~ policy read_accounts: all, permissive, roles [reader, auditor], using id > 0, with check id < 1000 → all, permissive, roles [writer], using id > 1, with check id < 500

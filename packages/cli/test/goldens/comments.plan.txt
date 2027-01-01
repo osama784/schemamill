@@ -1,4 +1,4 @@
-26 steps in one transaction:
+31 steps in one transaction:
   1. drop-view              public.account_totals
   2. drop-foreign-key       public.members: foreign key members_team_fkey (team_id) → public.teams (id)
   3. drop-index             public.accounts: unique index accounts_email_lookup (email)
@@ -20,11 +20,16 @@
  19. comment                check constraint public.audit (amount >= 0): "amount guard"
  20. comment                check constraint public.audit (note <> ''): "note v2"
  21. comment                table public.audit: (none)
- 22. comment                sequence public.invoice_seq: "invoice numbers\n(legacy)"
- 23. comment                foreign key public.members (team_id) → public.teams: "member team"
- 24. comment                table public.members: "member rows"
- 25. comment                primary key public.teams (id): "team identity"
- 26. comment                unique constraint public.teams (code): "team code v2"
+ 22. comment                column public.customer_summary.account_id: "account id v2"
+ 23. comment                column public.customer_summary.login_email: (none)
+ 24. comment                column public.customer_summary.state: "account state"
+ 25. comment                sequence public.gadgets_id_seq: "gadget ids"
+ 26. comment                sequence public.invoice_seq: "invoice numbers\n(legacy)"
+ 27. comment                foreign key public.members (team_id) → public.teams: "member team"
+ 28. comment                table public.members: "member rows"
+ 29. comment                primary key public.teams (id): "team identity"
+ 30. comment                unique constraint public.teams (code): "team code v2"
+ 31. comment                sequence public.tickets_id_seq: "ticket ids v2"
 
 BEGIN;
 DROP MATERIALIZED VIEW public.account_totals;
@@ -48,9 +53,14 @@ COMMENT ON VIEW public.active_accounts IS NULL;
 COMMENT ON CONSTRAINT audit_amount_check ON public.audit IS 'amount guard';
 COMMENT ON CONSTRAINT audit_note_check ON public.audit IS 'note v2';
 COMMENT ON TABLE public.audit IS NULL;
+COMMENT ON COLUMN public.customer_summary.account_id IS 'account id v2';
+COMMENT ON COLUMN public.customer_summary.login_email IS NULL;
+COMMENT ON COLUMN public.customer_summary.state IS 'account state';
+COMMENT ON SEQUENCE public.gadgets_id_seq IS 'gadget ids';
 COMMENT ON SEQUENCE public.invoice_seq IS E'invoice numbers\n(legacy)';
 COMMENT ON CONSTRAINT members_team_fkey ON public.members IS 'member team';
 COMMENT ON TABLE public.members IS 'member rows';
 COMMENT ON CONSTRAINT teams_pkey ON public.teams IS 'team identity';
 COMMENT ON CONSTRAINT teams_code_key ON public.teams IS 'team code v2';
+COMMENT ON SEQUENCE public.tickets_id_seq IS 'ticket ids v2';
 COMMIT;

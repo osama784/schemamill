@@ -2,25 +2,32 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { diff } from './index.ts';
-import type { Change } from './diff.ts';
+import type { Change, TableChange } from './diff.ts';
 import type { Identity } from './identity.ts';
 import type {
   CheckConstraint,
   Column,
   ColumnAttributes,
+  ExclusionConstraint,
   Extension,
   ForeignKey,
   Index,
   Model,
+  Policy,
   PrimaryKey,
+  RowLevelSecurity,
+  Routine,
+  Rule,
   Sequence,
   SequenceIdentity,
   SequenceOwner,
   Table,
   TableIdentity,
   TablePersistence,
+  Trigger,
   UniqueConstraint,
   View,
+  ViewOutputColumn,
 } from './model.ts';
 
 /**
@@ -40,6 +47,15 @@ const column = (name: string, fields: Partial<Omit<Column, 'name'>> = {}): Colum
   ...fields,
 });
 
+/** A canonical policy: `FOR ALL`, permissive, `PUBLIC`, and no expressions unless stated. */
+const policy = (name: string, fields: Partial<Omit<Policy, 'name'>> = {}): Policy => ({
+  name,
+  command: 'all',
+  permissive: true,
+  roles: [],
+  ...fields,
+});
+
 interface TableParts {
   schema?: string;
   columns?: readonly Column[];
@@ -47,8 +63,15 @@ interface TableParts {
   foreignKeys?: readonly ForeignKey[];
   uniqueConstraints?: readonly UniqueConstraint[];
   checkConstraints?: readonly CheckConstraint[];
+  exclusionConstraints?: readonly ExclusionConstraint[];
   indexes?: readonly Index[];
+  policies?: readonly Policy[];
+  rowLevelSecurity?: RowLevelSecurity;
   persistence?: TablePersistence;
+  partition?: Table['partition'];
+  partitionOf?: Table['partitionOf'];
+  partitionDetach?: Table['partitionDetach'];
+  unsupportedForms?: Table['unsupportedForms'];
   comment?: string;
 }
 
@@ -61,8 +84,17 @@ const table = (name: string, parts: TableParts = {}): Table => ({
   foreignKeys: parts.foreignKeys ?? [],
   uniqueConstraints: parts.uniqueConstraints ?? [],
   checkConstraints: parts.checkConstraints ?? [],
+  ...(parts.exclusionConstraints === undefined
+    ? {}
+    : { exclusionConstraints: parts.exclusionConstraints }),
   indexes: parts.indexes ?? [],
+  policies: parts.policies ?? [],
+  ...(parts.rowLevelSecurity === undefined ? {} : { rowLevelSecurity: parts.rowLevelSecurity }),
   ...(parts.persistence === undefined ? {} : { persistence: parts.persistence }),
+  ...(parts.partition === undefined ? {} : { partition: parts.partition }),
+  ...(parts.partitionOf === undefined ? {} : { partitionOf: parts.partitionOf }),
+  ...(parts.partitionDetach === undefined ? {} : { partitionDetach: parts.partitionDetach }),
+  ...(parts.unsupportedForms === undefined ? {} : { unsupportedForms: parts.unsupportedForms }),
   ...(parts.comment === undefined ? {} : { comment: parts.comment }),
 });
 
@@ -89,6 +121,12 @@ const checkConstraint = (
   expression: string,
   rest: Partial<Omit<CheckConstraint, 'expression'>> = {},
 ): CheckConstraint => ({ expression, ...rest });
+
+/** An exclusion constraint on `elements`: unnamed and gist unless overridden. */
+const exclusionConstraint = (
+  elements: string,
+  rest: Partial<Omit<ExclusionConstraint, 'elements'>> = {},
+): ExclusionConstraint => ({ elements, ...rest });
 
 /** A non-unique index on `columns`: unnamed unless overridden. */
 const index = (columns: readonly string[], rest: Partial<Omit<Index, 'columns'>> = {}): Index => ({
@@ -161,6 +199,10 @@ const view = (
   definition: 'SELECT 1',
   ...fields,
 });
+
+/** Output columns from `[name, type]` pairs, in order. */
+const viewColumns = (...pairs: readonly (readonly [string, string])[]): ViewOutputColumn[] =>
+  pairs.map(([name, type]) => ({ name, type }));
 
 /** A model of the given views, with no tables or sequences unless they are supplied. */
 const viewModel = (views: readonly View[], ...tables: Table[]): Model => ({
@@ -594,6 +636,161 @@ test('a column change reports collation, storage, then compression after default
             storage: 'extended',
             compression: 'lz4',
           },
+        },
+      ],
+    },
+  ]);
+});
+
+test('a statistics-target-only change reports the target after compression and carries it', () => {
+  const baseline = model(table('t', { columns: [column('c', { statisticsTarget: 100 })] }));
+  const target = model(table('t', { columns: [column('c', { statisticsTarget: 500 })] }));
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'c',
+          fields: [{ field: 'statisticsTarget', before: 100, after: 500 }],
+          attributes: { type: 'text', statisticsTarget: 500 },
+        },
+      ],
+    },
+  ]);
+});
+
+test('a statistics-target reset to absent is representable and carries no target', () => {
+  const baseline = model(table('t', { columns: [column('c', { statisticsTarget: 500 })] }));
+  const target = model(table('t', { columns: [column('c')] }));
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'c',
+          fields: [{ field: 'statisticsTarget', before: 500 }],
+          attributes: { type: 'text' },
+        },
+      ],
+    },
+  ]);
+  const change = diff(baseline, target)[0];
+  if (change?.kind !== 'table-changed') assert.fail('expected a table-changed');
+  const columnChange = change.changes[0];
+  if (columnChange?.kind !== 'column-changed') assert.fail('expected a column-changed');
+  const field = columnChange.fields[0] as { after?: number };
+  assert.equal(field.after, undefined);
+});
+
+test('an added statistics target of 0 is reported with before undefined, not treated as absent', () => {
+  const baseline = model(table('t', { columns: [column('c')] }));
+  const target = model(table('t', { columns: [column('c', { statisticsTarget: 0 })] }));
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'c',
+          fields: [{ field: 'statisticsTarget', after: 0 }],
+          attributes: { type: 'text', statisticsTarget: 0 },
+        },
+      ],
+    },
+  ]);
+});
+
+test('a statistics target follows compression in the fixed column field order', () => {
+  const baseline = model(
+    table('t', {
+      columns: [
+        column('c', {
+          type: 'text',
+          default: '0',
+          collation: 'pg_catalog."C"',
+          storage: 'extended',
+          compression: 'lz4',
+          notNullName: 'c_nn',
+          notNull: true,
+          statisticsTarget: 100,
+        }),
+      ],
+    }),
+  );
+  const target = model(
+    table('t', {
+      columns: [
+        column('c', {
+          type: 'bigint',
+          notNull: false,
+          default: '1',
+          collation: 'pg_catalog."en_US"',
+          storage: 'main',
+          compression: 'pglz',
+          statisticsTarget: 200,
+        }),
+      ],
+    }),
+  );
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'c',
+          fields: [
+            { field: 'type', before: 'text', after: 'bigint' },
+            { field: 'notNull', before: true, after: false },
+            { field: 'notNullName', before: 'c_nn' },
+            { field: 'default', before: '0', after: '1' },
+            { field: 'collation', before: 'pg_catalog."C"', after: 'pg_catalog."en_US"' },
+            { field: 'storage', before: 'extended', after: 'main' },
+            { field: 'compression', before: 'lz4', after: 'pglz' },
+            { field: 'statisticsTarget', before: 100, after: 200 },
+          ],
+          attributes: {
+            type: 'bigint',
+            collation: 'pg_catalog."en_US"',
+            storage: 'main',
+            compression: 'pglz',
+            statisticsTarget: 200,
+          },
+        },
+      ],
+    },
+  ]);
+});
+
+test('a type and statistics-target change carries both in the attributes carrier', () => {
+  const baseline = model(table('t', { columns: [column('c', { statisticsTarget: 100 })] }));
+  const target = model(
+    table('t', { columns: [column('c', { type: 'bigint', statisticsTarget: 900 })] }),
+  );
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'column-changed',
+          name: 'c',
+          fields: [
+            { field: 'type', before: 'text', after: 'bigint' },
+            { field: 'statisticsTarget', before: 100, after: 900 },
+          ],
+          attributes: { type: 'bigint', statisticsTarget: 900 },
         },
       ],
     },
@@ -3269,6 +3466,193 @@ test('changed check constraint pairs with equal baseline names order by their ta
   ]);
 });
 
+test('an exclusion constraint added or removed reports the whole constraint', () => {
+  const constraint = exclusionConstraint('a WITH =', {
+    name: 't_excl',
+    accessMethod: 'gist',
+    where: 'a > 0',
+    deferrable: true,
+    initiallyDeferred: true,
+  });
+  const columns = [column('a')];
+  const without = model(table('t', { columns }));
+  const withConstraint = model(table('t', { columns, exclusionConstraints: [constraint] }));
+
+  assertDiff(without, withConstraint, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'exclusion-constraint-added', exclusionConstraint: constraint }],
+    },
+  ]);
+  assertDiff(withConstraint, without, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'exclusion-constraint-removed', exclusionConstraint: constraint }],
+    },
+  ]);
+});
+
+test("an exclusion constraint's name is not identity but every other field is equality", () => {
+  const columns = [column('a')];
+  const base = model(
+    table('t', {
+      columns,
+      exclusionConstraints: [exclusionConstraint('a WITH =', { name: 'excl_a' })],
+    }),
+  );
+  const renamed = model(
+    table('t', {
+      columns,
+      exclusionConstraints: [exclusionConstraint('a WITH =', { name: 'excl_b' })],
+    }),
+  );
+  assertDiff(base, renamed, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'exclusion-constraint-changed',
+          before: exclusionConstraint('a WITH =', { name: 'excl_a' }),
+          after: exclusionConstraint('a WITH =', { name: 'excl_b' }),
+        },
+      ],
+    },
+  ]);
+
+  const changedElements = model(
+    table('t', { columns, exclusionConstraints: [exclusionConstraint('a WITH <>')] }),
+  );
+  assertDiff(base, changedElements, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'exclusion-constraint-removed',
+          exclusionConstraint: base.tables[0]!.exclusionConstraints![0]!,
+        },
+        {
+          kind: 'exclusion-constraint-added',
+          exclusionConstraint: changedElements.tables[0]!.exclusionConstraints![0]!,
+        },
+      ],
+    },
+  ]);
+
+  for (const field of [
+    { accessMethod: 'gist', where: 'a > 0' },
+    { deferrable: true },
+    { initiallyDeferred: true },
+  ] as const) {
+    const altered = model(
+      table('t', {
+        columns,
+        exclusionConstraints: [exclusionConstraint('a WITH =', { name: 'excl_a', ...field })],
+      }),
+    );
+    assertDiff(base, altered, [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'exclusion-constraint-changed',
+            before: base.tables[0]!.exclusionConstraints![0]!,
+            after: altered.tables[0]!.exclusionConstraints![0]!,
+          },
+        ],
+      },
+    ]);
+  }
+});
+
+test("an exclusion constraint's own comment is a terminal comment change", () => {
+  const columns = [column('a')];
+  const plain = model(
+    table('t', { columns, exclusionConstraints: [exclusionConstraint('a WITH =')] }),
+  );
+  const commented = model(
+    table('t', {
+      columns,
+      exclusionConstraints: [exclusionConstraint('a WITH =', { comment: 'note' })],
+    }),
+  );
+
+  assertDiff(plain, commented, [
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'exclusion-constraint',
+        table: identity('t'),
+        exclusionConstraint: exclusionConstraint('a WITH ='),
+      },
+      after: 'note',
+    },
+  ]);
+});
+
+test('a changed table emits exclusion constraints after check constraints and before indexes', () => {
+  const baseline = model(
+    table('t', {
+      checkConstraints: [checkConstraint('a > 0')],
+      exclusionConstraints: [exclusionConstraint('a WITH =')],
+      indexes: [index(['a'])],
+    }),
+  );
+  const target = model(
+    table('t', {
+      checkConstraints: [checkConstraint('a > 1')],
+      exclusionConstraints: [exclusionConstraint('a WITH <>')],
+      indexes: [index(['a'], { where: 'a > 0' })],
+    }),
+  );
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        { kind: 'check-constraint-removed', checkConstraint: checkConstraint('a > 0') },
+        { kind: 'check-constraint-added', checkConstraint: checkConstraint('a > 1') },
+        {
+          kind: 'exclusion-constraint-removed',
+          exclusionConstraint: exclusionConstraint('a WITH ='),
+        },
+        {
+          kind: 'exclusion-constraint-added',
+          exclusionConstraint: exclusionConstraint('a WITH <>'),
+        },
+        {
+          kind: 'index-changed',
+          before: index(['a']),
+          after: index(['a'], { where: 'a > 0' }),
+        },
+      ],
+    },
+  ]);
+});
+
+test('added and removed tables carry exclusion constraints in canonical order', () => {
+  const first = exclusionConstraint('a WITH =', { name: 'x' });
+  const second = exclusionConstraint('a WITH =', { name: 'y' });
+  const tableWith = table('t', { exclusionConstraints: [second, first] });
+  assertDiff(model(), model(tableWith), [
+    {
+      kind: 'table-added',
+      table: table('t', { exclusionConstraints: [first, second] }),
+    },
+  ]);
+  assertDiff(model(tableWith), model(), [
+    {
+      kind: 'table-removed',
+      table: table('t', { exclusionConstraints: [first, second] }),
+    },
+  ]);
+});
+
 test('an index added or removed reports the whole index with its flag', () => {
   const entry = index(['user_id'], {
     name: 't_user_id_idx',
@@ -4082,6 +4466,53 @@ test('a changed view reports its differing fields in the fixed order', () => {
   ]);
 });
 
+test('a renamed view output column reports a columns field with its diagnostic', () => {
+  const before = view('v', { columns: viewColumns(['a', 'integer'], ['b', 'text']) });
+  const after = view('v', { columns: viewColumns(['x', 'integer'], ['b', 'text']) });
+
+  assertDiff(viewModel([before]), viewModel([after]), [
+    {
+      kind: 'view-changed',
+      view: identity('v'),
+      changes: [
+        {
+          field: 'columns',
+          before: viewColumns(['a', 'integer'], ['b', 'text']),
+          after: viewColumns(['x', 'integer'], ['b', 'text']),
+          column: 'a',
+          reason: 'renamed to x',
+        },
+      ],
+      before,
+      after,
+    },
+  ]);
+});
+
+test('a canonical-only view column type difference reports no change', () => {
+  const before = view('v', { columns: viewColumns(['a', ' INTEGER ']) });
+  const after = view('v', { columns: viewColumns(['a', 'integer']) });
+
+  assertDiff(viewModel([before]), viewModel([after]), []);
+});
+
+test('unverifiable view columns report a columns field without a diagnostic', () => {
+  const before = view('v', { columns: viewColumns(['a', '']) });
+  const after = view('v', { columns: viewColumns(['x', '']) });
+
+  assertDiff(viewModel([before]), viewModel([after]), [
+    {
+      kind: 'view-changed',
+      view: identity('v'),
+      changes: [
+        { field: 'columns', before: viewColumns(['a', '']), after: viewColumns(['x', '']) },
+      ],
+      before,
+      after,
+    },
+  ]);
+});
+
 test('a check option addition and change are reported with the absent side omitted', () => {
   const local = view('v', { checkOption: 'local' });
   const cascaded = view('v', { checkOption: 'cascaded' });
@@ -4158,6 +4589,73 @@ test('added, removed, and changed views are independent copies', () => {
   assert.notEqual(changedChange.after, after);
 });
 
+const matviewOwner = { kind: 'materialized-view' as const, view: identity('m') };
+
+test('a kept materialized view reports index removals, additions, and changes without a view-changed', () => {
+  const before = view('m', {
+    materialized: true,
+    indexes: [index(['a'], { name: 'm_idx' }), index(['b'], { name: 'm_b_idx' })],
+  });
+  const after = view('m', {
+    materialized: true,
+    indexes: [index(['a2'], { name: 'm_idx' }), index(['c'], { name: 'm_c_idx' })],
+  });
+
+  assertDiff(viewModel([before]), viewModel([after]), [
+    { kind: 'view-index-removed', owner: matviewOwner, index: index(['b'], { name: 'm_b_idx' }) },
+    { kind: 'view-index-added', owner: matviewOwner, index: index(['c'], { name: 'm_c_idx' }) },
+    {
+      kind: 'view-index-changed',
+      owner: matviewOwner,
+      before: index(['a'], { name: 'm_idx' }),
+      after: index(['a2'], { name: 'm_idx' }),
+    },
+  ]);
+});
+
+test("a recreated materialized view's index changes are reported for the plan to suppress", () => {
+  const before = view('m', {
+    materialized: true,
+    definition: 'SELECT 1',
+    indexes: [index(['a'], { name: 'm_a_idx' })],
+  });
+  const after = view('m', {
+    materialized: true,
+    definition: 'SELECT 2',
+    indexes: [index(['b'], { name: 'm_b_idx' })],
+  });
+
+  assertDiff(viewModel([before]), viewModel([after]), [
+    {
+      kind: 'view-changed',
+      view: identity('m'),
+      changes: [{ field: 'definition', before: 'SELECT 1', after: 'SELECT 2' }],
+      before,
+      after,
+    },
+    {
+      kind: 'view-index-removed',
+      owner: matviewOwner,
+      index: index(['a'], { name: 'm_a_idx' }),
+    },
+    {
+      kind: 'view-index-added',
+      owner: matviewOwner,
+      index: index(['b'], { name: 'm_b_idx' }),
+    },
+  ]);
+});
+
+test('an added or removed materialized view emits no separate index changes', () => {
+  const mat = view('m', {
+    materialized: true,
+    indexes: [index(['a'], { name: 'm_a_idx' })],
+  });
+
+  assertDiff(model(), viewModel([mat]), [{ kind: 'view-added', view: mat }]);
+  assertDiff(viewModel([mat]), model(), [{ kind: 'view-removed', view: mat }]);
+});
+
 test('a table comment appears, changes, and disappears as one comment change', () => {
   const bare = table('users', { columns: [column('id')] });
   const commented = table('users', { columns: [column('id')], comment: 'accounts' });
@@ -4225,6 +4723,439 @@ test('a view comment is a comment change, not a view change', () => {
       target: { kind: 'view', view: identity('active'), materialized: true },
       before: 'live rows',
       after: 'cached rows',
+    },
+  ]);
+});
+
+test('an identity comment appears, changes, and disappears as one comment change', () => {
+  const named = identity('t_id_seq');
+  const identified = (comment?: string) =>
+    column('id', {
+      type: 'bigint',
+      notNull: true,
+      identity: columnIdentity({
+        sequenceName: named,
+        ...(comment === undefined ? {} : { comment }),
+      }),
+    });
+  const target = {
+    kind: 'identity-sequence',
+    table: identity('t'),
+    column: 'id',
+    sequenceName: named,
+  } as const;
+
+  assertDiff(
+    model(table('t', { columns: [identified()] })),
+    model(table('t', { columns: [identified('note')] })),
+    [{ kind: 'comment-changed', target, after: 'note' }],
+  );
+  assertDiff(
+    model(table('t', { columns: [identified('old')] })),
+    model(table('t', { columns: [identified('new')] })),
+    [{ kind: 'comment-changed', target, before: 'old', after: 'new' }],
+  );
+  assertDiff(
+    model(table('t', { columns: [identified('old')] })),
+    model(table('t', { columns: [identified()] })),
+    [{ kind: 'comment-changed', target, before: 'old' }],
+  );
+  assertDiff(
+    model(table('t', { columns: [identified('keep')] })),
+    model(table('t', { columns: [identified('keep')] })),
+    [],
+  );
+
+  // The change carries independent copies of the table and sequence identities.
+  const baselineTable = table('t', { columns: [identified('old')] });
+  const targetTable = table('t', { columns: [identified('new')] });
+  const [change] = diff(model(baselineTable), model(targetTable));
+  assert.equal(change?.kind, 'comment-changed');
+  if (change?.kind === 'comment-changed' && change.target.kind === 'identity-sequence') {
+    assert.notEqual(change.target.table, targetTable);
+    assert.notEqual(change.target.sequenceName, targetTable.columns[0]?.identity?.sequenceName);
+    assert.equal(Object.hasOwn(change.target, 'comment'), false);
+  }
+});
+
+test('an identity comment-only change emits no identity change', () => {
+  const identityOf = (comment: string) =>
+    column('id', {
+      type: 'bigint',
+      notNull: true,
+      identity: columnIdentity({
+        sequenceName: identity('t_id_seq'),
+        comment,
+      }),
+    });
+  const changes = diff(
+    model(table('t', { columns: [identityOf('old')] })),
+    model(table('t', { columns: [identityOf('new')] })),
+  );
+
+  assert.deepStrictEqual(
+    changes.filter((change) => change.kind === 'table-changed'),
+    [],
+  );
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0]?.kind, 'comment-changed');
+});
+
+test('a recreated identity with an unchanged comment emits no comment change', () => {
+  const baseline = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({
+      sequenceName: identity('t_id_seq'),
+      comment: 'keep',
+    }),
+  });
+  const recreated = columnIdentity({
+    sequenceName: identity('t_id_seq_v2'),
+    comment: 'keep',
+  });
+
+  assertDiff(
+    model(table('t', { columns: [baseline] })),
+    model(
+      table('t', {
+        columns: [column('id', { type: 'bigint', notNull: true, identity: recreated })],
+      }),
+    ),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'recreated', identity: recreated },
+          },
+        ],
+      },
+    ],
+  );
+});
+
+test('a recreated identity with a removed comment emits a removal naming the target sequence', () => {
+  const baseline = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({
+      sequenceName: identity('t_id_seq'),
+      comment: 'old',
+    }),
+  });
+  const recreated = columnIdentity({ sequenceName: identity('t_id_seq_v2') });
+
+  assertDiff(
+    model(table('t', { columns: [baseline] })),
+    model(
+      table('t', {
+        columns: [column('id', { type: 'bigint', notNull: true, identity: recreated })],
+      }),
+    ),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'recreated', identity: recreated },
+          },
+        ],
+      },
+      {
+        kind: 'comment-changed',
+        target: {
+          kind: 'identity-sequence',
+          table: identity('t'),
+          column: 'id',
+          sequenceName: identity('t_id_seq_v2'),
+        },
+        before: 'old',
+      },
+    ],
+  );
+});
+
+test('an unnamed target identity carries the baseline sequence name for a comment change', () => {
+  const baseline = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({
+      sequenceName: identity('t_id_seq'),
+      comment: 'old',
+    }),
+  });
+  const target = column('id', {
+    type: 'bigint',
+    notNull: true,
+    identity: columnIdentity({ comment: 'new' }),
+  });
+
+  assertDiff(model(table('t', { columns: [baseline] })), model(table('t', { columns: [target] })), [
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      before: 'old',
+      after: 'new',
+    },
+  ]);
+});
+
+test('an added unnamed identity with a comment emits a target without a sequence name', () => {
+  const added = columnIdentity({ comment: 'note' });
+
+  assertDiff(
+    model(table('t', { columns: [column('id', { type: 'bigint', notNull: true })] })),
+    model(
+      table('t', { columns: [column('id', { type: 'bigint', notNull: true, identity: added })] }),
+    ),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          {
+            kind: 'column-changed',
+            name: 'id',
+            fields: [],
+            identity: { kind: 'added', identity: added },
+          },
+        ],
+      },
+      {
+        kind: 'comment-changed',
+        target: { kind: 'identity-sequence', table: identity('t'), column: 'id' },
+        after: 'note',
+      },
+    ],
+  );
+});
+
+test('a view output-column comment appears, changes, and disappears as one comment change', () => {
+  const columns = (comment?: string): ViewOutputColumn[] => [
+    { name: 'a', type: 'integer', ...(comment === undefined ? {} : { comment }) },
+    { name: 'b', type: 'text' },
+  ];
+  const target = { kind: 'view-column', view: identity('v'), column: 'a' } as const;
+
+  assertDiff(
+    viewModel([view('v', { columns: columns() })]),
+    viewModel([view('v', { columns: columns('note') })]),
+    [{ kind: 'comment-changed', target, after: 'note' }],
+  );
+  assertDiff(
+    viewModel([view('v', { columns: columns('old') })]),
+    viewModel([view('v', { columns: columns('new') })]),
+    [{ kind: 'comment-changed', target, before: 'old', after: 'new' }],
+  );
+  assertDiff(
+    viewModel([view('v', { columns: columns('old') })]),
+    viewModel([view('v', { columns: columns() })]),
+    [{ kind: 'comment-changed', target, before: 'old' }],
+  );
+  assertDiff(
+    viewModel([view('v', { columns: columns('keep') })]),
+    viewModel([view('v', { columns: columns('keep') })]),
+    [],
+  );
+
+  // The change carries an independent copy of the view identity.
+  const targetView = view('v', { columns: columns('note') });
+  const [change] = diff(viewModel([view('v', { columns: columns() })]), viewModel([targetView]));
+  assert.equal(change?.kind, 'comment-changed');
+  if (change?.kind === 'comment-changed' && change.target.kind === 'view-column') {
+    assert.notEqual(change.target.view, targetView);
+    assert.equal(Object.hasOwn(change.target, 'comment'), false);
+  }
+});
+
+test('a comment-only view output-column change emits no view change and no columns field', () => {
+  const changes = diff(
+    viewModel([
+      view('v', {
+        columns: [
+          { name: 'a', type: 'integer', comment: 'old' },
+          { name: 'b', type: 'text' },
+        ],
+      }),
+    ]),
+    viewModel([
+      view('v', {
+        columns: [
+          { name: 'a', type: 'integer', comment: 'new' },
+          { name: 'b', type: 'text' },
+        ],
+      }),
+    ]),
+  );
+
+  assert.deepStrictEqual(changes, [
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      before: 'old',
+      after: 'new',
+    },
+  ]);
+  assert.equal(
+    changes.some((change) => change.kind === 'view-changed'),
+    false,
+  );
+});
+
+test('a view change payload keeps output-column comments on its copies', () => {
+  const before = view('v', {
+    columns: [{ name: 'a', type: 'integer', comment: 'old' }],
+  });
+  const after = view('v', {
+    definition: 'SELECT 2',
+    columns: [
+      { name: 'a', type: 'integer', comment: 'new' },
+      { name: 'b', type: 'text' },
+    ],
+  });
+
+  assertDiff(viewModel([before]), viewModel([after]), [
+    {
+      kind: 'view-changed',
+      view: identity('v'),
+      changes: [
+        { field: 'definition', before: 'SELECT 1', after: 'SELECT 2' },
+        {
+          field: 'columns',
+          before: [{ name: 'a', type: 'integer', comment: 'old' }],
+          after: [
+            { name: 'a', type: 'integer', comment: 'new' },
+            { name: 'b', type: 'text' },
+          ],
+        },
+      ],
+      before: view('v', { columns: [{ name: 'a', type: 'integer', comment: 'old' }] }),
+      after: view('v', {
+        definition: 'SELECT 2',
+        columns: [
+          { name: 'a', type: 'integer', comment: 'new' },
+          { name: 'b', type: 'text' },
+        ],
+      }),
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      before: 'old',
+      after: 'new',
+    },
+  ]);
+});
+
+test('identity and view-column comment targets sort by relation, kind, and column', () => {
+  const identified = (comment: string) =>
+    column('id', {
+      type: 'bigint',
+      notNull: true,
+      identity: columnIdentity({
+        sequenceName: identity('t_id_seq'),
+        comment,
+      }),
+    });
+  const viewColumnsWithComments = (suffix: string): ViewOutputColumn[] => [
+    { name: 'b', type: 'text', comment: `b${suffix}` },
+    { name: 'a', type: 'integer', comment: `a${suffix}` },
+  ];
+  const baseline = {
+    tables: [
+      table('t', { columns: [column('c', { comment: 'old' }), identified('old')] }),
+      table('a', {
+        columns: [
+          column('id', {
+            type: 'bigint',
+            notNull: true,
+            identity: columnIdentity({ sequenceName: identity('a_id_seq'), comment: 'old' }),
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [view('v', { comment: 'old', columns: viewColumnsWithComments('') })],
+    extensions: [],
+  };
+  const target = {
+    tables: [
+      table('t', { columns: [column('c', { comment: 'new' }), identified('new')] }),
+      table('a', {
+        columns: [
+          column('id', {
+            type: 'bigint',
+            notNull: true,
+            identity: columnIdentity({ sequenceName: identity('a_id_seq'), comment: 'new' }),
+          }),
+        ],
+      }),
+    ],
+    sequences: [],
+    views: [view('v', { comment: 'new', columns: viewColumnsWithComments('2') })],
+    extensions: [],
+  };
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('a'),
+        column: 'id',
+        sequenceName: identity('a_id_seq'),
+      },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'column', table: identity('t'), column: 'c' },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: {
+        kind: 'identity-sequence',
+        table: identity('t'),
+        column: 'id',
+        sequenceName: identity('t_id_seq'),
+      },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view', view: identity('v'), materialized: false },
+      before: 'old',
+      after: 'new',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'a' },
+      before: 'a',
+      after: 'a2',
+    },
+    {
+      kind: 'comment-changed',
+      target: { kind: 'view-column', view: identity('v'), column: 'b' },
+      before: 'b',
+      after: 'b2',
     },
   ]);
 });
@@ -4833,4 +5764,887 @@ test('extension changes follow view changes and precede comment changes', () => 
       },
     ],
   );
+});
+
+test('a notNullComment-only change is one comment change on the not-null target', () => {
+  const bare = table('users', { columns: [column('email', { notNull: true })] });
+  const commented = table('users', {
+    columns: [column('email', { notNull: true, notNullComment: 'login' })],
+  });
+  const changed = table('users', {
+    columns: [column('email', { notNull: true, notNullComment: 'sign-in' })],
+  });
+  const target = {
+    kind: 'not-null',
+    table: identity('users'),
+    column: { name: 'email', type: 'text', notNull: true },
+  } as const;
+
+  assertDiff(model(bare), model(commented), [{ kind: 'comment-changed', target, after: 'login' }]);
+  assertDiff(model(commented), model(bare), [{ kind: 'comment-changed', target, before: 'login' }]);
+  assertDiff(model(commented), model(changed), [
+    { kind: 'comment-changed', target, before: 'login', after: 'sign-in' },
+  ]);
+});
+
+test('an index expression, clause, or INCLUDE list is a structural difference', () => {
+  const columns = [column('a'), column('b'), column('c')];
+  const base: Index = { name: 't_idx', unique: false, columns: ['a'] };
+  const variants: readonly Index[] = [
+    { ...base, columns: [{ expression: 'lower(a)' }] },
+    { ...base, include: ['b'] },
+    { ...base, where: 'a > 0' },
+  ];
+
+  for (const after of variants) {
+    assertDiff(
+      model(table('t', { columns, indexes: [base] })),
+      model(table('t', { columns, indexes: [after] })),
+      [
+        {
+          kind: 'table-changed',
+          table: identity('t'),
+          changes: [{ kind: 'index-changed', before: base, after }],
+        },
+      ],
+    );
+  }
+
+  for (const same of variants) {
+    assertDiff(
+      model(table('t', { columns, indexes: [same] })),
+      model(table('t', { columns, indexes: [{ ...same, concurrently: true }] })),
+      [],
+    );
+  }
+});
+
+test('index element order is semantic and unnamed expression indexes pair by full structure', () => {
+  const columns = [column('a'), column('b')];
+  const expression = { expression: 'lower(b)' } as const;
+  const before: Index = { unique: false, columns: ['a', expression] };
+  const reordered: Index = { unique: false, columns: [expression, 'a'] };
+
+  assertDiff(
+    model(table('t', { columns, indexes: [before] })),
+    model(table('t', { columns, indexes: [reordered] })),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [{ kind: 'index-changed', before, after: reordered }],
+      },
+    ],
+  );
+  assertDiff(
+    model(table('t', { columns, indexes: [before] })),
+    model(table('t', { columns, indexes: [before] })),
+    [],
+  );
+});
+
+test('an expression index rename removes then adds its full shape', () => {
+  const columns = [column('a'), column('b')];
+  const before: Index = {
+    name: 'old_idx',
+    unique: false,
+    columns: ['a', { expression: 'lower(b)' }],
+    include: ['b'],
+    where: 'a > 0',
+  };
+  const after: Index = { ...before, name: 'new_idx' };
+
+  assertDiff(
+    model(table('t', { columns, indexes: [before] })),
+    model(table('t', { columns, indexes: [after] })),
+    [
+      {
+        kind: 'table-changed',
+        table: identity('t'),
+        changes: [
+          { kind: 'index-removed', index: before },
+          { kind: 'index-added', index: after },
+        ],
+      },
+    ],
+  );
+});
+
+/** A grant with the given grantee and privilege spelling. */
+const grant = (grantee: string, privileges: readonly string[] | 'ALL') => ({ grantee, privileges });
+
+/** A table payload carrying an owner and a grant list. */
+const ownedTable = (
+  name: string,
+  fields: {
+    readonly owner?: string;
+    readonly privileges?: readonly ReturnType<typeof grant>[];
+  } = {},
+) => ({ ...table(name), ...fields });
+
+test('a table owner change reports the owner-changed member', () => {
+  const before = model(ownedTable('t', { owner: 'postgres' }));
+  const after = model(ownedTable('t', { owner: 'Priv App User' }));
+
+  assertDiff(before, after, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'owner-changed', before: 'postgres', after: 'Priv App User' }],
+    },
+  ]);
+  assertDiff(after, before, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'owner-changed', before: 'Priv App User', after: 'postgres' }],
+    },
+  ]);
+  assertDiff(after, after, []);
+});
+
+test('a table privileges change reports the privileges-changed member', () => {
+  const before = model(ownedTable('t', { privileges: [grant('app_user', ['SELECT'])] }));
+  const after = model(
+    ownedTable('t', { privileges: [grant('app_user', ['SELECT']), grant('PUBLIC', 'ALL')] }),
+  );
+
+  assertDiff(before, after, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'privileges-changed',
+          before: [grant('app_user', ['SELECT'])],
+          after: [grant('PUBLIC', 'ALL'), grant('app_user', ['SELECT'])],
+        },
+      ],
+    },
+  ]);
+  assertDiff(after, after, []);
+});
+
+test('canonical grant order makes source order irrelevant and ALL distinct from a list', () => {
+  const first = model(
+    ownedTable('t', { privileges: [grant('b', ['SELECT']), grant('a', ['UPDATE'])] }),
+  );
+  const second = model(
+    ownedTable('t', { privileges: [grant('a', ['UPDATE']), grant('b', ['SELECT'])] }),
+  );
+  assertDiff(first, second, []);
+
+  const all = model(ownedTable('t', { privileges: [grant('a', 'ALL')] }));
+  const explicit = model(
+    ownedTable('t', { privileges: [grant('a', ['SELECT', 'INSERT', 'UPDATE', 'DELETE'])] }),
+  );
+  assertDiff(all, explicit, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'privileges-changed',
+          before: [grant('a', 'ALL')],
+          after: [grant('a', ['SELECT', 'INSERT', 'UPDATE', 'DELETE'])],
+        },
+      ],
+    },
+  ]);
+});
+
+test('a sequence role owner and its privileges report sequence fields', () => {
+  const before = sequenceModel([{ ...sequence('s'), owner: 'postgres' }]);
+  const after = sequenceModel([
+    {
+      ...sequence('s'),
+      owner: 'Priv App User',
+      privileges: [grant('app_user', ['USAGE'])],
+    },
+  ]);
+
+  assertDiff(before, after, [
+    {
+      kind: 'sequence-changed',
+      sequence: identity('s'),
+      changes: [
+        { field: 'owner', before: 'postgres', after: 'Priv App User' },
+        { field: 'privileges', after: [grant('app_user', ['USAGE'])] },
+      ],
+    },
+  ]);
+});
+
+test('default privileges are one canonical entry after extension changes', () => {
+  const scope = (kind: 'grant' | 'revoke', privileges: readonly string[] | 'ALL') => ({
+    roles: ['postgres'],
+    schemas: ['app'],
+    objectType: 'table' as const,
+    kind,
+    grants: [grant('app_user', privileges)],
+  });
+  const baseline = { ...model(), defaultPrivileges: [scope('grant', ['SELECT'])] };
+  const target = {
+    ...model(),
+    defaultPrivileges: [scope('revoke', 'ALL'), scope('grant', ['SELECT'])],
+  };
+
+  assertDiff(baseline, target, [
+    {
+      kind: 'default-privileges-changed',
+      before: [scope('grant', ['SELECT'])],
+      after: [scope('revoke', 'ALL'), scope('grant', ['SELECT'])],
+    },
+  ]);
+  assertDiff(target, { ...target, defaultPrivileges: [...target.defaultPrivileges].reverse() }, []);
+  assertDiff(baseline, baseline, []);
+});
+
+test('a removed default-privilege scope is carried on the before side', () => {
+  const before = {
+    roles: ['postgres'],
+    objectType: 'table' as const,
+    kind: 'grant' as const,
+    grants: [{ grantee: 'app_user', privileges: ['select'] }],
+  };
+  const baseline = { ...model(), defaultPrivileges: [before] };
+
+  // Untyped expected payload: the change must carry both sides, so a plan can revoke what the
+  // target no longer declares instead of emitting zero steps.
+  assert.deepStrictEqual(diff(baseline, model()), [
+    { kind: 'default-privileges-changed', before: [before], after: [] },
+  ]);
+});
+
+test('owner and privileges follow persistence in the changed table order', () => {
+  const before = ownedTable('t', { owner: 'postgres', privileges: [grant('a', ['SELECT'])] });
+  const after = {
+    ...ownedTable('t', {
+      owner: 'app',
+      privileges: [grant('a', ['SELECT']), grant('b', ['UPDATE'])],
+    }),
+    persistence: 'unlogged' as const,
+  };
+
+  const changes = diff(model(before), model(after));
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0]!.kind, 'table-changed');
+  if (changes[0]!.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.deepStrictEqual(
+    changes[0]!.changes.map((change) => change.kind),
+    ['persistence-changed', 'owner-changed', 'privileges-changed'],
+  );
+});
+
+test('changed owner and privilege payloads are independent copies', () => {
+  const privileges = [grant('app_user', ['SELECT'])];
+  const before = model(ownedTable('t', { owner: 'postgres', privileges }));
+  const after = model(
+    ownedTable('t', { owner: 'app', privileges: [grant('app_user', ['UPDATE'])] }),
+  );
+  const changes = diff(before, after);
+  assert.equal(changes.length, 1);
+  const changed = changes[0]!;
+  if (changed.kind !== 'table-changed') throw new Error('expected a changed table');
+  const ownerChange = changed.changes[0]!;
+  const privilegeChange = changed.changes[1]!;
+  assert.equal(ownerChange.kind, 'owner-changed');
+  assert.equal(privilegeChange.kind, 'privileges-changed');
+  if (privilegeChange.kind !== 'privileges-changed') throw new Error('expected privileges');
+  assert.notStrictEqual(privilegeChange.before, privileges);
+  assert.notStrictEqual(privilegeChange.before![0], privileges[0]);
+  assert.notStrictEqual(privilegeChange.before![0]!.privileges, privileges[0]!.privileges);
+});
+
+test('policy changes follow index changes in name order with row-level security last', () => {
+  const beforeAlpha = policy('alpha', { using: 'id > 1' });
+  const beforeZeta = policy('zeta', { using: 'id > 2' });
+  const afterAlpha = policy('alpha', { using: 'id > 10' });
+  const afterBeta = policy('beta', { command: 'select', roles: ['reader'] });
+  const baseline = table('t', {
+    columns: [column('id')],
+    indexes: [index(['id'], { name: 't_id_idx' })],
+    policies: [beforeZeta, beforeAlpha],
+    rowLevelSecurity: { enabled: false, forced: true },
+  });
+  const target = table('t', {
+    columns: [column('id')],
+    indexes: [index(['id'], { name: 't_id_idx', unique: true })],
+    policies: [afterBeta, afterAlpha],
+    rowLevelSecurity: { enabled: true, forced: true },
+    persistence: 'unlogged',
+  });
+
+  const changes = diff(model(baseline), model(target));
+  assert.equal(changes.length, 1);
+  const changed = changes[0]!;
+  if (changed.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.deepStrictEqual(
+    changed.changes.map((entry) => entry.kind),
+    [
+      'index-changed',
+      'policy-changed',
+      'policy-added',
+      'policy-removed',
+      'row-level-security-changed',
+      'persistence-changed',
+    ],
+  );
+  assert.deepStrictEqual(changed.changes.slice(1, 4), [
+    { kind: 'policy-changed', before: beforeAlpha, after: afterAlpha, inPlace: true },
+    { kind: 'policy-added', policy: afterBeta },
+    { kind: 'policy-removed', policy: beforeZeta },
+  ]);
+  assert.deepStrictEqual(changed.changes[4], {
+    kind: 'row-level-security-changed',
+    before: { enabled: false, forced: true },
+    after: { enabled: true, forced: true },
+  });
+});
+
+test('a policy-only change never recreates the table or changes other member equality', () => {
+  const before = policy('p', { using: 'id > 0' });
+  const after = policy('p', { using: 'id > 1' });
+  const baseline = table('t', {
+    columns: [column('id', { type: 'integer', notNull: true })],
+    primaryKey: { name: 't_pkey', columns: ['id'] },
+    policies: [before],
+    rowLevelSecurity: { enabled: true, forced: false },
+  });
+  const target = table('t', {
+    columns: [column('id', { type: 'integer', notNull: true })],
+    primaryKey: { name: 't_pkey', columns: ['id'] },
+    policies: [after],
+    rowLevelSecurity: { enabled: true, forced: false },
+  });
+
+  assert.deepStrictEqual(diff(model(baseline), model(target)), [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'policy-changed', before, after, inPlace: true }],
+    },
+  ]);
+
+  // A rename is a removal plus an addition, never a change to one policy.
+  const renamed = diff(
+    model(baseline),
+    model(
+      table('t', {
+        columns: [column('id', { type: 'integer', notNull: true })],
+        primaryKey: { name: 't_pkey', columns: ['id'] },
+        policies: [policy('q', { using: 'id > 0' })],
+        rowLevelSecurity: { enabled: true, forced: false },
+      }),
+    ),
+  );
+  assert.deepStrictEqual(renamed, [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        { kind: 'policy-removed', policy: before },
+        { kind: 'policy-added', policy: policy('q', { using: 'id > 0' }) },
+      ],
+    },
+  ]);
+});
+
+/** The sole inner change for a table whose only difference is one policy. */
+const onlyPolicyChange = (before: Policy, after: Policy): TableChange => {
+  const changes = diff(
+    model(table('t', { policies: [before] })),
+    model(table('t', { policies: [after] })),
+  );
+  assert.equal(changes.length, 1);
+  const outer = changes[0]!;
+  if (outer.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.equal(outer.changes.length, 1);
+  const inner = outer.changes[0]!;
+  if (inner.kind !== 'policy-changed')
+    throw new Error(`expected a policy change, got ${inner.kind}`);
+  return inner;
+};
+
+test('a legal name/command/permissive-preserving policy rewrite is marked in place', () => {
+  const cases: ReadonlyArray<{ label: string; before: Policy; after: Policy }> = [
+    {
+      label: 'all: roles, USING and WITH CHECK all change',
+      before: policy('p', {
+        roles: ['reader'],
+        using: 'id > 0',
+        withCheck: 'id < 100',
+      }),
+      after: policy('p', {
+        roles: ['writer'],
+        using: 'id > 1',
+        withCheck: 'id < 200',
+      }),
+    },
+    {
+      label: 'update: roles, USING and WITH CHECK all change',
+      before: policy('p', {
+        command: 'update',
+        roles: ['reader'],
+        using: 'id > 0',
+        withCheck: 'id < 100',
+      }),
+      after: policy('p', {
+        command: 'update',
+        roles: ['writer'],
+        using: 'id > 1',
+        withCheck: 'id < 200',
+      }),
+    },
+    {
+      label: 'select: roles and USING change (no WITH CHECK)',
+      before: policy('p', { command: 'select', roles: ['reader'], using: 'id > 0' }),
+      after: policy('p', { command: 'select', roles: ['writer'], using: 'id > 1' }),
+    },
+    {
+      label: 'delete: roles and USING change (no WITH CHECK)',
+      before: policy('p', { command: 'delete', roles: ['reader'], using: 'id > 0' }),
+      after: policy('p', { command: 'delete', roles: ['writer'], using: 'id > 1' }),
+    },
+    {
+      label: 'insert: roles and WITH CHECK change (no USING)',
+      before: policy('p', { command: 'insert', roles: ['reader'], withCheck: 'id < 100' }),
+      after: policy('p', { command: 'insert', roles: ['writer'], withCheck: 'id < 200' }),
+    },
+  ];
+
+  for (const { label, before, after } of cases) {
+    assert.deepStrictEqual(
+      onlyPolicyChange(before, after),
+      { kind: 'policy-changed', before, after, inPlace: true },
+      label,
+    );
+  }
+});
+
+test('policy changes outside the in-place boundary keep the exact non-in-place bytes', () => {
+  const cases: ReadonlyArray<{ label: string; before: Policy; after: Policy }> = [
+    {
+      label: 'command change',
+      before: policy('p', { using: 'id > 0' }),
+      after: policy('p', { command: 'select', using: 'id > 1' }),
+    },
+    {
+      label: 'permissive change',
+      before: policy('p', { using: 'id > 0' }),
+      after: policy('p', { permissive: false, using: 'id > 1' }),
+    },
+    {
+      label: 'USING removal',
+      before: policy('p', { using: 'id > 0' }),
+      after: policy('p', {}),
+    },
+    {
+      label: 'WITH CHECK removal',
+      before: policy('p', { withCheck: 'id < 100' }),
+      after: policy('p', {}),
+    },
+    {
+      label: 'INSERT with USING is illegal',
+      before: policy('p', { command: 'insert', withCheck: 'id < 100' }),
+      after: policy('p', { command: 'insert', using: 'id > 1', withCheck: 'id < 200' }),
+    },
+    {
+      label: 'SELECT with WITH CHECK is illegal',
+      before: policy('p', { command: 'select', using: 'id > 0' }),
+      after: policy('p', { command: 'select', using: 'id > 1', withCheck: 'id < 200' }),
+    },
+    {
+      label: 'DELETE with WITH CHECK is illegal',
+      before: policy('p', { command: 'delete', using: 'id > 0' }),
+      after: policy('p', { command: 'delete', using: 'id > 1', withCheck: 'id < 200' }),
+    },
+  ];
+
+  for (const { label, before, after } of cases) {
+    const change = onlyPolicyChange(before, after);
+    assert.equal('inPlace' in change, false, label);
+    assert.deepStrictEqual(change, { kind: 'policy-changed', before, after }, label);
+    assert.equal(
+      JSON.stringify(change),
+      JSON.stringify({ kind: 'policy-changed', before, after }),
+      label,
+    );
+  }
+
+  // A rename never becomes a matched pair, so it cannot carry an in-place marker either.
+  const before = policy('p', { using: 'id > 0' });
+  const renamed = diff(
+    model(table('t', { policies: [before] })),
+    model(table('t', { policies: [policy('q', { using: 'id > 1' })] })),
+  );
+  assert.equal(renamed.length, 1);
+  const outer = renamed[0]!;
+  if (outer.kind !== 'table-changed') throw new Error('expected a changed table');
+  assert.deepStrictEqual(outer.changes, [
+    { kind: 'policy-removed', policy: before },
+    { kind: 'policy-added', policy: policy('q', { using: 'id > 1' }) },
+  ]);
+});
+
+test('a partitioning descriptor change is one partition-changed carrying both sides', () => {
+  const before = table('t', {
+    columns: [column('id', { type: 'integer' })],
+    partition: { strategy: 'range', key: ['id'] },
+  });
+  const after = table('t', {
+    columns: [column('id', { type: 'integer' })],
+    partition: { strategy: 'list', key: ['id'] },
+  });
+  assert.deepStrictEqual(diff(model(before), model(after)), [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [
+        {
+          kind: 'partition-changed',
+          before: { strategy: 'range', key: ['id'] },
+          after: { strategy: 'list', key: ['id'] },
+        },
+      ],
+    },
+  ]);
+
+  const removed = diff(
+    model(before),
+    model(table('t', { columns: [column('id', { type: 'integer' })] })),
+  );
+  assert.deepStrictEqual(removed[0], {
+    kind: 'table-changed',
+    table: identity('t'),
+    changes: [{ kind: 'partition-changed', before: { strategy: 'range', key: ['id'] } }],
+  });
+});
+
+test('a membership change carries both parent-and-bound sides', () => {
+  const bound = (upper: string) => ({
+    kind: 'range' as const,
+    lower: [{ kind: 'literal' as const, text: '0' }],
+    upper: [{ kind: 'literal' as const, text: upper }],
+  });
+  const before = table('child', {
+    partitionOf: { parent: identity('parent'), bound: bound('10') },
+  });
+  const after = table('child', {
+    partitionOf: { parent: identity('parent'), bound: bound('20') },
+  });
+  assert.deepStrictEqual(diff(model(before), model(after)), [
+    {
+      kind: 'table-changed',
+      table: identity('child'),
+      changes: [
+        {
+          kind: 'partition-membership-changed',
+          before: { parent: identity('parent'), bound: bound('10') },
+          after: { parent: identity('parent'), bound: bound('20') },
+        },
+      ],
+    },
+  ]);
+});
+
+test('detach intent and a plain membership removal each produce one detach finding', () => {
+  const attached = table('child', {
+    partitionOf: {
+      parent: identity('parent'),
+      bound: { kind: 'default' },
+    },
+  });
+  const detached = table('child', {
+    partitionDetach: { parent: identity('parent'), mode: 'concurrently' },
+  });
+  assert.deepStrictEqual(diff(model(attached), model(detached)), [
+    {
+      kind: 'table-changed',
+      table: identity('child'),
+      changes: [{ kind: 'partition-detach', parent: identity('parent'), mode: 'concurrently' }],
+    },
+  ]);
+
+  assert.deepStrictEqual(diff(model(attached), model(table('child'))), [
+    {
+      kind: 'table-changed',
+      table: identity('child'),
+      changes: [{ kind: 'partition-detach', parent: identity('parent') }],
+    },
+  ]);
+});
+
+test('a refused form on an otherwise unchanged table still produces its finding', () => {
+  const marker = {
+    form: 'like' as const,
+    detail: 'LIKE is not modeled',
+    position: { offset: 4, line: 2, column: 3 },
+  };
+  const before = table('t', { unsupportedForms: [marker] });
+  const after = table('t', { unsupportedForms: [marker] });
+  assert.deepStrictEqual(diff(model(before), model(after)), [
+    {
+      kind: 'table-changed',
+      table: identity('t'),
+      changes: [{ kind: 'unsupported-form', ...marker }],
+    },
+  ]);
+
+  const added = diff(model(), model(after));
+  assert.deepStrictEqual(added, [{ kind: 'table-added', table: after }]);
+  assert.deepStrictEqual((added[0] as { table: Table }).table.unsupportedForms, [marker]);
+});
+
+/** A routine named `name` in `public`: a volatile, non-strict invoker function with no args. */
+const routine = (
+  name: string,
+  fields: Partial<Omit<Routine, 'schema' | 'name'>> = {},
+  schema = 'public',
+): Routine => ({
+  schema,
+  name,
+  args: [],
+  kind: 'function',
+  body: '$$ SELECT 1 $$',
+  bodyKind: 'as',
+  volatility: 'volatile',
+  strict: false,
+  security: 'invoker',
+  parallel: 'unsafe',
+  ...fields,
+});
+
+/** A table-targeted `AFTER INSERT` trigger on `tableName`, calling routine `f` by default. */
+const trigger = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Trigger, 'table' | 'name'>> = {},
+): Trigger => ({
+  table: identity(tableName),
+  name,
+  timing: 'after',
+  events: ['insert'],
+  function: identity('f'),
+  ...fields,
+});
+
+/** A `DO NOTHING` rule on `tableName`, `ON SELECT` unless overridden. */
+const rule = (
+  tableName: string,
+  name: string,
+  fields: Partial<Omit<Rule, 'table' | 'name'>> = {},
+): Rule => ({
+  table: identity(tableName),
+  name,
+  event: 'select',
+  ...fields,
+});
+
+/** A model of the given programmable families, empty unless supplied. */
+const programmableModel = (parts: {
+  readonly tables?: readonly Table[];
+  readonly routines?: readonly Routine[];
+  readonly triggers?: readonly Trigger[];
+  readonly rules?: readonly Rule[];
+}): Model => ({
+  tables: parts.tables ?? [],
+  sequences: [],
+  views: [],
+  extensions: [],
+  ...(parts.routines === undefined ? {} : { routines: parts.routines }),
+  ...(parts.triggers === undefined ? {} : { triggers: parts.triggers }),
+  ...(parts.rules === undefined ? {} : { rules: parts.rules }),
+});
+
+test('routines merge-walk by identity and report every structural field in order', () => {
+  const baseline = programmableModel({
+    routines: [routine('f', { body: '$$ SELECT 1 $$', owner: 'old' })],
+  });
+  const target = programmableModel({
+    routines: [
+      routine('f', {
+        parameters: [{ mode: 'in', name: 'a', type: 'text' }],
+        body: '$$ SELECT 2 $$',
+        language: 'sql',
+        volatility: 'stable',
+        strict: true,
+        security: 'definer',
+        parallel: 'safe',
+        cost: 10,
+        rows: 5,
+        support: 'public.support',
+        set: { search_path: 'public' },
+        window: true,
+        leakproof: true,
+        returnType: 'integer',
+        owner: 'new',
+        privileges: [{ grantee: 'reader', privileges: ['EXECUTE'], action: 'grant' }],
+      }),
+    ],
+  });
+  const changes = diff(baseline, target);
+  assert.equal(changes.length, 1);
+  const change = changes[0] as Extract<Change, { kind: 'routine-changed' }>;
+  assert.deepStrictEqual(
+    change.changes.map((field) => field.field),
+    [
+      'parameters',
+      'body',
+      'language',
+      'volatility',
+      'strict',
+      'security',
+      'parallel',
+      'cost',
+      'rows',
+      'support',
+      'set',
+      'window',
+      'leakproof',
+      'returnType',
+      'owner',
+      'privileges',
+    ],
+  );
+  assert.deepStrictEqual(change.routine, {
+    schema: 'public',
+    name: 'f',
+    args: [],
+    kind: 'function',
+  });
+});
+
+test('a routine replace declaration is not structure', () => {
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ routines: [routine('f')] }),
+      programmableModel({ routines: [routine('f', { replace: true })] }),
+    ),
+    [],
+  );
+});
+
+test('routine privileges compare the explicit action', () => {
+  const grantMarker = routine('f', {
+    privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'grant' }],
+  });
+  const revokeMarker = routine('f', {
+    privileges: [{ grantee: 'PUBLIC', privileges: ['EXECUTE'], action: 'revoke' }],
+  });
+  const changes = diff(
+    programmableModel({ routines: [grantMarker] }),
+    programmableModel({ routines: [revokeMarker] }),
+  );
+  assert.equal(changes.length, 1);
+  const change = changes[0] as Extract<Change, { kind: 'routine-changed' }>;
+  assert.deepStrictEqual(change.changes, [
+    {
+      field: 'privileges',
+      before: [{ grantee: 'PUBLIC', privileges: ['execute'], action: 'grant' }],
+      after: [{ grantee: 'PUBLIC', privileges: ['execute'], action: 'revoke' }],
+    },
+  ]);
+});
+
+test('triggers and rules merge-walk by table identity and report their fields', () => {
+  const baseline = programmableModel({
+    tables: [table('t')],
+    triggers: [trigger('t', 'tg')],
+    rules: [rule('t', 'r')],
+  });
+  const target = programmableModel({
+    tables: [table('t')],
+    triggers: [
+      trigger('t', 'tg', {
+        timing: 'before',
+        events: ['update', 'delete'],
+        level: 'row',
+        function: identity('g'),
+        columns: ['a'],
+        when: 'true',
+        constraint: true,
+      }),
+    ],
+    rules: [rule('t', 'r', { event: 'insert', also: true, where: 'true' })],
+  });
+  const changes = diff(baseline, target);
+  assert.deepStrictEqual(
+    changes.map((change) => change.kind),
+    ['trigger-changed', 'rule-changed'],
+  );
+  const triggerChange = changes[0] as Extract<Change, { kind: 'trigger-changed' }>;
+  assert.deepStrictEqual(
+    triggerChange.changes.map((field) => field.field),
+    ['timing', 'events', 'level', 'function', 'columns', 'when', 'constraint'],
+  );
+  const ruleChange = changes[1] as Extract<Change, { kind: 'rule-changed' }>;
+  assert.deepStrictEqual(
+    ruleChange.changes.map((field) => field.field),
+    ['event', 'also', 'where'],
+  );
+});
+
+test('a routine argument-type or trigger identity change removes then adds', () => {
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ routines: [routine('f', { args: ['pg_catalog.int4'] })] }),
+      programmableModel({ routines: [routine('f', { args: ['pg_catalog.text'] })] }),
+    ).map((change) => change.kind),
+    ['routine-removed', 'routine-added'],
+  );
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ triggers: [trigger('t', 'old')] }),
+      programmableModel({ triggers: [trigger('t', 'new')] }),
+    ).map((change) => change.kind),
+    // The merge walk reports the target-only identity where it sorts, before the baseline-only one.
+    ['trigger-added', 'trigger-removed'],
+  );
+});
+
+test('programmable arrays compare independent of source order', () => {
+  const one = programmableModel({
+    routines: [routine('b'), routine('a')],
+    triggers: [trigger('t', 'z'), trigger('t', 'a')],
+    rules: [rule('t', 'z'), rule('t', 'a')],
+  });
+  const two = programmableModel({
+    routines: [routine('a'), routine('b')],
+    triggers: [trigger('t', 'a'), trigger('t', 'z')],
+    rules: [rule('t', 'a'), rule('t', 'z')],
+  });
+  assert.deepStrictEqual(diff(one, two), []);
+});
+
+test('a rule also flag compares by its modeled meaning, so false equals absent', () => {
+  assert.deepStrictEqual(
+    diff(
+      programmableModel({ rules: [rule('t', 'r')] }),
+      programmableModel({ rules: [rule('t', 'r', { also: false })] }),
+    ),
+    [],
+  );
+});
+
+test('routine, trigger, and rule comments travel through the comment pass', () => {
+  const baseline = programmableModel({
+    routines: [routine('f', { comment: 'old' })],
+    triggers: [trigger('t', 'tg', { comment: 'old' })],
+    rules: [rule('t', 'r')],
+  });
+  const target = programmableModel({
+    routines: [routine('f', { comment: 'new' })],
+    triggers: [trigger('t', 'tg')],
+    rules: [rule('t', 'r', { comment: 'added' })],
+  });
+  const changes = diff(baseline, target);
+  assert.deepStrictEqual(
+    changes.map((change) => change.kind),
+    ['comment-changed', 'comment-changed', 'comment-changed'],
+  );
+  const targets = changes.map(
+    (change) => (change as Extract<Change, { kind: 'comment-changed' }>).target.kind,
+  );
+  assert.deepStrictEqual(targets, ['routine', 'rule', 'trigger']);
 });

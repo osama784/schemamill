@@ -28,6 +28,18 @@ A model lives in exactly one place on disk inside a workspace root; any command 
 - Vocabulary is law: "workspace" is the only term; no project/folder synonyms (CONTEXT.md §Workspace).
 - A resolved root is validated before use — a directory that matches the marker but carries no readable model reports which piece is missing, never a downstream parse failure.
 
+### Validation
+
+The reader is the workspace's validation seam: every identifier slot in `model.json` — table, sequence, and view schemas and names; column names and not-null names; sequence owners and foreign-key targets; identity sequence names; the optional primary-key, unique, check, foreign-key, and index names; and every column list — accepts only a non-empty string, because an empty string cannot name a PostgreSQL object. An empty identifier fails closed as `workspace-model-invalid` with the exact field path, and an unnamed optional object is expressed by omitting the key, never by writing `""`.
+
+Identifier lists are checked per list: an empty column list is rejected for a primary key, a unique constraint, a foreign key's `columns`, and an index's columns, because each would render invalid SQL. A foreign key's `referencedColumns: []` is the one legal empty list — it resolves against the referenced table's primary key — and stays valid, as do non-identifier lists such as a table's `columns`. A rejected list fails closed as `workspace-model-invalid` with the exact field path and `<path> is not a non-empty list` in the message, mirroring the empty-string diagnostic; element-level `''` values stay rejected as before.
+
+The reader also rejects an empty string in the four non-identifier text slots — a column's `type` and `default`, a check constraint's `expression`, and a view's `definition` — because each would render invalid SQL, failing closed with the same `workspace-model-invalid` diagnostic naming the exact field path.
+
+The writer is not a validity gate by design: `writeWorkspaceModel` and `initWorkspace` deliberately skip the model read so a repair write can replace a corrupt or missing `model.json` ([ADR 0020](../adr/0020-model-persistence-writes-atomically.md)). A programmatic caller that persists an empty identifier is rejected on the next read, not at write time; import cannot create that state because PostgreSQL and the dump parser reject zero-length identifiers.
+
+The formatter is not a validity gate either: its `=== undefined` checks and their empty-string behavior stay as they are, and the reader rejects an empty identifier at the disk boundary, so it never reaches formatting or rendering. The CLI's `plan`, `compare`, and `export` therefore report the reader's diagnostic before any formatting or rendering.
+
 ## Done means
 
 - A workspace can be created with `init`, found from a nested working directory, and its model read back; unit tests pin resolution, `init` refusal, the not-found path, and the corrupt-root path.

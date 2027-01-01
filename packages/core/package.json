@@ -1,6 +1,6 @@
 {
   "name": "@schemamill/core",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "description": "The canonical schema model at the heart of schemamill.",
@@ -24,7 +24,7 @@
     "typecheck": "tsc -b",
     "test": "node --test \"src/**/*.test.ts\"",
     "mutation": "stryker run",
-    "mutation:check": "node scripts/mutation-sanity.mjs"
+    "mutation:check": "node --test scripts/mutation-sanity.test.mjs && node scripts/mutation-sanity.mjs"
   },
   "devDependencies": {
     "@stryker-mutator/core": "10.0.0",

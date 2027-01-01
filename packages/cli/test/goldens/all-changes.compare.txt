@@ -33,6 +33,7 @@
     + column added text
     ~ column metric: type integer → bigint, not null false → true, default (none) → 0
     ~ column note: default 'old' → (none)
+    storage parameters [fillfactor = 70] → [fillfactor = 80]
 
 ~ table public.pk_added
     + primary key (id)
